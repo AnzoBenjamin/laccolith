@@ -55,7 +55,7 @@ platform authority automatic. Filesystem race resistance, process groups,
 terminal modes, Seatbelt, Linux namespaces, and Windows job controls still need
 careful bindings and host-specific tests.
 
-The repository should isolate those operations in `nacre-native` modules.
+The repository should isolate those operations in `laccolith-native` modules.
 The core must receive observations and capabilities through typed interfaces,
 never raw descriptors or unrestricted path strings.
 
@@ -79,3 +79,41 @@ never raw descriptors or unrestricted path strings.
 - A plugin ABI with explicit capability grants and deterministic limits.
 - Reproducible packaging for Linux, macOS, and Windows.
 
+
+## Production features added after the initial assessment
+
+The initial assessment omitted several features that are useful at the host and
+release boundaries.
+
+- `Atomic`, `Mutex`, `Condition`, and domain-local storage support small owned
+  coordination structures. They must not be used to smuggle authority across a
+  capability boundary.
+- `Ephemeron` and weak tables can implement bounded caches whose entries do not
+  keep large parsed trees or provider metadata alive. They are cache tools, not
+  durable memory.
+- `Dynarray` and immutable arrays are useful for event buffers and indexed
+  projections where append and read costs matter. Content addressed artifacts
+  remain immutable values with explicit digests.
+- `compiler-libs` and `Parsetree` can produce precise OCaml outlines. They are
+  tied to the compiler version, so the repository index needs a portable parser
+  and a producer receipt for compiler-specific results.
+- `Dynlink` can load type-checked OCaml plugins, but native plugin portability
+  and in-process execution make it unsuitable as the untrusted extension
+  boundary. Use a supervised process or WASM for untrusted code.
+- Eio's mock backend and runtime event traces provide a useful deterministic
+  host test seam. They do not prove OS isolation or process cleanup on a real
+  host.
+- Flambda 2, `-opaque`, complete native executables, and Dune lock files help
+  release engineering. They do not replace startup, memory, or reproducibility
+  measurements.
+
+## Explicit limits
+
+OCaml has no ownership or borrowing system that can enforce single-use
+capabilities. It has no built-in sandbox, durable effect continuation, provider
+protocol, or portable native plugin isolation. The product still needs runtime
+admission checks, host-specific isolation bindings, event reconstruction,
+versioned codecs, and an extension boundary outside the main process.
+
+See the consolidated [technical gaps and decisions](technical-gaps-and-decisions.md)
+record for the provider and BYOK implications of these limits.

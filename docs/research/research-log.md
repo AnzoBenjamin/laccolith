@@ -2,13 +2,13 @@
 
 ## 2026-12-26
 
-### Nacre naming
+### Laccolith naming
 
 - The old Buff naming is retired for the new product.
 - Initial searches found meaningful adjacent use of Cairn, Skein, Quoin,
   Threadmark, Lumen, Axiomara, Catenary, Tern, Radian, Morrow, Veyra,
   Asterism, Metis, Arbiter, Graft, Groundwork, Waystone, and related names.
-- `Nacre` is the provisional product name. It requires later package, domain,
+- `Laccolith` is the provisional product name. It requires later package, domain,
   source-host, and trademark clearance.
 
 ### Provider and BYOK research
@@ -112,3 +112,51 @@ Sources
 - `../docs/architecture.md`
 - `../docs/request-flow.md`
 
+
+### 2026-12-26 supplement: protocol and setup verification
+
+The provider pass found that compatibility labels are insufficient. OpenAI
+Responses has typed items, correlated function call outputs, provider-managed
+state, and a distinct stream. Chat Completions has a client-managed message
+transcript and choice deltas. Anthropic Messages has ordered content blocks,
+native tool and thinking deltas, prompt caching, citations, and a required API
+version header. Anthropic's OpenAI compatibility layer explicitly lacks
+Responses, native thinking output, prompt caching, audio and file inputs, and
+strict function-call enforcement. OpenRouter Responses rejects stateful
+Responses fields and requires full history. LM Studio's native API exposes
+state and model-management features that compatibility endpoints do not share.
+
+The setup plan now separates metadata authentication checks from user-approved,
+possibly billable generation probes. It stores credential references, reports
+provider retention and route limitations, validates custom endpoints, and
+records declared, observed, effective, and unavailable capabilities separately.
+
+The OCaml pass added domain-local coordination, atomics and synchronization
+boundaries, ephemeron caches, compiler-libs/Parsetree producers, Dynlink
+limitations, Eio mocks and runtime traces, incremental parser use, and release
+controls for Dune lock files, `-opaque`, and Flambda 2. It also records the
+features OCaml does not provide, especially ownership, sandboxing, durable
+continuations, and portable plugin isolation.
+
+The provisional name changed from Nacre to Laccolith after the search found a
+nearby `nacre.work` agent context product and package namespace. Laccolith had
+no direct coding-agent or package collision in the checked search snapshot.
+
+Supplemental sources
+
+- https://developers.openai.com/api/docs/guides/migrate-to-responses
+- https://developers.openai.com/api/docs/guides/streaming-responses
+- https://developers.openai.com/api/docs/guides/function-calling
+- https://platform.claude.com/docs/en/build-with-claude/streaming
+- https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk
+- https://platform.claude.com/docs/en/api/versioning
+- https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use
+- https://www.openrouter.ai/docs/api_reference/responses/overview
+- https://lmstudio.ai/docs/developer/rest
+- https://beta.lmstudio.ai/docs/developer/rest
+- https://docs.vllm.ai/en/stable/serving/openai_compatible_server/
+- https://ocaml.org/manual/5.5/effects.html
+- https://ocaml.org/manual/5.5/native.html
+- https://ocaml.org/manual/5.5/stdlib.html
+- https://ocaml.org/p/eio/latest/doc/index.html
+- https://ocaml.org/p/angstrom/latest/doc/angstrom/Angstrom/index.html

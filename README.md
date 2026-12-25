@@ -1,6 +1,6 @@
-# Nacre
+# Laccolith
 
-Nacre is a proposed local-first, BYOK coding CLI built around OCaml 5.
+Laccolith is a proposed local-first, BYOK coding CLI built around OCaml 5.
 It is a separate product from Openbuff. This repository contains the design,
 research, architecture decisions, and the first small executable kernel.
 

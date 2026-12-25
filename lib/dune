@@ -1,4 +1,4 @@
 (library
- (name nacre_core)
- (public_name nacre.core))
+ (name laccolith_core)
+ (public_name laccolith.core))
 

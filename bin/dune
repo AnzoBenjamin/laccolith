@@ -1,5 +1,5 @@
 (executable
- (name nacre)
- (public_name nacre)
- (libraries nacre_core))
+ (name laccolith)
+ (public_name laccolith)
+ (libraries laccolith_core))
 

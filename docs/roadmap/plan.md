@@ -1,4 +1,4 @@
-# Nacre implementation plan
+# Laccolith implementation plan
 
 ## Goal
 
@@ -10,7 +10,7 @@ capabilities, and evidence the center of the implementation.
 
 Deliver a minimal headless executable with:
 
-- `nacre.json` provider configuration
+- `laccolith.toml` provider configuration
 - one OpenAI-compatible streaming request
 - one Anthropic-compatible streaming request
 - cancellation and timeout

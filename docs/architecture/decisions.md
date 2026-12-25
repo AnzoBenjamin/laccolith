@@ -65,3 +65,49 @@ shows evidence gaps and contradictions directly.
 The implementation has more data modeling up front. It also gains stable
 semantics across live runs, replay, headless JSON, and future integrations.
 
+
+## ADR-003 — Provider compatibility is an explicit route contract
+
+**Decision**
+
+Model OpenAI Responses, OpenAI Chat Completions, Anthropic Messages, Anthropic
+OpenAI compatibility, local native APIs, routers, and CLI bridges as separate
+route profiles. Normalize events after route-specific decoding and retain the
+route's observed capability report.
+
+**Drivers**
+
+- Similar endpoint labels do not imply the same stream, history, tool, or
+  retention semantics.
+- Anthropic's compatibility layer documents feature loss relative to native
+  Messages.
+- Local servers and routers expose different subsets and state models.
+
+**Consequences**
+
+- The provider package has more adapters and fixtures.
+- A route can report `unavailable` for a feature instead of silently degrading.
+- Protocol documentation, fixtures, and capability states become release inputs.
+
+## ADR-004 — BYOK configuration is a local credential reference system
+
+**Decision**
+
+Store human-readable route configuration and references to environment values,
+OS credential stores, or short-lived tokens. Keep raw credentials out of
+project files, event logs, prompts, process arguments, crash reports, and TUI
+state. Separate metadata connection checks from user-approved billable probes.
+
+**Drivers**
+
+- OpenAI and Anthropic document environment or secret-manager use and key
+  rotation practices.
+- A model catalog response cannot prove streaming or tool behavior.
+- Users need to understand where repository data will go before a request.
+
+**Consequences**
+
+- The setup wizard needs endpoint validation, redacted effective config,
+  provider retention display, and credential rotation commands.
+- Headless CI can use environment references without creating local secrets.
+- Provider probes require a cost and quota policy.

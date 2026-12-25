@@ -2,8 +2,9 @@
 
 ## First release
 
-- Local BYOK provider configuration for OpenAI-compatible and Anthropic-compatible
-  endpoints.
+- Local BYOK provider configuration for explicit OpenAI Responses, OpenAI Chat,
+  Anthropic Messages, and qualified local or router routes. Compatibility
+  endpoints report their observed feature subset.
 - Interactive TUI and headless JSON mode.
 - Repository map, path search, structural outline, and import graph.
 - Read files, run bounded commands, propose edits, and apply guarded edits.

@@ -1,6 +1,6 @@
-# Nacre repository instructions
+# Laccolith repository instructions
 
-Nacre is a separate coding CLI design and implementation project. It is
+Laccolith is a separate coding CLI design and implementation project. It is
 not a port branch of Openbuff and must not add files to the parent repository.
 
 ## Product constraints

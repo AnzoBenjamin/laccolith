@@ -1,89 +1,165 @@
-# Provider and BYOK workplan
+# Provider and setup workplan
 
-This plan expands the production workplan with the provider and setup work that
-must be complete before users can trust the first release.
+This workstream makes BYOK understandable, safe to configure, and honest about
+provider differences. It assumes direct local calls from the executable to a
+selected route. No Laccolith service receives prompts or keys.
 
-## Provider profile model
+## Route registry
 
-Implement a `Conduit` registry whose entries are versioned profiles. A profile
-selects transport, auth, request dialect, stream decoder, model discovery,
-capability mapping, retry rules, and redaction policy. The agent runtime sees a
-normalized request and normalized event stream.
+Implement a versioned provider registry. Each route entry contains:
 
-Profiles required for the first release are OpenAI Responses, OpenAI Chat
-Completions, Anthropic Messages, explicit OpenAI compatible local or router
-profiles, explicit Anthropic compatibility mode, and a qualified CLI bridge for
-an existing subscription if the user chooses it.
+- provider and endpoint identity, canonical base URL, API version, and model ID
+- request dialect and stream decoder
+- authentication kind, credential reference, and project or workspace scope
+- state model, retention mode, and replay policy
+- model discovery method and observed catalog digest
+- declared, observed, effective, and unavailable capabilities
+- context, output, request-size, rate, concurrency, and tool-call limits
+- retry, timeout, cancellation, idempotency, and failover policy
+- usage, pricing, and cost-estimate policy
+- redaction and raw-payload retention policy
 
-## Capability and dialect fixtures
+Required first release routes are OpenAI Responses, OpenAI Chat Completions,
+Anthropic Messages, explicitly selected Anthropic OpenAI compatibility,
+OpenRouter Responses, qualified local OpenAI-compatible endpoints, LM Studio
+native, and a documented CLI bridge. Each route has its own encoder and stream
+state machine.
 
-Create recorded and live fixtures for ordinary text, multiple tool calls,
-partial arguments, call correlation, parallel calls, reasoning or thinking,
-refusals, images, documents, structured output, prompt caching, usage records,
-rate limits, malformed SSE, disconnects, duplicate terminal events, provider
-errors after partial output, stateful response IDs, and stateless full-history
-requests.
+## Protocol fixtures
 
-Fixtures assert normalized events, raw event digests, terminal state, retry
-classification, and whether a second request is safe.
+Record redacted fixtures for every route covering:
 
-## Setup wizard
+- ordinary text and empty output
+- multiple tool calls and dependency-ordered tool calls
+- partial tool arguments and malformed JSON
+- parallel-call enable and disable behavior
+- strict and non-strict structured output
+- refusal, reasoning or thinking, citations, images, documents, and caching
+- usage and rate-limit headers
+- malformed SSE, unknown events, disconnects, duplicate terminal events, and
+  provider errors after partial output
+- stateful response IDs, stateless full-history requests, and retention policy
+- cancellation before dispatch, during streaming, after tool admission, and
+  after an uncertain disconnect
+
+A fixture asserts normalized events, raw-event digest, terminal state, retry
+classification, privacy classification, and whether a second request is safe.
+
+## Setup commands
 
 ```text
-nacre init
-nacre provider add
-nacre provider probe
-nacre provider list
-nacre provider show --effective
-nacre provider set-default <route>
-nacre provider remove <route>
-nacre doctor provider
+laccolith init
+laccolith provider add
+laccolith provider probe <route>
+laccolith provider list
+laccolith provider show --effective <route>
+laccolith provider capabilities <route>
+laccolith provider set-default <route>
+laccolith provider rotate <route>
+laccolith provider remove <route>
+laccolith doctor provider <route>
 ```
 
-The wizard writes a human readable `nacre.toml` plus a credential reference. It
-prefers environment variable references and the operating system credential
-store. It never writes a raw key to the project file, shell history, event log,
-or prompt transcript.
+The first-run wizard follows a goal-oriented flow.
 
-The wizard asks what the user wants to do. It supports a detected local model,
-a direct provider key, an existing signed-in provider CLI, an OpenRouter-style
-router, a headless CI environment reference, and a custom endpoint with an
-explicit request dialect.
+1. Select local model, direct provider key, existing provider CLI login, router,
+   custom endpoint, or headless CI environment.
+2. Detect local endpoints and supported CLIs without reading private secrets.
+3. Select a provider and route dialect, then discover or enter a model ID.
+4. Supply a key through hidden input, `env:NAME`, an OS credential store, or a
+   short-lived token reference.
+5. Validate URL, TLS, redirects, proxy mode, and endpoint allowlist.
+6. Run a metadata check. Ask separately before a billable generation probe.
+7. Show the effective redacted configuration, what data leaves the machine,
+   provider-managed retention, route-specific features, and unavailable
+   features.
+8. Choose defaults for interactive work, verification, review, and cheap
+   background work.
+9. Save only route configuration and credential references to
+   `laccolith.toml`.
 
-## Configuration and credentials
+## Credential and configuration rules
 
-Resolve settings from command-line overrides, process environment references,
-project `nacre.toml`, user `nacre.toml`, credential store references, and safe
-defaults. Show the source of every effective field and redact credentials.
+Resolve fields in this order.
 
-Prefer environment references for CI, OS credential stores for interactive use,
-hidden prompt or stdin for one-off setup, and short-lived OAuth tokens where
-available. Scrub common key patterns from diagnostics. Let users export and
-delete credentials independently of sessions.
+1. Command-line override
+2. Process environment reference
+3. Project `laccolith.toml`
+4. User `laccolith.toml`
+5. OS credential store reference
+6. Safe default
+
+The project file may contain `env:OPENAI_API_KEY`, `keychain:...`, or a
+short-lived token reference. It must not contain raw keys. A one-off hidden
+prompt or stdin value is held only for the process lifetime.
+
+Redaction covers authorization headers, common OpenAI and Anthropic key
+prefixes, cookies, OAuth tokens, credential-like JSON fields, and provider error
+payloads. Redaction runs before event persistence, diagnostic rendering, child
+process launch, and crash reporting.
+
+Routes expose credential rotation, validation, and deletion separately from
+session deletion. The effective configuration view identifies the source of each
+field and includes the credential reference kind without revealing its value.
+
+## Probe and doctor behavior
+
+The probe runs bounded checks in sequence.
+
+1. Parse and canonicalize the route URL and credential reference.
+2. Check DNS, TLS, proxy, response content type, redirect policy, and endpoint
+   allowlist.
+3. Call a model catalog endpoint when available.
+4. Send a small, user-approved generation request only for capabilities that
+   metadata cannot establish. Never send repository context during setup.
+5. Validate stream framing, terminal events, tool-call assembly, structured
+   output, refusal, cancellation, usage, rate-limit headers, and request IDs.
+6. Store the result against provider, endpoint, model, API version, credential
+   scope, and config digests.
+
+`doctor provider` groups failures into discovery, configuration,
+authentication, capability, quota, transport, or provider behavior. Each item
+includes an observed fact, the policy consequence, and a safe next action.
+
+Probe results are not permission. They never grant workspace reads, process
+execution, network access, mutation, or publication authority.
+
+## Reliability and cost controls
+
+One admission owner controls retries, failover, descendant requests, and
+parallel tools. It reserves token and request budgets before dispatch, records
+an attempt ID, and settles the reservation after a terminal event. A disconnect
+after dispatch is `uncertain` until reconciled. The runtime cannot blindly
+repeat a request with an external side effect.
+
+Every route has explicit timeout, concurrency, backoff, `retry-after`, circuit
+breaking, and cancellation rules. Cost is shown as provider-reported, estimated,
+or unknown. A route with no trustworthy cost signal must still enforce local
+request and token budgets.
 
 ## Acceptance gates
 
 ### Setup gate
 
-A clean machine can run `nacre init`, configure a direct provider or local
-endpoint, probe the model, send a redacted test request, and start a headless
-session without editing a config file by hand.
+A clean machine can run `laccolith init`, configure a direct provider or local
+endpoint, probe it without exposing a key, inspect the redacted effective
+configuration, and start a headless session without hand-editing configuration.
 
 ### Protocol gate
 
-Every required profile passes live and recorded event fixtures for text, tool
-calls, partial streams, errors, cancellation, retry, and usage. Unsupported
-features are reported as unavailable. A successful HTTP response alone never
-qualifies a provider profile.
+Every required route passes recorded fixtures for text, tool calls, partial
+streams, errors, cancellation, retry, usage, and redaction. Unsupported
+features are reported as unavailable. A successful HTTP status never qualifies
+an adapter by itself.
 
-### Safety gate
+### Privacy gate
 
-Keys never appear in logs, event files, prompt context, crash reports, child
-arguments, or TUI rendering. Process-dump and redacted-diagnostic fixtures are
-part of the suite.
+Keys and credential-like values never appear in logs, event files, prompt
+context, crash reports, child arguments, or TUI rendering. Raw provider
+payloads are retained only through an explicit bounded policy.
 
 ### Recovery gate
 
 A disconnect or process crash after a request is sent produces an uncertain
-attempt. The runtime can reconcile it or ask the user. It never blindly repeats
-an effect that may have been accepted by the provider.
+attempt. The runtime can reconcile it, resume from local state, or ask the user.
+It never blindly repeats a possibly accepted request.

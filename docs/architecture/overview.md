@@ -4,7 +4,7 @@
 
 ```text
                          ┌──────────────────────────┐
-                         │ nacre TUI / headless │
+                         │ laccolith TUI / headless │
                          └─────────────┬────────────┘
                                        │ events and commands
                          ┌─────────────▼────────────┐
@@ -28,22 +28,22 @@
 
 The project should remain a small set of libraries with one executable.
 
-- `nacre-core` contains pure IDs, paths, digests, event types, tool GADTs,
+- `laccolith-core` contains pure IDs, paths, digests, event types, tool GADTs,
   capability types, and result classifications.
-- `nacre-effects` contains effect declarations and handler interfaces.
-- `nacre-host` owns workspace identity, trust, files, processes, network
+- `laccolith-effects` contains effect declarations and handler interfaces.
+- `laccolith-host` owns workspace identity, trust, files, processes, network
   admission, and mutation transactions.
-- `nacre-provider` owns provider configuration, streaming protocols, OAuth,
+- `laccolith-provider` owns provider configuration, streaming protocols, OAuth,
   retries, and capability catalogs.
-- `nacre-index` owns repository metadata, structural parsing, graph queries,
+- `laccolith-index` owns repository metadata, structural parsing, graph queries,
   generations, and precise producer receipts.
-- `nacre-store` owns SQLite schemas, migrations, event append, projections,
+- `laccolith-store` owns SQLite schemas, migrations, event append, projections,
   retention, and recovery.
-- `nacre-verify` owns candidate staging, toolchain adapters, comparisons,
+- `laccolith-verify` owns candidate staging, toolchain adapters, comparisons,
   bounded investigations, witness replay, and the pure evidence reducer.
-- `nacre-agents` owns built-in roles and user agent loading.
-- `nacre-tui` owns terminal rendering and input state.
-- `bin/nacre` is the only product executable.
+- `laccolith-agents` owns built-in roles and user agent loading.
+- `laccolith-tui` owns terminal rendering and input state.
+- `bin/laccolith` is the only product executable.
 
 ## Effect boundary
 
@@ -88,7 +88,7 @@ The reducer must distinguish:
 
 Formal tools remain external. Lean, TLA+, Alloy, Z3, Coq/Rocq, Souffle, target
 compilers, language servers, and project test runners are admitted through the
-same host execution path. Nacre records the engine identity and observed
+same host execution path. Laccolith records the engine identity and observed
 inputs. It never treats a version probe or caller-supplied success boolean as a
 verification result.
 

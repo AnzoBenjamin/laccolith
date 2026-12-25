@@ -1,162 +1,216 @@
 # Provider protocol and BYOK design
 
-## The compatibility label is too broad
+Research date: 2026-12-26
 
-The product must not model providers as one generic `OpenAI-compatible` or
-`Anthropic-compatible` endpoint. Those labels describe families of dialects.
-Each endpoint has its own request schema, response schema, streaming event
-vocabulary, tool-call behavior, context state model, authentication headers,
-retry semantics, limits, and optional features.
+Provider integrations are protocol adapters. The product cannot safely treat a
+base URL plus an `OpenAI-compatible` label as a complete contract.
 
-The provider layer should use a normalized internal model with versioned
-provider profiles and explicit feature preservation.
+## Why compatibility labels drift
 
-```text
-ProviderProfile
-  identity: provider, endpoint, account scope, model
-  transport: https, proxy, local loopback, cli bridge
-  request dialect: openai-chat, openai-responses, anthropic-messages, native
-  stream dialect: sse-events, data-only-sse, json-lines, cli-events
-  auth: bearer, anthropic-key, oauth, env, local-no-auth
-  capabilities: tools, parallel-tools, images, reasoning, cache, citations,
-                computer-use, structured-output, stateful-responses
-  limits: context, output, rate, concurrency, request bytes, tool calls
-  pricing: optional and explicitly marked as estimated or provider reported
-```
+An endpoint can share a path and a few field names while differing in:
 
-The normalized model must retain provider specific fields that affect behavior.
-Unknown fields are stored only under a namespaced extension map and never
-silently treated as portable semantics.
+- authentication headers and project or workspace scope
+- API version headers and beta feature headers
+- message versus item history and server-managed state
+- streaming framing, event names, ordering, and terminal conditions
+- tool-call identity, partial argument assembly, parallel calls, and strictness
+- structured output, refusal, reasoning, image, document, audio, citation, and
+  prompt-cache behavior
+- model catalogs, context limits, rate limits, usage accounting, and pricing
+- retry, timeout, cancellation, idempotency, and retention behavior
 
-## OpenAI family
+A route profile must select an exact request encoder, stream state machine,
+capability map, authentication method, model discovery method, retry policy, and
+redaction policy. Unknown fields belong under a namespaced extension map and are
+never silently converted into portable semantics.
 
-### Responses API
+## OpenAI Responses
 
-The Responses API is a semantic event stream. A run can emit response lifecycle
-events, text deltas, annotations, refusals, reasoning related items, function
-call argument deltas, function call completion, and errors. Tool calls use a
-call identity and the client sends a correlated function call output in a later
-request. Some models require Responses for tool calling.
+Responses uses typed input and output items. A response can contain messages,
+reasoning items, function calls, function call outputs, refusals, annotations,
+and built-in tool events. Function calls carry a `call_id`; a continuation sends
+a correlated `function_call_output` item.
 
-The provider adapter must assemble a complete response event state machine. It
-must handle repeated terminal events, partial tool arguments, refusals,
-incomplete responses, and a connection that ends before a terminal event.
+The API can carry state with `previous_response_id` or the Conversations API.
+Responses are stored by default, so `store`, retention, and stateless replay are
+privacy choices. If the route is configured stateless, Laccolith must replay
+items itself and preserve any encrypted reasoning items required for a later
+turn.
 
-### Chat Completions
+Streaming is an SSE event stream with lifecycle and item events. The decoder
+must handle partial function arguments, unknown future event types, duplicate or
+missing terminal events, refusal and incomplete states, and a disconnect after
+the provider may have accepted the request.
 
-Chat Completions uses message choices and delta chunks. Tool calls arrive as
-incremental fragments inside choices, and multiple calls may appear in one
-response. Provider implementations vary in whether parallel tool calls are
-supported, whether reasoning fields are exposed, and how JSON schema output is
-enforced.
+Structured outputs are configured differently from Chat Completions. Function
+schemas and result submission also use different shapes. The adapter must keep
+these schemas separate rather than sharing a JSON template with Chat.
 
-### OpenAI compatible servers
+## OpenAI Chat Completions
 
-OpenRouter, vLLM, LM Studio, Ollama, and other servers may implement different
-subsets of Chat Completions, Responses, embeddings, images, or local extensions.
-OpenRouter Responses is stateless and requires the full conversation history.
-LM Studio exposes both compatibility endpoints and a native API with features
-that do not exist on the compatibility endpoints. vLLM documents model
-dependent parallel tool behavior.
+Chat Completions uses a client-managed `messages` transcript and returns
+`choices`. It can produce multiple generations with `n`. Streaming function
+calls arrive as incremental fragments in choice deltas, so the adapter must
+assemble each tool call by choice and tool-call index before validation.
 
-Nacre must probe the endpoint and record the result. A base URL alone cannot
-establish that a model supports tools, Responses, vision, structured output,
-parallel calls, or the declared context size.
+The route has different capabilities from Responses. OpenAI's own migration
+comparison lists built-in tools, MCP, image generation, computer use, code
+interpreter, and reasoning summaries as Responses capabilities. Chat state is
+managed by the client and structured output uses `response_format` instead of
+Responses' `text.format`.
 
-## Anthropic family
+The host validates tool arguments after assembly even when a provider advertises
+strict schemas. A malformed or incomplete argument is a provider failure or an
+incomplete result, never permission to execute a guessed call.
 
-### Messages API
+## Anthropic Messages
 
-Anthropic Messages streams SSE events for message lifecycle, content blocks,
-text deltas, tool-use input deltas, thinking deltas, and message completion.
-Tool use is represented as content blocks with an input schema and a subsequent
-tool-result message. Thinking, citations, PDFs, prompt caching, token budgets,
-and content block ordering are native features.
+Messages is a structured, stateless turn API. System guidance is a top-level
+field and content is an ordered list of blocks. Native blocks cover text, tool
+use, tool results, thinking, citations, images, documents, and provider tools.
 
-### OpenAI compatibility layer
+The native stream is an SSE sequence of `message_start`, content block start,
+content block delta, content block stop, `message_delta`, and `message_stop`, with
+possible `ping` and error events. Tool input is partial JSON in
+`input_json_delta`. Thinking has separate deltas and signatures. Unknown event
+types must be retained for diagnostics and ignored only when they cannot change
+the terminal state.
 
-Anthropic documents its OpenAI compatibility layer as a way to test and compare
-Claude capabilities. It does not expose the full native feature set and is not
-the long-term integration path for most production applications. Nacre should
-use the native Messages adapter whenever Anthropic is the selected provider.
+Parallel tool use is route policy. Anthropic exposes
+`disable_parallel_tool_use` inside `tool_choice`. Laccolith must send all tool
+results for a batch in one user message when the route requires that shape, and
+must never run calls in parallel when the declared dependency graph forbids it.
 
-## Normalized internal request
+Native Anthropic requests require an API version header. Credential scope can
+also require an Anthropic workspace header. The adapter records both values in
+the route identity without retaining the secret.
 
-The agent runtime should issue a provider neutral request containing:
+Prompt caching, thinking display, citations, PDFs, and resumable message
+features are provider-specific capabilities. Cache hints are advisory and must
+not change evidence or authority semantics.
 
-- ordered conversation items with explicit role and content block types
+## Anthropic OpenAI compatibility
+
+Anthropic documents its compatibility layer as a way to test and compare Claude
+through the OpenAI SDK. It is not the production substitute for the native
+Messages API.
+
+The current compatibility documentation states that Responses is unsupported,
+function `strict` is ignored, `reasoning_effort` is ignored, audio and file
+inputs are rejected, prompt caching is unavailable, system and developer
+messages are hoisted and concatenated, and most unrecognized fields are ignored.
+The response does not include native thinking. Some forced tool choices and
+sampling settings are model-dependent errors.
+
+Laccolith exposes this route only when a user explicitly selects it. The route
+shows a feature-loss report, validates tool arguments locally, and refuses to
+claim native Anthropic capabilities from a compatibility response.
+
+## Routers and local servers
+
+### OpenRouter
+
+OpenRouter's Responses endpoint is stateless. It requires the complete history
+on every request and rejects `store` and `previous_response_id`. Provider
+routing metadata and upstream model identity are separate fields. Rate limits,
+pricing, and retry semantics belong to the OpenRouter route unless the provider
+returns a stronger upstream receipt.
+
+### LM Studio
+
+LM Studio offers a native `/api/v1` API alongside OpenAI and Anthropic
+compatibility endpoints. The native API includes model management and stateful
+chat features that do not map to every compatibility endpoint. Laccolith probes
+and selects the native route when the user requests those capabilities.
+
+### vLLM, Ollama, and other OpenAI-compatible servers
+
+These servers implement subsets of Chat Completions and, in some versions,
+Responses. Tool templates, strictness, parallel calls, context sizing, and
+stream details depend on the exact server build and model. vLLM documents that
+parallel tool calls are model-dependent even when the request allows them.
+
+The profile therefore records server identity, model identity, endpoint path,
+observed features, and fixture results. `/models` or a successful text request
+is discovery only.
+
+### CLI bridge
+
+A bridge to an existing provider CLI is a supervised process adapter. It uses
+only a documented command or JSON protocol, records executable identity and
+version, bounds stdout and stderr, scrubs environment values, and observes
+cleanup. It does not read or copy private provider credential files.
+
+## Normalized request and event model
+
+The agent runtime issues a provider-neutral request with:
+
+- ordered conversation items and explicit content block types
 - tool declarations with JSON schemas and safety metadata
-- requested output mode and structured output policy
-- reasoning preference as a capability request, not a universal parameter
-- image, document, or binary references with disclosure policy
-- cache hints where the selected adapter supports them
+- structured-output policy and local validation rules
+- reasoning preference as a capability request
+- image and document references with disclosure policy
+- cache hints where the route supports them
 - deadline, cancellation token, attempt identity, and budget reservation
 
-The adapter translates this to the selected dialect. It returns a normalized
-event stream plus the raw provider event hash and a capability report.
+The adapter returns normalized events and a report containing:
+
+- provider, endpoint, API version, model, route, and adapter versions
+- declared, observed, and effective capabilities
+- state model and retention setting
+- stream framing and terminal state
+- tool-call correlation, argument validity, and parallel behavior
+- usage, rate limits, request ID, and cost estimate or provider-reported cost
+- raw event digest and redacted diagnostics
+
+The normalized event stream has explicit `started`, `delta`, `tool_call`,
+`usage`, `completed`, `failed`, `cancelled`, `incomplete`, and `uncertain`
+states. An adapter may preserve provider-specific details in an extension
+payload, but it may not collapse uncertainty into success.
 
 ## Capability probing
 
-`nacre doctor provider` and the first request can perform bounded probes.
+`laccolith provider probe` performs bounded, redacted discovery.
 
-1. Resolve the endpoint and credentials without printing secrets.
-2. Query a model catalog when the provider exposes one.
-3. Validate TLS, status, content type, and streaming framing.
-4. Run a small user-approved capability probe against the selected model.
-5. Record supported request dialect, event dialect, tools, images, reasoning,
-   structured output, context, output limit, and observed failure behavior.
-6. Cache the result with provider, endpoint, model, date, and configuration
-   digests. Expire it when the endpoint or model identity changes.
+1. Resolve the route and credential reference without printing a secret.
+2. Canonicalize the URL, validate TLS and redirect policy, and identify the
+   configured dialect.
+3. Query a model catalog when the route exposes one.
+4. Ask for explicit consent before a billable generation probe.
+5. Send the smallest request that tests the selected capability. Do not send
+   repository content during setup.
+6. Record stream framing, terminal events, tool-call assembly, structured output,
+   refusal, usage, rate-limit headers, cancellation, and request IDs.
+7. Cache the result against provider, endpoint, model, API version, credential
+   scope, and configuration digests.
 
 Probe results are discovery. They do not grant file, process, network, or
-publication authority.
+publication authority. They expire when the endpoint, model, API version,
+credential scope, or requested feature policy changes.
 
-## BYOK setup experience
+## Reliability and privacy
 
-The first-run setup should start from a goal instead of asking the user to know
-provider vocabulary.
+One admission owner reserves request and token budgets before dispatch, records
+attempt identity, and settles the reservation only after a terminal event. A
+connection that ends after dispatch is an uncertain attempt. Retry requires an
+idempotency or reconciliation policy and must not duplicate an external side
+effect or tool call.
 
-```text
-nacre init
-  1. Choose local model, API key, or existing CLI login
-  2. Choose a provider or paste an endpoint URL
-  3. Enter the key through a hidden prompt or environment reference
-  4. Choose a model from a bounded catalog or enter its ID
-  5. Run a redacted connection and capability probe
-  6. Choose the default route for chat, coding, review, and cheap background work
-  7. Show exactly what will be sent and where it will be stored
-```
-
-The wizard writes a human readable `nacre.toml` plus a credential reference. It
-should prefer environment variable references and the operating system
-credential store. It should never write a raw key to the project file, shell
-history, event log, or prompt transcript.
-
-Useful setup paths include a detected local endpoint, a direct provider key, an
-existing signed-in provider CLI, an OpenRouter-style router, and a headless CI
-environment reference. Each path states its capabilities and limitations.
-
-## Request admission and reliability
-
-Provider calls use one admission owner for retry, failover, descendants, and
-parallel tool attempts. The owner reserves request and token budgets before
-dispatch, records the attempt identity, and settles the reservation after the
-terminal event. A connection that ends after the provider may have accepted the
-request is uncertain. Nacre must not blindly retry a request with external side
-effects or duplicate a tool call without a new idempotency policy.
-
-The provider layer must implement exponential backoff, retry-after handling,
-per-provider concurrency limits, timeout budgets, cancellation, circuit
-breaking, safe failover, token and cost accounting, and redacted diagnostics.
+The provider layer implements route-specific backoff, `retry-after`, timeout
+budgets, cancellation, concurrency limits, circuit breaking, safe failover,
+token and cost accounting, retention policy, and redacted diagnostics. All raw
+request and response payload retention is opt-in and bounded.
 
 ## Sources
 
-- https://developers.openai.com/api/docs/guides/streaming-responses
-- https://developers.openai.com/api/docs/guides/function-calling
-- https://platform.claude.com/docs/en/build-with-claude/streaming
-- https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk
-- https://www.openrouter.ai/docs/api_reference/overview
-- https://www.openrouter.ai/docs/api_reference/responses/overview
-- https://www.openrouter.ai/docs/api_reference/models
-- https://lmstudio.ai/docs/developer/rest
-- https://docs.vllm.ai/en/latest/serving/openai_compatible_server/
+- [OpenAI Responses migration](https://developers.openai.com/api/docs/guides/migrate-to-responses)
+- [OpenAI streaming Responses](https://developers.openai.com/api/docs/guides/streaming-responses)
+- [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling)
+- [Anthropic Messages streaming](https://platform.claude.com/docs/en/build-with-claude/streaming)
+- [Anthropic parallel tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use)
+- [Anthropic OpenAI compatibility limitations](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk)
+- [Anthropic API versioning](https://platform.claude.com/docs/en/api/versioning)
+- [OpenRouter Responses](https://www.openrouter.ai/docs/api_reference/responses/overview)
+- [LM Studio REST API](https://lmstudio.ai/docs/developer/rest)
+- [LM Studio API comparison](https://beta.lmstudio.ai/docs/developer/rest)
+- [vLLM OpenAI-compatible server](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/)

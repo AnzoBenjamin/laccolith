@@ -1,6 +1,6 @@
 # Production workplan
 
-This plan takes Nacre from a research kernel to a production coding CLI.
+This plan takes Laccolith from a research kernel to a production coding CLI.
 It assumes a single native OCaml executable, local BYOK provider calls, and no
 public SDK in the first product release.
 
@@ -10,7 +10,7 @@ come after the execution contracts are stable. Every phase has a runnable gate.
 
 ## Production definition
 
-Nacre is production grade when all of the following are true.
+Laccolith is production grade when all of the following are true.
 
 - A new user can install the binary, configure a provider, trust a workspace,
   run a task, inspect the resulting diff, and resume an interrupted session.
@@ -39,16 +39,16 @@ in implementation work.
 The repository should converge on these libraries and one executable.
 
 ```text
-nacre-core       pure domain types, IDs, paths, digests, errors, reducer
-nacre-effects    typed effect declarations and handler contracts
-nacre-host       workspace authority, files, processes, isolation, trust
-nacre-store      SQLite event log, projections, migrations, recovery
-nacre-provider   BYOK config, streaming providers, OAuth, retry policy
-nacre-index      repository metadata, structure, graph, generations
-nacre-verify     plans, staging, receipts, comparison, investigation
-nacre-agents     built-in roles, prompts, subagents, context compiler
-nacre-tui        terminal state, rendering, input, approvals, projections
-bin/nacre        CLI entrypoint and command routing
+laccolith-core       pure domain types, IDs, paths, digests, errors, reducer
+laccolith-effects    typed effect declarations and handler contracts
+laccolith-host       workspace authority, files, processes, isolation, trust
+laccolith-store      SQLite event log, projections, migrations, recovery
+laccolith-provider   BYOK config, streaming providers, OAuth, retry policy
+laccolith-index      repository metadata, structure, graph, generations
+laccolith-verify     plans, staging, receipts, comparison, investigation
+laccolith-agents     built-in roles, prompts, subagents, context compiler
+laccolith-tui        terminal state, rendering, input, approvals, projections
+bin/laccolith        CLI entrypoint and command routing
 ```
 
 The pure libraries must not import terminal, provider, or filesystem modules.
@@ -110,8 +110,9 @@ table catches planted omissions in freshness, scope, and coverage checks.
   bounded output, and structured process ownership.
 - Implement provider configuration loading with secret redaction and explicit
   trust boundaries.
-- Implement one OpenAI compatible streaming provider and one Anthropic
-  compatible streaming provider behind a common typed interface.
+- Implement OpenAI Responses, OpenAI Chat Completions, and Anthropic Messages
+  as separate streaming adapters behind a normalized typed interface. Add an
+  explicit compatibility route only with its own decoder and fixtures.
 - Implement a deterministic fake provider and a local HTTP fixture server.
 - Implement `read_file` and `run_process` with workspace scoping and JSON events.
 - Implement one checkpoint event, restart reconstruction, and an explicit
@@ -328,7 +329,7 @@ usable.
   credential exposure, malicious MCP servers, plugin escape, and log leakage.
 - Produce release binaries, checksums, signatures, manifests, SBOM/license
   records, and clean-machine smoke receipts.
-- Add `nacre doctor` for installation, provider, trust, platform, and state
+- Add `laccolith doctor` for installation, provider, trust, platform, and state
   diagnostics.
 - Write user guides for configuration, permissions, sessions, evidence,
   plugins, privacy, and recovery.
@@ -407,3 +408,47 @@ The first release is ready when a user can trust the CLI to tell the truth about
 what it did, what it proved, what it could not check, and whether its changes
 were safely applied.
 
+
+## Research-derived release controls
+
+The production gate also requires the decisions in
+`docs/research/technical-gaps-and-decisions.md` and the route details in
+`docs/research/provider-protocols.md`.
+
+### OCaml boundary controls
+
+- Keep the pure kernel independent of Eio, HTTP, terminal, and filesystem
+  modules.
+- Keep all effect continuations process-local. Recovery is always event based.
+- Keep domain parallelism behind owned queues or message passing and record
+  worker identity in receipts.
+- Keep compiler-libs producers versioned and separate from the portable index.
+- Treat Dynlink as trusted in-process loading only. Untrusted extensions use a
+  supervised process or a qualified WASM boundary.
+- Reject `Marshal`, raw polymorphic variants, and unchecked C values at durable
+  persistence boundaries.
+
+### Provider drift controls
+
+- Every route has a source manifest with documentation URL, retrieval date,
+  API version, adapter version, fixture set, and observed capability digest.
+- OpenAI Responses, OpenAI Chat, Anthropic Messages, Anthropic compatibility,
+  routers, local native APIs, and CLI bridges cannot share a decoder or a
+  capability claim without a route-specific fixture.
+- `declared`, `observed`, `effective`, and `unavailable` capability states are
+  stored separately. A model catalog or HTTP success response is discovery only.
+- Provider state and retention are explicit user-visible settings. A route that
+  stores remote state cannot be treated as equivalent to a stateless route.
+- Any stream ending after dispatch is uncertain until reconciled. Retry and
+  failover are owned by one admission coordinator.
+
+### BYOK quality controls
+
+- Setup separates authentication checks from billable generation probes.
+- The effective configuration view identifies every source and shows the data
+  destination, retention, route limitations, and cost signal.
+- Credential references, redaction, rotation, deletion, endpoint validation,
+  and CLI bridge supervision each have positive, negative, and unavailable
+  fixtures.
+- Provider setup never sends repository content. Capability probes use a small
+  synthetic prompt and require user approval when they can consume quota.

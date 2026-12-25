@@ -2,7 +2,7 @@
 
 ## Product identity
 
-Nacre is a local coding environment that places the agent’s actions inside
+Laccolith is a local coding environment that places the agent’s actions inside
 an inspectable execution model. It does not host inference, sell model access,
 or proxy provider calls. Users configure their own providers and keys. The
 local process owns repository context, tool execution, changes, validation,

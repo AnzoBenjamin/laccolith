@@ -4,7 +4,7 @@ The earlier plan used effects, GADTs, modules, and Eio. This matrix adds the
 features that matter for a production implementation and defines where they
 belong.
 
-| Feature | Nacre use | Boundary or caution |
+| Feature | Laccolith use | Boundary or caution |
 |---|---|---|
 | Algebraic data types | Events, claims, tool results, failure states, policies | Keep serialized forms versioned |
 | GADTs | Request/result coupling for tools and typed effects | Pack heterogeneous values at the host boundary |
@@ -54,3 +54,19 @@ Session lifecycle, provider stream assembly, mutation transactions, and evidence
 reduction should each have a pure transition function. Eio performs the I/O at
 the edges. This makes crash points and event replay testable without pretending
 that a mock is an independent proof.
+
+## Boundary features that were previously missing
+
+| Feature | Use | Boundary or caution |
+|---|---|---|
+| `Atomic`, `Mutex`, `Condition`, domain-local storage | Store ownership, bounded queues, domain coordination | Keep authority in one owner and make synchronization observable |
+| `Ephemeron`, weak tables | Memory bounded caches for parsed trees and provider metadata | Never use as durable memory or evidence |
+| `Dynarray`, immutable arrays | Event buffers, index tables, ordered output | Do not expose mutable arrays across the core boundary |
+| `compiler-libs` and `Parsetree` | Precise OCaml source producers | Compiler-version coupled. Keep a portable parser baseline |
+| `Dynlink` | Trusted in-process OCaml extensions | Native support is platform constrained and not an isolation boundary |
+| Eio mocks and runtime event traces | Deterministic host fixtures and local diagnostics | Mocks do not establish OS enforcement |
+| Dune lock files and `-opaque` | Reproducible dependency and interface builds | Release builds still need clean-host receipts |
+| Native complete executable | Distribution without a runtime install | C libraries and platform bindings still need qualification |
+| `Format` and typed printers | Human output and stable projections | Human text cannot be the machine protocol |
+| `Marshal` | None for durable Laccolith data | Not a versioned or trusted wire format |
+| Ownership and borrowing | No direct OCaml feature | Compensate with abstract types and runtime admission |

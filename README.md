@@ -35,6 +35,8 @@ tools can use the same execution engine as the TUI.
 - `docs/roadmap/` contains the staged implementation plan and gates.
 - `.agents/` contains repository level working rules for future agents.
 
+The production sequencing document is [Production workplan](docs/roadmap/production-workplan.md).
+
 ## Current status
 
 This is a research and architecture repository. The executable kernel is

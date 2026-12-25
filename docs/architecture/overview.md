@@ -4,7 +4,7 @@
 
 ```text
                          ┌──────────────────────────┐
-                         │  openbuff TUI / headless │
+                         │ ocamlbuff TUI / headless │
                          └─────────────┬────────────┘
                                        │ events and commands
                          ┌─────────────▼────────────┐

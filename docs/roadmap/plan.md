@@ -10,7 +10,7 @@ capabilities, and evidence the center of the implementation.
 
 Deliver a minimal headless executable with:
 
-- `openbuff.json`-style provider configuration
+- `ocamlbuff.json` provider configuration
 - one OpenAI-compatible streaming request
 - one Anthropic-compatible streaming request
 - cancellation and timeout

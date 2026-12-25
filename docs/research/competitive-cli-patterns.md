@@ -10,7 +10,7 @@ hooks, skills, subagents, context compaction, and MCP. Its useful lesson is to
 make the execution policy visible and configurable, keep subagents in separate
 context windows, and preserve a user controlled recovery path for file changes.
 
-Ocamlbuff should improve the checkpoint model by recording content addressed
+Nacre should improve the checkpoint model by recording content addressed
 bases, exact postimages, and authority state. A file snapshot alone is not
 enough to recover a multi-file transaction or a remote side effect.
 
@@ -21,7 +21,7 @@ supports resumable sessions, subagents, MCP, image context, and machine usable
 terminal operation. The useful lesson is that routine work can proceed inside a
 bounded sandbox while escalation remains explicit.
 
-Ocamlbuff should make the policy part of every receipt. A receipt names the
+Nacre should make the policy part of every receipt. A receipt names the
 enforcement backend, executable identity, environment scope, limits, and cleanup
 observation.
 
@@ -32,7 +32,7 @@ modes, in-chat commands, and tight Git integration. The useful lesson is to give
 the model a compact structural map and a clear way to separate planning from
 editing.
 
-Ocamlbuff should extend this with a graph index, source selectors, a read basis
+Nacre should extend this with a graph index, source selectors, a read basis
 for edits, and a visible candidate branch. The repository map should be a
 retrieval aid, never mutation authority.
 
@@ -43,7 +43,7 @@ browser and terminal tools, and a strong workspace-oriented interaction model.
 The useful lesson is to keep the user informed about the next consequential
 effect instead of hiding all work behind one assistant message.
 
-Ocamlbuff should make approval typed and scoped. Approval for a read, a shell
+Nacre should make approval typed and scoped. Approval for a read, a shell
 command, a candidate publication, and a network target should be different
 capabilities.
 
@@ -53,7 +53,7 @@ Continue combines agent, chat, edit, autocomplete, and terminal modes with
 retrieval and post-processing. Its useful lesson is that interactive assistance
 and autonomous tasks need different latency and context policies.
 
-Ocamlbuff should keep autocomplete out of the main agent authority path. Fast
+Nacre should keep autocomplete out of the main agent authority path. Fast
 suggestion requests can use a separate budget and cache, while edits and
 verification remain on the durable effect and evidence path.
 

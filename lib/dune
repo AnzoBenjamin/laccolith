@@ -1,4 +1,4 @@
 (library
- (name ocamlbuff_core)
- (public_name ocamlbuff.core))
+ (name nacre_core)
+ (public_name nacre.core))
 

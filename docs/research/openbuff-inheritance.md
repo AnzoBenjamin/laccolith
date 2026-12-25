@@ -53,7 +53,7 @@ case, and an honest unavailable state before it is considered complete.
 ## Toolchain verification source
 
 The main reference is the Openbuff toolchain-verification plan at
-`../.agents/sessions/toolchain-verification/PLAN.md`. Ocamlbuff should preserve
+`../.agents/sessions/toolchain-verification/PLAN.md`. Nacre should preserve
 its distinction between planned, scaffolding, working integration, accepted
 capability, and shipped capability. A descriptor, parser, or simulated callback
 does not close a feature row.

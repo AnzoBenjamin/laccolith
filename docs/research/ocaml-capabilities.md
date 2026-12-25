@@ -55,7 +55,7 @@ platform authority automatic. Filesystem race resistance, process groups,
 terminal modes, Seatbelt, Linux namespaces, and Windows job controls still need
 careful bindings and host-specific tests.
 
-The repository should isolate those operations in `ocamlbuff-native` modules.
+The repository should isolate those operations in `nacre-native` modules.
 The core must receive observations and capabilities through typed interfaces,
 never raw descriptors or unrestricted path strings.
 

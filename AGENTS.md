@@ -1,6 +1,6 @@
-# Ocamlbuff repository instructions
+# Nacre repository instructions
 
-Ocamlbuff is a separate coding CLI design and implementation project. It is
+Nacre is a separate coding CLI design and implementation project. It is
 not a port branch of Openbuff and must not add files to the parent repository.
 
 ## Product constraints

@@ -1,6 +1,6 @@
-# Ocamlbuff
+# Nacre
 
-Ocamlbuff is a proposed local-first, BYOK coding CLI built around OCaml 5.
+Nacre is a proposed local-first, BYOK coding CLI built around OCaml 5.
 It is a separate product from Openbuff. This repository contains the design,
 research, architecture decisions, and the first small executable kernel.
 
@@ -31,11 +31,13 @@ tools can use the same execution engine as the TUI.
 - `docs/product-vision.md` describes the product and user experience.
 - `docs/architecture/` describes the host, effects, capabilities, storage, and
   extension model.
-- `docs/research/` records research on OCaml and existing coding CLIs.
+- `docs/research/` records research on OCaml, existing coding CLIs, provider
+  protocols, and the provisional product name.
 - `docs/roadmap/` contains the staged implementation plan and gates.
 - `.agents/` contains repository level working rules for future agents.
 
 The production sequencing document is [Production workplan](docs/roadmap/production-workplan.md).
+The provider and BYOK expansion is [Provider and setup plan](docs/roadmap/provider-and-setup-plan.md).
 
 ## Current status
 

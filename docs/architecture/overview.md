@@ -4,7 +4,7 @@
 
 ```text
                          ┌──────────────────────────┐
-                         │ ocamlbuff TUI / headless │
+                         │ nacre TUI / headless │
                          └─────────────┬────────────┘
                                        │ events and commands
                          ┌─────────────▼────────────┐
@@ -28,22 +28,22 @@
 
 The project should remain a small set of libraries with one executable.
 
-- `ocamlbuff-core` contains pure IDs, paths, digests, event types, tool GADTs,
+- `nacre-core` contains pure IDs, paths, digests, event types, tool GADTs,
   capability types, and result classifications.
-- `ocamlbuff-effects` contains effect declarations and handler interfaces.
-- `ocamlbuff-host` owns workspace identity, trust, files, processes, network
+- `nacre-effects` contains effect declarations and handler interfaces.
+- `nacre-host` owns workspace identity, trust, files, processes, network
   admission, and mutation transactions.
-- `ocamlbuff-provider` owns provider configuration, streaming protocols, OAuth,
+- `nacre-provider` owns provider configuration, streaming protocols, OAuth,
   retries, and capability catalogs.
-- `ocamlbuff-index` owns repository metadata, structural parsing, graph queries,
+- `nacre-index` owns repository metadata, structural parsing, graph queries,
   generations, and precise producer receipts.
-- `ocamlbuff-store` owns SQLite schemas, migrations, event append, projections,
+- `nacre-store` owns SQLite schemas, migrations, event append, projections,
   retention, and recovery.
-- `ocamlbuff-verify` owns candidate staging, toolchain adapters, comparisons,
+- `nacre-verify` owns candidate staging, toolchain adapters, comparisons,
   bounded investigations, witness replay, and the pure evidence reducer.
-- `ocamlbuff-agents` owns built-in roles and user agent loading.
-- `ocamlbuff-tui` owns terminal rendering and input state.
-- `bin/ocamlbuff` is the only product executable.
+- `nacre-agents` owns built-in roles and user agent loading.
+- `nacre-tui` owns terminal rendering and input state.
+- `bin/nacre` is the only product executable.
 
 ## Effect boundary
 
@@ -88,7 +88,7 @@ The reducer must distinguish:
 
 Formal tools remain external. Lean, TLA+, Alloy, Z3, Coq/Rocq, Souffle, target
 compilers, language servers, and project test runners are admitted through the
-same host execution path. Ocamlbuff records the engine identity and observed
+same host execution path. Nacre records the engine identity and observed
 inputs. It never treats a version probe or caller-supplied success boolean as a
 verification result.
 

@@ -1,6 +1,6 @@
 # Production workplan
 
-This plan takes Ocamlbuff from a research kernel to a production coding CLI.
+This plan takes Nacre from a research kernel to a production coding CLI.
 It assumes a single native OCaml executable, local BYOK provider calls, and no
 public SDK in the first product release.
 
@@ -10,7 +10,7 @@ come after the execution contracts are stable. Every phase has a runnable gate.
 
 ## Production definition
 
-Ocamlbuff is production grade when all of the following are true.
+Nacre is production grade when all of the following are true.
 
 - A new user can install the binary, configure a provider, trust a workspace,
   run a task, inspect the resulting diff, and resume an interrupted session.
@@ -39,16 +39,16 @@ in implementation work.
 The repository should converge on these libraries and one executable.
 
 ```text
-ocamlbuff-core       pure domain types, IDs, paths, digests, errors, reducer
-ocamlbuff-effects    typed effect declarations and handler contracts
-ocamlbuff-host       workspace authority, files, processes, isolation, trust
-ocamlbuff-store      SQLite event log, projections, migrations, recovery
-ocamlbuff-provider   BYOK config, streaming providers, OAuth, retry policy
-ocamlbuff-index      repository metadata, structure, graph, generations
-ocamlbuff-verify     plans, staging, receipts, comparison, investigation
-ocamlbuff-agents     built-in roles, prompts, subagents, context compiler
-ocamlbuff-tui        terminal state, rendering, input, approvals, projections
-bin/ocamlbuff        CLI entrypoint and command routing
+nacre-core       pure domain types, IDs, paths, digests, errors, reducer
+nacre-effects    typed effect declarations and handler contracts
+nacre-host       workspace authority, files, processes, isolation, trust
+nacre-store      SQLite event log, projections, migrations, recovery
+nacre-provider   BYOK config, streaming providers, OAuth, retry policy
+nacre-index      repository metadata, structure, graph, generations
+nacre-verify     plans, staging, receipts, comparison, investigation
+nacre-agents     built-in roles, prompts, subagents, context compiler
+nacre-tui        terminal state, rendering, input, approvals, projections
+bin/nacre        CLI entrypoint and command routing
 ```
 
 The pure libraries must not import terminal, provider, or filesystem modules.
@@ -256,7 +256,9 @@ Compaction retains control state, active obligations, and pinned evidence refs.
 
 ### Deliverables
 
-- Complete OpenAI compatible route variants and Anthropic compatible streaming.
+- Complete the explicit provider profiles and dialects described in
+  `docs/research/provider-protocols.md`. Compatibility labels alone are not
+  sufficient for a production integration.
 - Add ChatGPT/OAuth only after token storage, refresh, revocation, and failure
   behavior are explicitly specified.
 - Implement retries and failover under one admission owner with durable
@@ -326,7 +328,7 @@ usable.
   credential exposure, malicious MCP servers, plugin escape, and log leakage.
 - Produce release binaries, checksums, signatures, manifests, SBOM/license
   records, and clean-machine smoke receipts.
-- Add `ocamlbuff doctor` for installation, provider, trust, platform, and state
+- Add `nacre doctor` for installation, provider, trust, platform, and state
   diagnostics.
 - Write user guides for configuration, permissions, sessions, evidence,
   plugins, privacy, and recovery.

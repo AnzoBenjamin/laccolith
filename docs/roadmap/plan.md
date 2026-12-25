@@ -1,4 +1,4 @@
-# Ocamlbuff implementation plan
+# Nacre implementation plan
 
 ## Goal
 
@@ -10,7 +10,7 @@ capabilities, and evidence the center of the implementation.
 
 Deliver a minimal headless executable with:
 
-- `ocamlbuff.json` provider configuration
+- `nacre.json` provider configuration
 - one OpenAI-compatible streaming request
 - one Anthropic-compatible streaming request
 - cancellation and timeout
@@ -88,7 +88,7 @@ receipt.
 
 ## Phase 8 — Qualification and release
 
-Run paired BuffBench-style tasks against a frozen baseline. Measure completion
+Run paired agent benchmark tasks against a frozen baseline. Measure completion
 quality, stale-write refusal, recovery, latency, memory, binary size, startup,
 and evidence completeness. Qualify Linux, macOS, and Windows independently.
 

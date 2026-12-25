@@ -1,0 +1,5 @@
+(executable
+ (name ocamlbuff)
+ (public_name ocamlbuff)
+ (libraries ocamlbuff_core))
+

@@ -1,0 +1,81 @@
+# What OCaml offers this product
+
+This assessment focuses on language and runtime capabilities rather than
+developer popularity.
+
+## Algebraic modeling
+
+OCaml algebraic data types and exhaustive pattern matching fit agent protocols,
+tool results, verification outcomes, and durable event schemas. GADTs can tie a
+request constructor to its result type. Abstract modules can hide capability
+constructors so only the authority implementation can mint them.
+
+The design should use these features for the stable domain model rather than
+for every transport detail. Serialized values still need explicit schema
+versions and runtime validation at process and plugin boundaries.
+
+## Modules and functors
+
+Module signatures can define the minimum services required by a subsystem. A
+functor can build a reducer, agent runtime, or store over a specific service
+implementation. This gives live execution, deterministic tests, replay, and
+fault injection a common structure without passing a giant record through every
+function.
+
+The design should prefer first class modules or explicit records when runtime
+selection matters. Functors are most useful for stable compile time variation,
+not as a replacement for every dependency injection decision.
+
+## Effects
+
+OCaml 5 effect handlers support resumable operations and delimited
+continuations. They can represent agent requests for a model call, tool call,
+approval, checkpoint, or verification run. The handler decides whether the
+operation runs live, returns a deterministic fixture, or resumes from a stored
+event.
+
+Effect continuations are process-local. Durable recovery must therefore store a
+typed event and enough state to reconstruct the computation. A continuation
+cannot itself be treated as a durable checkpoint.
+
+## Eio and structured host operations
+
+Eio supplies fibers, switches, cancellation, promises, streams, networking,
+filesystems, processes, clocks, and test mocks. Its switch model gives the host
+an explicit place to stop owned work and release resources.
+
+The host should expose Eio resources through narrow interfaces. Core policy
+modules should not depend directly on Eio so reducers remain deterministic and
+portable.
+
+## Native execution and the boundary of the language
+
+OCaml can produce native executables and can call C libraries. It does not make
+platform authority automatic. Filesystem race resistance, process groups,
+terminal modes, Seatbelt, Linux namespaces, and Windows job controls still need
+careful bindings and host-specific tests.
+
+The repository should isolate those operations in `ocamlbuff-native` modules.
+The core must receive observations and capabilities through typed interfaces,
+never raw descriptors or unrestricted path strings.
+
+## What OCaml can do better than the existing Openbuff design
+
+- Keep the tool request and result relationship in the type system.
+- Make agent effects explicit without callback chains or untyped event unions.
+- Compile live, replay, and deterministic handlers from one domain model.
+- Express verification reducers as small pure functions with exhaustive cases.
+- Use module boundaries to make trust and capability dependencies visible.
+- Represent incomplete, contradictory, and blocked states without exceptions
+  disguised as success.
+
+## What still needs engineering
+
+- Cross-platform process and sandbox bindings.
+- Tree-sitter or equivalent structural parsing bindings.
+- SQLite storage and migrations.
+- HTTP, streaming response, OAuth, and MCP transports.
+- A terminal UI with input editing, markdown, diffs, panes, and resize support.
+- A plugin ABI with explicit capability grants and deterministic limits.
+- Reproducible packaging for Linux, macOS, and Windows.
+

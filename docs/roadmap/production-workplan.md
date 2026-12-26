@@ -34,6 +34,48 @@ performance targets, provider list, retention policy, and release channels in a
 versioned product requirements document. These choices must not remain implicit
 in implementation work.
 
+## Full product delivery bands
+
+The complete feature set is the production target. Delivery bands describe
+construction order and dependency boundaries. A feature moves from planned to
+scaffolding, working integration, accepted capability, and shipped only after
+its own evidence gates pass.
+
+### Band A — Host and authority foundation
+
+Build the pure command and event model, Eio host, provider routes, workspace
+identity, trust policy, guarded direct edits, isolated workspaces, durable
+journal, recovery, process supervision, and headless JSON surface.
+
+### Band B — Agent and repository intelligence
+
+Build the full role model, subagents, context compiler, compaction, retrieval
+baseline, structural and graph index, memory records, semantic memory
+promotion, and TUI projections over the same host journal.
+
+### Band C — Verification and external engines
+
+Build project validation profiles, toolchain verification plans, candidate
+staging, comparison, bounded investigation, witness replay, formal adapters,
+polyglot profiles, and evidence qualification. Each external engine has an
+independent support row and host receipt.
+
+### Band D — Extensions and managed collaboration
+
+Build hooks, skills, MCP, browser and visual tools, supervised plugins, WASM
+where justified, editor integration, language server producers, worktree
+leases, managed jobs, publication, import, and export.
+
+### Band E — Qualification and release
+
+Qualify every advertised feature and host independently through security,
+recovery, fault injection, performance, compatibility, packaging, and clean
+machine release gates.
+
+The bands are sequencing constraints. They do not authorize dropping a product
+capability when a band is hard. A difficult feature remains planned with an
+honest maturity state until its own acceptance gate passes.
+
 ## Workstream layout
 
 The repository should converge on these libraries and one executable.
@@ -70,7 +112,9 @@ mode.
 - Add reproducible build metadata, dependency lock policy, generated version
   information, and a clean checkout build.
 - Choose package candidates through small runnable probes for Eio, SQLite,
-  HTTP/SSE, JSON, terminal UI, tree-sitter, process isolation, and OAuth.
+  HTTP/SSE, JSON, terminal UI, process control, OAuth, parser bindings, and
+  extension runtimes. Each candidate enters its own qualification gate before
+  the feature that depends on it is marked working.
 
 ### Gate P0
 
@@ -85,7 +129,8 @@ allowed to depend on an unqualified package choice.
 
 - Define abstract types for workspace, project, run, actor, task, path, digest,
   revision, operation, capability, artifact, receipt, claim, and evidence.
-- Define GADT tool calls whose result type is tied to the request constructor.
+- Define versioned command and result ADTs. Use small internal GADTs only where
+  request/result coupling is erased before persistence.
 - Define explicit result states: success, failed, blocked, incomplete,
   unavailable, cancelled, and uncertain.
 - Define the versioned event envelope used by live, headless, replay, and TUI
@@ -110,11 +155,14 @@ table catches planted omissions in freshness, scope, and coverage checks.
   bounded output, and structured process ownership.
 - Implement provider configuration loading with secret redaction and explicit
   trust boundaries.
-- Implement OpenAI Responses, OpenAI Chat Completions, and Anthropic Messages
-  as separate streaming adapters behind a normalized typed interface. Add an
-  explicit compatibility route only with its own decoder and fixtures.
+- Implement native OpenAI Responses and Anthropic Messages routes plus one
+  qualified local or router route behind a normalized typed interface. Keep
+  OpenAI Chat, compatibility routes, and CLI bridges separate with their own
+  decoder and fixtures when they enter qualification.
 - Implement a deterministic fake provider and a local HTTP fixture server.
 - Implement `read_file` and `run_process` with workspace scoping and JSON events.
+- Implement the initial append-only journal for admissions, results, checkpoints,
+  and artifact references. The full projection store follows in Phase 4.
 - Implement one checkpoint event, restart reconstruction, and an explicit
   uncertain-effect state.
 - Provide a headless command that streams events without the TUI.
@@ -138,7 +186,10 @@ OCaml and the selected host libraries can support the product’s basic loop.
 - Issue abstract read capabilities with path, scope, run, generation, and basis.
 - Implement exact conditional create, update, delete, move, and no-clobber
   operations.
-- Implement a cooperative mutation broker and durable operation journal.
+- Make direct guarded edits the default mutation mode. Use isolated worktrees
+  or overlays for explicitly risky or multi-file tasks.
+- Extend the initial journal into a cooperative mutation broker and durable
+  operation journal. Do not start a mutation without a journal admission.
 - Implement multi-file transaction preflight, commit, rollback, and recovery.
 - Recheck generation, bytes, path identity, and approval at the write fence.
 - Add symlink, FIFO, hardlink, directory replacement, permission, and external
@@ -158,7 +209,8 @@ operation identity is reconciled.
 
 ### Deliverables
 
-- Choose and qualify the SQLite binding and migration mechanism.
+- Qualify the SQLite binding and migration mechanism selected for the initial
+  journal.
 - Implement an append-only event source with atomic event and artifact refs.
 - Add projections for runs, effects, workspaces, capabilities, changes,
   approvals, receipts, claims, and errors.
@@ -233,24 +285,25 @@ Repeated queries over unchanged input return equivalent results. Edits and
 
 ### Deliverables
 
-- Implement agent computations over typed effects.
-- Add live, replay, and deterministic handlers without separate agent logic.
+- Implement agent computations over versioned commands and explicit host
+  results. Local effects may be used inside the live interpreter.
+- Add live, replay, and deterministic interpreters without separate agent logic.
 - Add prompt loading with trusted scopes, tool declarations, role metadata, and
   versioned built-in prompts.
-- Implement scout, planner, implementer, verifier, investigator, reviewer, and
-  archivist roles.
-- Add authenticated subagent tasks, bounded child context, and typed reports.
-- Add context budget accounting, semantic compaction, pinned control state,
-  retrieval caching, and progressive disclosure.
-- Add durable memory layers with source links, dependency validity, privacy
-  scopes, expiry, correction, supersession, and forgetting.
-- Add a post-turn extraction outbox with poison-job quarantine.
+- Implement planner, implementer, and verifier responsibilities first. Keep
+  scouting as a planner mode and review as a policy step.
+- Add context budget accounting, pinned control state, retrieval caching, and
+  bounded compaction.
+- Store recoverable session records and explicit pinned notes, then add semantic
+  memory extraction through the same governed record and invalidation model.
+- Add subagents after single-run authority and recovery are stable, using the
+  same command, budget, cancellation, and evidence contracts.
 
 ### Gate P7
 
 The agent can complete a read-only task, an edit task, and a failed validation
-task through the same effect runtime. A replay produces the same event and
-decision sequence. A child cannot mint authority or bypass its captured role.
+task through the same command interpreter. Replay consumes recorded results,
+resume reconciles unsettled admissions, and reexecute creates a new attempt.
 Compaction retains control state, active obligations, and pinned evidence refs.
 
 ## Phase 8 — Provider completeness and external tools
@@ -265,17 +318,20 @@ Compaction retains control state, active obligations, and pinned evidence refs.
 - Implement retries and failover under one admission owner with durable
   reservations and no duplicate external side effects.
 - Add provider capability catalogs with exact route and model identity.
-- Implement MCP client and server transports with per-server tool grants.
+- Add route-specific provider profiles and capability fixtures.
 - Implement hooks and skills with trust, scope, lifecycle, and failure policy.
-- Add browser or visual tools only as isolated capabilities with explicit
-  external-target admission.
+- Keep MCP, browser, and visual tools behind their external target admission
+  and extension supervision gates while the host foundation is being built.
 
 ### Gate P8
 
-Provider and MCP fixtures cover malformed messages, partial streams, disconnects,
-duplicate events, cancellation, retry, and credential redaction. An untrusted
-server cannot obtain tools outside its grant. Remote side effects require an
-explicit target and are never silently retried after uncertain completion.
+Provider route fixtures cover malformed messages, partial streams, disconnects,
+duplicate events, cancellation, retry, and credential redaction. MCP and other
+remote extension fixtures are required when those extension capabilities are
+being qualified.
+An untrusted extension cannot obtain tools outside its grant. Remote side
+effects require an explicit target and are never silently retried after
+uncertain completion.
 
 ## Phase 9 — TUI and CLI experience
 
@@ -302,8 +358,9 @@ approval, resize, reconnect, and session resume work on each supported host.
 ### Deliverables
 
 - Define the Markdown/TOML agent and skill format with schema validation.
-- Add a reviewed plugin ABI only after the core host capability model is stable.
-- Prefer a deterministic WASM ABI for untrusted programmatic extensions.
+- Add supervised process extensions before considering a WASM ABI.
+- Add a qualified WASM ABI only after runtime, resource, and schema controls are
+  proven. Never use Dynlink as the untrusted extension boundary.
 - Add language server integrations and editor protocol support through adapters.
 - Add worktree coordination and managed jobs after single-workspace recovery is
   stable.
@@ -383,7 +440,8 @@ and a retained receipt showing which implementation actually ran.
 ## Recommended sequencing after Phase 2
 
 Once the vertical slice and workspace authority are stable, the following lanes
-can proceed in parallel while preserving the gates.
+can proceed in parallel while preserving the gates. They implement the complete
+feature set rather than alternate product scopes.
 
 - **Data lane** — store, event recovery, evidence graph, and memory projections.
 - **Intelligence lane** — indexing, parsing, generations, and query retrieval.
@@ -395,19 +453,20 @@ can proceed in parallel while preserving the gates.
 The lanes must integrate through versioned core events and capability contracts.
 No lane may create a private mutation or evidence semantics.
 
-## First production milestone
+## Production milestone
 
-The first useful release should be deliberately smaller than the full vision.
-It should support one workspace, two BYOK provider families, repository search,
-read-only investigation, guarded edits, bounded validation, session resume, and
-the evidence panel. MCP, browser tools, multi-worktree coordination, broad
-language servers, and advanced memory can follow after the authority and
-recovery model has survived real use.
+The production milestone is the complete product described in
+`docs/roadmap/feature-map.md`. A release is ready when the user can configure
+BYOK routes, run all built in roles and subagents, inspect and modify a
+workspace through direct or isolated modes, retrieve repository intelligence,
+run project and formal/polyglot verification profiles, inspect evidence and
+memory, use qualified extensions and browser tools, resume or replay sessions,
+and automate the same work through headless JSON.
 
-The first release is ready when a user can trust the CLI to tell the truth about
-what it did, what it proved, what it could not check, and whether its changes
-were safely applied.
-
+Each feature reports its maturity and host coverage independently. A missing
+provider capability, unavailable OS enforcement, incomplete index producer, or
+unqualified extension is visible as unavailable or incomplete and cannot be
+presented as shipped.
 
 ## Research-derived release controls
 

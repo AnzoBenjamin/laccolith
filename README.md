@@ -19,7 +19,9 @@ an effect, approve a capability escalation, inspect the evidence behind a claim,
 resume a checkpoint, or replay a prior investigation.
 
 Useful commands include `/plan`, `/inspect`, `/run`, `/verify`, `/investigate`,
-`/review`, `/replay`, `/context`, `/provider`, `/trust`, and `/worktree`.
+`/review`, `/replay`, `/context`, `/provider`, `/trust`, `/worktree`, and
+`/memory`. Every command is a projection over the same host command and event
+protocol.
 
 Headless mode emits versioned JSON events and receipts so CI, scripts, and other
 tools can use the same execution engine as the TUI.
@@ -32,12 +34,13 @@ tools can use the same execution engine as the TUI.
 - `docs/architecture/` describes the host, effects, capabilities, storage, and
   extension model.
 - `docs/research/` records research on OCaml, existing coding CLIs, provider
-  protocols, and the provisional product name.
+  protocols, the feature suitability review, and the provisional product name.
 - `docs/roadmap/` contains the staged implementation plan and gates.
 - `.agents/` contains repository level working rules for future agents.
 
 The production sequencing document is [Production workplan](docs/roadmap/production-workplan.md).
 The provider and BYOK expansion is [Provider and setup plan](docs/roadmap/provider-and-setup-plan.md).
+The feature review is [Feature set review](docs/research/feature-set-review.md).
 
 ## Current status
 

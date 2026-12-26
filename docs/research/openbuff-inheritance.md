@@ -58,3 +58,36 @@ its distinction between planned, scaffolding, working integration, accepted
 capability, and shipped capability. A descriptor, parser, or simulated callback
 does not close a feature row.
 
+
+## Inheritance review
+
+Openbuff provides a strong source of safety contracts, but Laccolith does not
+inherit every subsystem at the same release priority.
+
+### Keep for the first production loop
+
+- Exact basis checks, no-clobber writes, protected path handling, and
+  postimage receipts.
+- Host-owned process admission, output bounds, cleanup observation, and
+  explicit uncertain outcomes.
+- Versioned claims and receipts with freshness, coverage, contradiction, and
+  unavailable states.
+- Bounded repository retrieval with generation identity and honest partial
+  coverage.
+- Local BYOK routing with redacted configuration and one retry/admission owner.
+- Headless and interactive projections over one host journal.
+
+### Rewrite before implementation
+
+- Replace the inherited “typed effects everywhere” framing with a versioned
+  command and event algebra. Local OCaml effects may implement the interpreter,
+  but are not the recovery protocol.
+- Use direct guarded edits for ordinary work and isolated worktrees or overlays
+  for risky tasks. Keep immutable candidates for verification comparisons.
+- Replace approval on every conceptual capability with risk classes and a
+  workspace policy that allows bounded reads by default.
+- Replace “verified” as a general response property with explicit evidence
+  levels for unverified, observed, validated, reviewed, and verified output.
+- Keep all inherited feature families in the product. Give subagents, memory,
+  formal engines, MCP, browser tools, plugins, and worktrees their own host
+  contracts and acceptance gates.

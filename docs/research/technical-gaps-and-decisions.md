@@ -7,10 +7,13 @@ verification plan, current coding CLIs, and the provider documentation. It is a
 planning source. An implementation claim still needs a runnable positive case, a
 planted negative case, an unavailable case, and a retained receipt.
 
+The feature-by-feature suitability assessment is in
+[feature-set-review.md](feature-set-review.md).
+
 ## Decisions that are now fixed
 
-1. The product uses one native OCaml executable with typed core contracts and
-   no public SDK in the first release.
+1. The product uses one native OCaml executable with versioned command, result,
+   and event contracts and no public SDK in the first release.
 2. Provider profiles identify an exact provider, endpoint, API dialect, model,
    authentication mode, state model, and observed capability set. The strings
    `openai-compatible` and `anthropic-compatible` never select behavior by
@@ -26,6 +29,13 @@ planted negative case, an unavailable case, and a retained receipt.
    an explicit feature loss report.
 6. The executable and repository are named `laccolith`. The name is provisional
    only until package, source-host, domain, and trademark checks are complete.
+7. The first release has explicit evidence levels. Strict verification applies
+   to requested validation, review, and verification claims, not to every
+   conversational response.
+8. The production route set includes native OpenAI Responses and Chat
+   Completions, Anthropic Messages and its declared compatibility route,
+   routers, local native APIs, local compatibility APIs, and documented CLI
+   bridges. Each route has its own fixtures and failure policy.
 
 ## OCaml capabilities to use deliberately
 
@@ -33,8 +43,9 @@ planted negative case, an unavailable case, and a retained receipt.
 
 - Algebraic data types and exhaustive matching model event versions, result
   states, claims, receipts, and policy decisions.
-- GADTs tie a request to its result type at the pure boundary. Heterogeneous
-  requests are packed only at the host dispatch boundary.
+- GADTs can tie a request to its result type inside small pure helpers.
+  Persisted commands and events use ordinary versioned ADTs so codecs and
+  migrations remain straightforward.
 - Private and abstract types prevent callers from minting capabilities,
   digests, workspace identities, and prepared transactions.
 - Phantom types distinguish read scopes and lifecycle states such as staged,
@@ -50,9 +61,10 @@ planted negative case, an unavailable case, and a retained receipt.
 
 ### Concurrency and resource lifetime
 
-- OCaml 5 effect handlers make model, tool, approval, checkpoint, and verify
-  operations explicit. A continuation is process-local and cannot be a durable
-  session checkpoint.
+- OCaml 5 effect handlers can make model, tool, approval, checkpoint, and verify
+  operations direct inside the live interpreter. The durable boundary remains
+  a serializable command and event algebra. A continuation is process-local and
+  cannot be a durable session checkpoint.
 - Eio supplies fibers, switches, cancellation contexts, streams, networking,
   filesystems, clocks, processes, promises, semaphores, and domain managers.
   Every run gets a switch that owns its child processes, network streams,
@@ -117,8 +129,7 @@ headers, or limits are portable.
 ### Required normalized provider model
 
 The core request keeps ordered content blocks, tool schemas, output policy,
-reasoning preference, attachments, cache hints, deadline, cancellation, attempt
-identity, and budget reservation. The adapter returns normalized events plus
+reasoning preference, attachments, cache hints, deadline, cancellation, attempt identity, and budget reservation. The adapter returns normalized events plus
 these observations:
 
 - exact endpoint, provider, model, API version, and adapter version

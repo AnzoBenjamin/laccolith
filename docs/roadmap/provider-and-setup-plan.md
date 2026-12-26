@@ -19,11 +19,13 @@ Implement a versioned provider registry. Each route entry contains:
 - usage, pricing, and cost-estimate policy
 - redaction and raw-payload retention policy
 
-Required first release routes are OpenAI Responses, OpenAI Chat Completions,
+The production route set includes OpenAI Responses, OpenAI Chat Completions,
 Anthropic Messages, explicitly selected Anthropic OpenAI compatibility,
 OpenRouter Responses, qualified local OpenAI-compatible endpoints, LM Studio
-native, and a documented CLI bridge. Each route has its own encoder and stream
-state machine.
+native, and documented CLI bridges. Each route has its own encoder, stream
+state machine, retention policy, capability report, and failure fixtures. The
+roadmap qualifies the routes in dependency order, but all remain part of the
+product contract.
 
 ## Protocol fixtures
 
@@ -90,8 +92,10 @@ Resolve fields in this order.
 6. Safe default
 
 The project file may contain `env:OPENAI_API_KEY`, `keychain:...`, or a
-short-lived token reference. It must not contain raw keys. A one-off hidden
-prompt or stdin value is held only for the process lifetime.
+short-lived token reference. It must not contain raw keys. Laccolith does not
+accept raw keys in ordinary command-line flags because process listings and
+shell history can expose them. A one-off hidden prompt or stdin value is held
+only for the process lifetime.
 
 Redaction covers authorization headers, common OpenAI and Anthropic key
 prefixes, cookies, OAuth tokens, credential-like JSON fields, and provider error

@@ -2,106 +2,206 @@
 
 ## Goal
 
-Build a separate OCaml 5 coding CLI that preserves Openbuff’s strongest safety,
-verification, memory, and retrieval contracts while making typed effects,
-capabilities, and evidence the center of the implementation.
+Build a separate OCaml 5 coding CLI that preserves Openbuff's strongest safety,
+verification, retrieval, and recovery contracts while making versioned commands,
+capabilities, evidence levels, and explicit host interpretation the center of
+the implementation. Durable effects are data. OCaml effects are an optional
+local implementation detail inside the live interpreter.
+
+This plan describes the complete product. The phases establish dependencies and
+qualification gates. They do not remove roles, memory, subagents, formal and
+polyglot verification, extensions, browser tools, worktrees, or provider routes
+from the target.
 
 ## Phase 0 — Prove the language and host boundary
 
-Deliver a minimal headless executable with:
+Deliver a runnable headless vertical slice with:
 
 - `laccolith.toml` provider configuration
-- one OpenAI-compatible streaming request
-- one Anthropic-compatible streaming request
+- a direct OpenAI Responses or Anthropic Messages route
+- a qualified local or router route
 - cancellation and timeout
 - one read tool and one process tool
-- one structured JSON event stream
+- one versioned JSON command and event stream
 - one durable checkpoint and restart reconstruction
 
-Acceptance requires real provider-compatible fixtures, a deterministic fake
-provider, cancellation with child cleanup, and an unavailable path when the
-required host capability is absent.
+Acceptance requires route-specific fixtures, a deterministic fake provider,
+cancellation with child cleanup, and an unavailable path when a required host
+capability is absent.
 
-## Phase 1 — Pure core and typed effects
+## Phase 1 — Pure core and versioned commands
 
-Implement IDs, digests, workspace identity, tool GADTs, error variants,
-capability scopes, effect declarations, event schemas, and the canonical
-evidence reducer. Add property tests and an independent model comparison.
+Implement IDs, digests, workspace identity, versioned command and result ADTs,
+error variants, capability scopes, event envelopes, evidence levels, and the
+canonical evidence reducer. Keep internal GADTs small and erase them before
+persistence.
 
-Do not connect the reducer to UI or storage until its decision table covers
-positive, negative, stale, contradictory, incomplete, and unavailable cases.
+The reducer distinguishes unverified, observed, validated, reviewed, verified,
+incomplete, blocked, unavailable, cancelled, and uncertain states. Add property
+checks, serialization round trips, migration fixtures, and an independent
+decision table.
 
-## Phase 2 — Workspace authority and deterministic edits
+## Phase 2 — Host, policy, and process supervision
 
-Implement read snapshots, content digests, scoped capabilities, conditional
-writes, multi-file transactions, cooperative writer admission, external change
-detection, crash recovery, symlink/FIFO controls, protected paths, and exact
-postimage receipts.
+Implement Eio based fibers and switches, workspace trust, risk classes,
+credential redaction, process ownership, deadlines, output bounds, executable
+identity, cleanup observation, local network policy, and host capability
+reports. Keep read, write, process, remote target, credential, publication, and
+extension policy separate.
 
-Acceptance requires race fixtures with cooperating and external writers,
-restart during each transaction stage, and zero writes for stale admission.
+The live interpreter may use local OCaml effects. It lowers every external
+operation to a versioned command, host admission, observed result, and
+settlement event. Replay consumes results. Resume reconciles unsettled effects.
+Reexecute creates a new attempt.
 
-## Phase 3 — Toolchain verification
+## Phase 3 — Providers and BYOK
 
-Implement the TV-01 through TV-04 foundation as OCaml contracts and host
-services. Add candidate staging, two-revision comparison, process ownership,
-bounded output, environment scrubbing, platform isolation profiles, and
-content-addressed evidence.
+Implement the production route registry and route specific adapters for:
 
-Port the bounded investigation and witness replay ideas from TV-22 and TV-32.
-Keep formal tools external and record their exact identities and inputs.
+- OpenAI Responses
+- OpenAI Chat Completions
+- Anthropic Messages
+- Anthropic OpenAI compatibility
+- OpenRouter Responses
+- LM Studio native
+- vLLM, Ollama, and other qualified local endpoints
+- documented provider CLI bridges
 
-## Phase 4 — Repository intelligence and memory
+Add stream state machines, tool correlation, structured output validation,
+reasoning and thinking representation, image and document policy, state and
+retention controls, retries, cost accounting, model discovery, capability
+probes, credential references, rotation, deletion, effective configuration,
+and `doctor` diagnostics. Each route gets complete, malformed, truncated,
+unknown event, disconnect, cancellation, retry, usage, redaction, and uncertain
+attempt fixtures.
 
-Implement path and metadata indexing first, then structural parsing, imports,
-graph queries, incremental generations, language producer receipts, and durable
-memory projections. Keep source access and execution authority separate.
+## Phase 4 — Workspace authority and mutation modes
 
-Use a portable baseline implementation before introducing native parser workers.
-Each acceleration needs equivalence receipts against the baseline.
+Implement read snapshots, content digests, scoped capabilities, exact
+conditional create, update, delete, move, and no-clobber operations. Make direct
+guarded edits the normal path. Add isolated managed worktrees or overlays for
+risky and multi-file work. Keep immutable baseline and candidate staging for
+verification.
 
-## Phase 5 — Agent runtime and built-in roles
+Implement cooperative mutation admission, multi-file transaction preflight,
+commit, rollback, recovery, external editor conflicts, symlink/FIFO/hardlink
+controls, directory replacement, permissions, protected paths, postimage
+receipts, publication approval, worktree leases, and managed job ownership.
 
-Implement live, replay, and deterministic handlers over the same agent effects.
-Port scout, planner, implementer, verifier, investigator, reviewer, and
-archivist roles. Load Markdown agent definitions with typed metadata and scope.
+## Phase 5 — Durable store and session recovery
 
-Subagents receive authenticated task IDs and return typed reports. Their text
-does not create authority. Skills can register prompt guidance and hooks only
-after workspace trust is established.
+Qualify SQLite and migrations. Implement the journal for admissions, results,
+settlements, claims, approvals, capabilities, changes, receipts, errors,
+worktree leases, provider attempts, memory records, and artifact references.
 
-## Phase 6 — TUI and headless automation
+Add snapshots, projections, crash repair, idempotency, orphan cleanup,
+bounded retention, redaction, session list, inspect, resume, replay, reexecute,
+export, deletion, migration receipts, and uncertain-effect reconciliation.
 
-Build the TUI after the headless engine has stable event contracts. Provide a
-conversation pane, timeline, workspace pane, evidence pane, change pane,
-approval prompts, diff review, plan commands, and replay navigation.
+## Phase 6 — Repository intelligence and context compiler
 
-The headless mode emits the same versioned events and receipts. No UI-only
-execution path is allowed.
+Implement ignored path discovery, metadata and path index, text and documentation
+search, script and CI discovery, structural outlines, import resolution, symbol
+and call relations, dependency graphs, language server producers, content
+addressed generations, incremental updates, watcher invalidation, query caches,
+and freshness reports.
 
-## Phase 7 — Plugin and integration surface
+Implement trusted instruction scopes, context budgeting, progressive
+disclosure, retrieval evidence, pinned control state, semantic compaction, and
+prompt assembly. Compaction must preserve active obligations, authority state,
+route policy, and exact evidence references.
 
-Add MCP client and server support, reviewed agent plugins, a deterministic WASM
-ABI where justified, language server producers, and editor integration. Each
-extension receives explicit capabilities and has an observed input/output
-receipt.
+## Phase 7 — Agent roles and subagents
 
-## Phase 8 — Qualification and release
+Implement Scout, Planner, Implementer, Verifier, Investigator, Reviewer, and
+Archivist over one run engine. Each role declares tools, context, evidence
+obligations, output schema, and authority limits.
 
-Run paired agent benchmark tasks against a frozen baseline. Measure completion
-quality, stale-write refusal, recovery, latency, memory, binary size, startup,
-and evidence completeness. Qualify Linux, macOS, and Windows independently.
+Implement authenticated subagent tasks with captured role hashes, bounded child
+context, separate budgets, parent owned cancellation, typed reports, source
+references, and no authority minting. Add child crash recovery, result
+reconciliation, and independent review custody.
 
-Only then remove temporary compatibility paths and publish standalone binaries.
+## Phase 8 — Memory and learning
+
+Implement session records, explicit pinned notes, project and user memory
+scopes, source links, dependency hashes, privacy labels, expiry, correction,
+supersession, forgetting, contradiction handling, and retrieval freshness.
+
+Add a post turn extraction outbox with deduplication, poison job quarantine,
+redaction, user review, explicit promotion, and deletion. Memory can guide a
+hypothesis or context selection. It cannot grant execution authority, clear a
+verification obligation, or override current repository evidence.
+
+## Phase 9 — Toolchain verification and external engines
+
+Implement versioned verification plans and typed DAGs, input manifests, tool
+profiles, attempts, artifacts, claims, witnesses, comparisons, decisions,
+coverage, freshness, contradiction, revocation, and unresolved obligations.
+
+Add project test/build/lint/format profiles, compilers, language servers, Lean,
+TLA+, Alloy, Z3, Coq/Rocq, Souffle, Rust, Python, C, Go, JVM, HDL, and other
+qualified polyglot profiles. Add candidate staging, baseline/candidate
+comparison, bounded investigation, hypothesis budgets, witness reduction and
+replay, repeat confirmation for flaky results, and independent model checks.
+
+Every profile records exact inputs, engine identity, output artifacts, actual
+consumption, cleanup, and limitations. A version probe or generated callback
+never qualifies an engine.
+
+## Phase 10 — TUI and headless automation
+
+Build the TUI as a projection over the stable headless engine. Provide
+conversation, run timeline, workspace, evidence, change, approval, diff,
+provider, trust, worktree, memory, verification, investigation, review, and
+replay surfaces.
+
+Qualify terminal resize, bracketed paste, Unicode width, mouse, dumb output,
+interrupt, scrollback, alternate screen cleanup, reconnect, crash restoration,
+keyboard navigation, accessibility labels, and plain output. Headless JSON
+exposes the same commands, events, receipts, and terminal states.
+
+## Phase 11 — Hooks, skills, MCP, browser, and plugins
+
+Define reviewed Markdown/TOML hooks, skills, agent definitions, lifecycle
+policies, capability declarations, versions, and failure behavior.
+
+Implement supervised process extensions, MCP client and server transports,
+per-server grants, browser and visual artifact tools, isolated browser sessions,
+read-only defaults, interaction approval, target identity, capture budgets,
+language server producers, editor integration, import/export adapters, and
+managed worktree jobs.
+
+Qualify WASM modules only after runtime, resource, ABI, and capability controls
+are proven. Dynlink is reserved for trusted in process OCaml modules. Every
+extension must survive revocation, crash, timeout, malformed output, cleanup,
+and host restart.
+
+## Phase 12 — Qualification, security, and release
+
+Freeze a repository and task corpus. Run paired agent tasks, role and subagent
+scenarios, memory invalidation cases, provider fixtures, mutation races,
+verification profiles, extension failures, TUI sessions, and recovery faults.
+
+Measure task outcome, evidence completeness, stale write refusal, authority
+violations, recovery, cancellation, startup, latency, memory, binary size,
+index freshness, provider cost, and artifact retention. Qualify Linux, macOS,
+and Windows independently.
+
+Run threat model review for prompt injection, path traversal, symlink races,
+credential exposure, malicious MCP servers, browser targets, plugin escape,
+worktree publication, and log leakage. Produce reproducible binaries,
+checksums, signatures, manifests, SBOM/license records, clean machine smoke,
+upgrade, rollback, and removal receipts.
 
 ## Stop conditions
 
-Pause the migration if any of these occur.
+Pause a feature family when:
 
-- The provider vertical slice cannot stream and cancel reliably.
-- A platform cannot enforce its advertised isolation profile.
-- Stale basis detection cannot guarantee zero writes in the tested race.
-- Durable recovery cannot distinguish settled from uncertain effects.
-- The evidence reducer diverges across live, replay, and headless paths.
-- The TUI requires a separate execution model.
-
+- its host enforcement cannot be demonstrated on a claimed platform
+- stale or revoked authority can produce an unintended write
+- recovery cannot distinguish settled from uncertain external effects
+- the feature has no positive, negative, unavailable, incomplete, and cleanup
+  cases
+- live, replay, headless, and TUI semantics diverge
+- an adapter silently substitutes another engine, route, or evidence level

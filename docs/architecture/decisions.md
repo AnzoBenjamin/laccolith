@@ -111,3 +111,94 @@ state. Separate metadata connection checks from user-approved billable probes.
   provider retention display, and credential rotation commands.
 - Headless CI can use environment references without creating local secrets.
 - Provider probes require a cost and quota policy.
+
+## ADR-005 — The durable boundary is a versioned command and event algebra
+
+**Decision**
+
+Use versioned serializable commands, admissions, results, and journal events as
+the boundary between pure run logic and the host. Custom OCaml effects may be
+used inside the live interpreter but are not the persistence, replay, plugin, or
+headless protocol.
+
+**Drivers**
+
+- Effect continuations are process-local.
+- Eio already provides an effect-based I/O runtime.
+- Durable recovery and schema migration need inspectable data.
+- GADTs are valuable internally but awkward as an external versioned format.
+
+**Consequences**
+
+- The core has explicit protocol types and migration tests.
+- Replay, resume, and reexecute are separate operations.
+- The live interpreter can remain direct style without making continuations a
+  recovery mechanism.
+
+## ADR-006 — Evidence has levels and strict verification is opt-in
+
+**Decision**
+
+Represent unverified explanation, observation, validation, review, and verified
+claims separately. Apply the strict evidence reducer to claims that request
+validation, review, or verification. Ordinary conversation can remain useful
+without creating a proof obligation.
+
+**Drivers**
+
+- A strict evidence graph for every response would make the normal interaction
+  slow and bureaucratic.
+- Tool output and model text have different authority, but both can be useful
+  observations.
+- Users need a clear distinction between “the agent suggests” and “the check
+  established.”
+
+**Consequences**
+
+- The TUI and headless schemas expose an evidence level and terminal state.
+- Verified claims retain the existing freshness, coverage, contradiction, and
+  receipt requirements.
+- Unverified output cannot authorize a mutation or clear a verification gate.
+
+## ADR-007 — Direct guarded edits are the default mutation mode
+
+**Decision**
+
+Use guarded in place edits for ordinary approved changes. Use isolated managed
+worktrees or overlays for risky, multi file, and experimental work. Keep
+verification candidates as an internal baseline/candidate mechanism.
+
+**Drivers**
+
+- A second checkout for every small edit adds latency and can surprise users.
+- Exact basis checks and postimage receipts protect direct edits when the write
+  fence is correct.
+- Isolated candidates remain valuable for comparison and destructive checks.
+
+**Consequences**
+
+- The UI must show which mode is active before the first write.
+- All modes share the same admission and receipt contracts.
+- Publication from an isolated candidate is a separate approved action.
+
+## ADR-008 — The complete feature set shares one host contract
+
+**Decision**
+
+Keep subagents, semantic memory, formal and polyglot verification, MCP, browser
+and visual tools, worktrees, supervised plugins, and the full role model in the
+product target. Build them in stages behind the same versioned command,
+capability, journal, and evidence contracts.
+
+**Drivers**
+
+- These features are part of the intended coding CLI, not optional examples.
+- They have different failure modes and need independent support gates.
+- A feature can be staged without creating a private execution path.
+
+**Consequences**
+
+- The roadmap is longer and each feature family has its own acceptance matrix.
+- Subagents, memory, extensions, and formal tools cannot bypass the host.
+- The first working loop provides the foundation. Later gates prove the richer
+  features against the same contracts.

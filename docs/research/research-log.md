@@ -160,3 +160,25 @@ Supplemental sources
 - https://ocaml.org/manual/5.5/stdlib.html
 - https://ocaml.org/p/eio/latest/doc/index.html
 - https://ocaml.org/p/angstrom/latest/doc/angstrom/Angstrom/index.html
+
+### 2026-12-26 feature suitability audit
+
+The complete feature set remains the product target. The review changed
+implementation contracts and sequencing where inherited choices were too broad,
+not the intended capabilities.
+
+- Custom OCaml effects are local interpreter machinery. Versioned commands,
+  admissions, results, and journal events form the durable protocol.
+- Evidence is tiered into unverified, observed, validated, reviewed, and
+  verified states so ordinary conversation remains useful while strict claims
+  retain the reducer's freshness, scope, coverage, contradiction, and receipt
+  rules.
+- Direct guarded edits, isolated worktrees or overlays, and immutable
+  verification candidates are separate mutation modes sharing one write fence.
+- All seven roles, subagents, governed memory, repository graph intelligence,
+  formal and polyglot verification, MCP, browser and visual tools, supervised
+  plugins, worktrees, and managed jobs remain in scope. Each gets its own host
+  contract and maturity gate.
+- The full feature review is recorded in
+  `docs/research/feature-set-review.md`. The implementation plan now names the
+  complete system explicitly through twelve construction phases.

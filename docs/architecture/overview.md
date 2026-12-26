@@ -24,13 +24,15 @@
                   provider   fs/proc  index   durable store
 ```
 
-## Crate and package layout
+## Library and executable layout
 
 The project should remain a small set of libraries with one executable.
 
-- `laccolith-core` contains pure IDs, paths, digests, event types, tool GADTs,
-  capability types, and result classifications.
-- `laccolith-effects` contains effect declarations and handler interfaces.
+- `laccolith-core` contains pure IDs, paths, digests, versioned command and
+  event types, capability types, and result classifications. Small internal
+  GADTs may couple helper requests to results.
+- `laccolith-effects` contains the internal interpreter helpers. It is not the
+  durable command or plugin protocol.
 - `laccolith-host` owns workspace identity, trust, files, processes, network
   admission, and mutation transactions.
 - `laccolith-provider` owns provider configuration, streaming protocols, OAuth,
@@ -45,28 +47,48 @@ The project should remain a small set of libraries with one executable.
 - `laccolith-tui` owns terminal rendering and input state.
 - `bin/laccolith` is the only product executable.
 
-## Effect boundary
+The first release may run helper processes for a sandbox, provider CLI bridge,
+or isolated validation. They are private versioned helpers owned by the host,
+not additional user-facing products.
 
-The agent core should be a computation that performs typed effects. The live
-handler interprets effects through Eio and the host. The replay handler consumes
-recorded event inputs. The deterministic handler supplies fixed responses and
-faults. The effect vocabulary should include model calls, repository reads,
-index queries, staged edits, process runs, verification, approval, checkpoint,
-and memory operations.
+## Command and interpreter boundary
 
-The handler must record an event before and after each effect. Effects that can
-mutate or contact an external target need an admission record, a result record,
-and a settlement record. An interrupted effect remains uncertain until its
-operation identity is reconciled.
+The pure run core emits versioned commands. The host admits each command through
+policy, interprets it with Eio, and returns a versioned result. The command
+families include model calls, repository reads, index queries, edits, process
+runs, validation, approval, checkpoint, and explicit notes.
+
+The live interpreter may use local OCaml effects to make control flow direct.
+Those effects are lowered to host admissions and are never the durable recovery
+or plugin protocol. A replay interpreter consumes recorded results. A
+reexecute operation creates a new attempt identity and performs a new live
+request. A resume operation reconciles unsettled admissions before continuing.
+
+The host records an admission before an external effect and records the observed
+result and settlement after it. An interrupted effect remains uncertain until
+its operation identity is reconciled. UI events are projections of this journal
+and do not create execution authority.
 
 ## Capability boundary
 
 Capabilities are abstract values with private constructors. A read capability
 contains the workspace identity, path, scope, observed digest, generation, and
-run. An edit admission consumes a capability and rechecks the current basis
-under the writer authority. The type system prevents accidental mixing of
-whole-file and scoped capabilities, but the host still performs runtime checks
-against current bytes and epochs.
+run. An edit admission carries a host-issued opaque capability with owner,
+expiry, scope, basis, and revocation state. The host rechecks the current basis
+under the writer authority at the write fence. OCaml types prevent accidental
+mixing of some scopes, but they do not enforce affine use or filesystem
+authority.
+
+## Mutation modes
+
+The host exposes three modes through the same admission and receipt contract.
+
+- **Direct guarded edit** applies an approved exact postimage to the current
+  workspace after rechecking the basis. This is the default for ordinary work.
+- **Isolated edit** uses a managed worktree or overlay for risky, multi-file, or
+  experimental work and presents a patch for separate publication approval.
+- **Verification candidate** is an internal baseline/candidate pair used by the
+  verifier. It does not silently replace the user's working directory.
 
 ## Evidence boundary
 

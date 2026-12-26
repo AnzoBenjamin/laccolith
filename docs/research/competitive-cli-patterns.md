@@ -92,3 +92,34 @@ claims, tool observations, verifier results, approvals, and reviewer decisions.
 - Continue autocomplete retrieval and caching
   https://docs.continue.dev/ide-extensions/autocomplete/how-it-works
 
+
+## Patterns that should not be copied literally
+
+Existing coding CLIs provide useful interaction patterns, but their defaults are
+not automatically right for Laccolith.
+
+- Permission prompts should be risk based. Reads and local inspection can use a
+  workspace policy default. Writes, process execution, remote targets,
+  credentials, and publication need distinct escalation paths.
+- Checkpoints should describe the mode. A session resume reconstructs local
+  state. A replay consumes recorded events. A reexecute sends a new request.
+  Treating all three as “resume” can repeat provider or process effects.
+- A repository map is a retrieval aid. It is not complete proof of the source
+  graph and cannot authorize an edit. Begin with bounded path, text, and
+  structural retrieval before maintaining an expensive graph.
+- Architect/editor separation is a useful interaction mode. It does not
+  require separate runtime authority or a separate agent process for every
+  task. The planner and implementer can use those responsibilities inside one
+  supervised run while the full role model uses the same contract.
+- Browser, MCP, and plugin ecosystems add reach but also external target and
+  supply chain risk. Supervised process tools and explicit host grants should
+  qualify before remote extension surfaces use the same host contract.
+- Semantic memory is not automatically a feature. It can preserve stale or
+  injected instructions. Start with inspectable session records and explicit
+  notes, then add extracted memory only after invalidation and deletion work.
+- A visible timeline is valuable, but it should project the host journal. UI
+  state must never become the source of truth for authority, evidence, or
+  recovery.
+
+The product advantage is therefore a narrower execution contract and honest
+claim levels, not the number of modes, roles, integrations, or panels.

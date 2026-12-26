@@ -117,3 +117,24 @@ versioned codecs, and an extension boundary outside the main process.
 
 See the consolidated [technical gaps and decisions](technical-gaps-and-decisions.md)
 record for the provider and BYOK implications of these limits.
+
+## Choice review
+
+The initial design treated OCaml effects as the central product protocol. That
+would duplicate Eio's effect based I/O layer and make process local
+continuations look more durable than they are. The revised design uses a pure
+command and event algebra as the durable protocol. Custom effects are optional
+inside the live interpreter.
+
+The initial design also named a TUI package before qualifying the terminal
+requirements. Notty offers a pure declarative image core and terminal input,
+while Lambda-term offers cross platform widgets and text editing with an Lwt
+integration. Nottui adds reactive layouts over Notty. The project should select
+one only after an Eio integration probe covers alternate screen cleanup,
+bracketed paste, Unicode width, mouse, resize, dumb terminals, interrupt, and
+crash restoration.
+
+The initial design assumed domains would improve responsiveness. Eio fibers are
+sufficient for many I/O tasks on one core. Domains are justified for measured
+CPU work such as parsing or hashing, and all domains must share one coordinated
+executor policy rather than creating independent pools in each package.

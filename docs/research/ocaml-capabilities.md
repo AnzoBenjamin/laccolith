@@ -55,9 +55,13 @@ platform authority automatic. Filesystem race resistance, process groups,
 terminal modes, Seatbelt, Linux namespaces, and Windows job controls still need
 careful bindings and host-specific tests.
 
-The repository should isolate those operations in `laccolith-native` modules.
-The core must receive observations and capabilities through typed interfaces,
-never raw descriptors or unrestricted path strings.
+The repository isolates those operations in `laccolith-sys` — a small,
+versioned **Zig** static library (`liblaccolith_sys.a`) linked into the single
+Dune-built OCaml executable. Zig provides bounds-checked syscall access,
+zero-GC C-ABI interop, raw-mode VT/ConPTY terminal cell-buffer rendering, and
+`zig cc` vendoring for `sqlite3`, `libcurl`, and `tree-sitter`. The OCaml core
+receives observations and capabilities through typed interfaces, never raw
+descriptors or unrestricted path strings.
 
 ## What OCaml can do better than the existing Openbuff design
 
@@ -120,19 +124,23 @@ record for the provider and BYOK implications of these limits.
 
 ## Choice review
 
-The initial design treated OCaml effects as the central product protocol. That
-would duplicate Eio's effect based I/O layer and make process local
-continuations look more durable than they are. The revised design uses a pure
-command and event algebra as the durable protocol. Custom effects are optional
-inside the live interpreter.
+The revised design commits cleanly to an **explicit pure state machine**
+(`step : run_state -> event -> run_state * command list`) over versioned
+commands and events (ADR-010). Resumable agent workflows do not use custom
+OCaml 5 effect continuations; OCaml 5 effects remain strictly inside Eio at the
+host I/O edge.
 
-The initial design also named a TUI package before qualifying the terminal
-requirements. Notty offers a pure declarative image core and terminal input,
-while Lambda-term offers cross platform widgets and text editing with an Lwt
-integration. Nottui adds reactive layouts over Notty. The project should select
-one only after an Eio integration probe covers alternate screen cleanup,
-bracketed paste, Unicode width, mouse, resize, dumb terminals, interrupt, and
-crash restoration.
+The revised design also resolves the TUI, HTTP/TLS, and SQLite ecosystem risks
+through `laccolith-sys` (Zig):
+- `laccolith-tui` computes pure layouts and diffs in OCaml and renders through
+  a thin Zig VT/ConPTY cell buffer rather than coupling to Lwt (`Lambda-term`)
+  or POSIX-only `Notty`.
+- `laccolith-provider` uses `libcurl` via `laccolith-sys` for HTTP/2, SSE,
+  system cert stores, and corporate proxies, paired with Angstrom decoders in
+  OCaml.
+- `laccolith-store` runs `sqlite3` (WAL mode) directly on a dedicated
+  single-writer Eio domain so synchronous C calls never stall the main fiber
+  scheduler.
 
 The initial design assumed domains would improve responsiveness. Eio fibers are
 sufficient for many I/O tasks on one core. Domains are justified for measured

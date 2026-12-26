@@ -1,0 +1,5 @@
+(library
+ (name laccolith_agents)
+ (public_name laccolith.agents)
+ (modes native)
+ (libraries laccolith_core))

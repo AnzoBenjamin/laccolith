@@ -180,5 +180,35 @@ not the intended capabilities.
   plugins, worktrees, and managed jobs remain in scope. Each gets its own host
   contract and maturity gate.
 - The full feature review is recorded in
-  `docs/research/feature-set-review.md`. The implementation plan now names the
-  complete system explicitly through twelve construction phases.
+  `docs/research/feature-set-review.md`.
+
+### 2026-12-26 architecture audit & OCaml 5 + Zig decision
+
+An end-to-end audit of the architecture, roadmap, and coding-CLI mechanics
+produced the following binding updates (recorded in ADRs 001 and 009–014):
+
+- **Stack:** Adopted **OCaml 5 + Zig (`laccolith-sys`)** linked into one native
+  executable. OCaml owns the pure core, state machine, reducer, codecs, and Eio
+  orchestration; Zig owns OS filesystem primitives (`openat`/`O_NOFOLLOW`),
+  PTY/process-group supervision, sandboxing, keychains, raw VT/ConPTY terminal
+  rendering, and `zig cc`-vendored `sqlite3`, `libcurl`, and `tree-sitter`.
+- **Platform tiering:** Linux and macOS are Tier 1; Windows uses WSL2 first,
+  with native Windows promoted only after an independent qualification spike.
+- **Run core & storage:** Committed to an explicit pure state machine
+  (`run_state -> event -> run_state * command list`) rather than resumable
+  OCaml 5 effect continuations, and isolated synchronous `sqlite3` on a
+  dedicated single-writer Eio domain. Moved the pure evidence reducer into
+  `laccolith-core`.
+- **Security fixes:** Split user-global provider/credential config from
+  untrusted repository `laccolith.toml` (preventing `base_url` API-key
+  exfiltration) and added argv-only / shell AST permission validation to block
+  naive prefix-match bypasses.
+- **Coding-CLI mechanics:** Added the structured LLM edit protocol, prefix-stable
+  context compilation for BYOK prompt caching, pre-dispatch token counting,
+  multi-step loop and mixed-approval parallel batch contracts, spill-to-CAS
+  output handling, enterprise/major routes (Gemini, Bedrock, Vertex, Azure),
+  daily-driver UX (`/undo`, `/rewind`, `/fork`, `!cmd`, `@file`, stdin piping,
+  live HUD, stable exit codes), and plain engineering terminology.
+- **Roadmap:** Consolidated `plan.md` and `production-workplan.md` into a
+  single dogfood-first milestone plan delivering a usable single-agent CLI +
+  TUI in Milestone 1.

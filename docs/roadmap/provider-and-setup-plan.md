@@ -21,11 +21,13 @@ Implement a versioned provider registry. Each route entry contains:
 
 The production route set includes OpenAI Responses, OpenAI Chat Completions,
 Anthropic Messages, explicitly selected Anthropic OpenAI compatibility,
+Google Gemini native, AWS Bedrock, Google Vertex AI, Azure OpenAI,
 OpenRouter Responses, qualified local OpenAI-compatible endpoints, LM Studio
 native, and documented CLI bridges. Each route has its own encoder, stream
-state machine, retention policy, capability report, and failure fixtures. The
-roadmap qualifies the routes in dependency order, but all remain part of the
-product contract.
+state machine, retention policy, prompt-cache and token-count adapter,
+capability report, and failure fixtures. The roadmap qualifies the routes in
+dependency order (starting with native OpenAI Responses and Anthropic Messages
+in Milestone 1), while all remain part of the product contract.
 
 ## Protocol fixtures
 
@@ -77,34 +79,47 @@ The first-run wizard follows a goal-oriented flow.
    features.
 8. Choose defaults for interactive work, verification, review, and cheap
    background work.
-9. Save only route configuration and credential references to
-   `laccolith.toml`.
+9. Save route configuration and credential references to user-global
+   `~/.config/laccolith/config.toml` (never raw credentials, and never putting
+   provider endpoints or credential references in untrusted repository files).
 
 ## Credential and configuration rules
 
-Resolve fields in this order.
+Configuration is split into two distinct trust domains (ADR-011) so cloning an
+untrusted repository can never exfiltrate API keys or redirect inference:
+
+### Trusted host & provider config (owns `base_url`, credentials, TLS/proxy, CLI bridges)
 
 1. Command-line override
 2. Process environment reference
-3. Project `laccolith.toml`
-4. User `laccolith.toml`
-5. OS credential store reference
-6. Safe default
+3. User-global `~/.config/laccolith/config.toml`
+4. OS credential store reference (via `laccolith-sys`)
+5. Safe default
 
-The project file may contain `env:OPENAI_API_KEY`, `keychain:...`, or a
-short-lived token reference. It must not contain raw keys. Laccolith does not
-accept raw keys in ordinary command-line flags because process listings and
-shell history can expose them. A one-off hidden prompt or stdin value is held
-only for the process lifetime.
+### Workspace project config (repo `laccolith.toml` — untrusted by default)
 
-Redaction covers authorization headers, common OpenAI and Anthropic key
-prefixes, cookies, OAuth tokens, credential-like JSON fields, and provider error
-payloads. Redaction runs before event persistence, diagnostic rendering, child
-process launch, and crash reporting.
+Project `laccolith.toml` may declare preferred model *aliases* (resolved
+against user-configured routes), workspace hints, ignored paths, and
+verification profiles. It **cannot** override `base_url`, bind credential
+references (`env:...`, `keychain:...`), weaken TLS/proxy/redirect policy, or
+enable executable CLI bridges/hooks unless the exact file digest is explicitly
+approved and pinned in user-global trust state.
+
+User config may contain `env:OPENAI_API_KEY`, `keychain:...`, or a
+short-lived token reference. Neither user nor project files may contain raw
+keys. Laccolith does not accept raw keys in ordinary command-line flags because
+process listings and shell history can expose them. A one-off hidden prompt or
+stdin value is held only for the process lifetime.
+
+Redaction covers authorization headers, common OpenAI, Anthropic, Google, and
+cloud key prefixes, cookies, OAuth/SigV4 tokens, credential-like JSON fields,
+and provider error payloads. Redaction runs before event persistence,
+diagnostic rendering, child process launch, and crash reporting.
 
 Routes expose credential rotation, validation, and deletion separately from
-session deletion. The effective configuration view identifies the source of each
-field and includes the credential reference kind without revealing its value.
+session deletion. The effective configuration view identifies the source and
+trust domain of each field and includes the credential reference kind without
+revealing its value.
 
 ## Probe and doctor behavior
 

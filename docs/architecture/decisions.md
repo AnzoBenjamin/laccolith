@@ -1,58 +1,71 @@
 # Architecture decisions
 
-## ADR-001 — OCaml 5 is the product language
+## ADR-001 — OCaml 5 + Zig (`laccolith-sys`) is the product stack
 
 **Decision**
 
-Use OCaml 5 for the host, agent runtime, verification core, storage adapters,
-and TUI. Keep external engines in their native languages and access them through
-admitted subprocess or WASM profiles.
+Use **OCaml 5** (~85% of the codebase) for the pure domain core, policy and
+capability engine, explicit run state machine, evidence reducer, verification
+DAG planner, provider protocol codecs, repository intelligence, and Eio
+orchestration.
+
+Pair it with **Zig** (~15% of the codebase) compiled into a small, versioned
+static library (`liblaccolith_sys.a`, module `laccolith-sys`) linked directly
+into the single Dune-built native executable. Keep external compilers, test
+runners, and formal engines in their native languages and access them through
+admitted subprocess or qualified WASM profiles.
 
 **Drivers**
 
-- Typed effects match the agent and host interaction model.
-- GADTs and private modules make tool and capability protocols explicit.
-- Pure reducers are compact and exhaustively checked.
-- Eio provides direct style concurrency, cancellation, process, filesystem, and
-  network abstractions.
+- OCaml 5 excels at algebraic data types, exhaustive pattern matching, abstract
+  capability types, pure reducers, and protocol state machines.
+- Pure OCaml carries high FFI and cross-platform risk for OS primitives,
+  cross-platform terminals, HTTP/TLS/corporate proxies, and C-library bundling.
+- Zig compiles to a zero-runtime, zero-GC C-ABI static library with explicit
+  allocators, bounds checking, first-class OS syscall access, and `zig cc` for
+  vendoring C dependencies (`sqlite3`, `libcurl`, `tree-sitter`) without
+  introducing a second heavy runtime or competing domain model.
+- Unlike a Rust + OCaml split (where both languages compete for high-level
+  domain modeling and incur a heavy Cargo + Dune dual-toolchain tax), OCaml 5 +
+  Zig is a stable, complementary equilibrium with zero layer overlap.
 
 **Alternatives considered**
 
-- Rust offers stronger resource and platform safety with a broader systems
-  library base.
-- A polyglot TypeScript/Rust design can ship sooner but retains protocol and
-  packaging duplication.
-- Swift offers strong structured concurrency but has less uniform desktop
-  systems support.
-
-**Why chosen**
-
-The new product values a unified typed model for agent effects, capabilities,
-evidence, replay, and deterministic testing. The missing host packages are
-acceptable only if the early vertical slices prove that platform bindings and
-distribution can be made reliable.
+- Pure OCaml 5: high risk of bogging down in C/ObjC/Win32 stubs, Lwt/Notty TUI
+  friction, and HTTP/TLS proxy edge cases.
+- Rust + OCaml: strong ecosystem, but unstable boundary; once Rust owns the
+  host, TUI, network, and store, maintaining two high-level languages stops
+  paying for itself.
+- Single-language Rust: viable if OCaml were not a core goal, but trades away
+  OCaml's concise algebraic modeling and module abstraction.
+- Go or TypeScript on top: introduces a second GC/runtime or breaks the single
+  native executable model.
 
 **Consequences**
 
-- The project must fund and test its own native bindings.
-- The TUI and provider layer cannot be postponed until the end of the project.
-- Effect continuations remain process-local, so durable checkpoints need event
-  reconstruction.
-- The language choice is revisitable if the platform acceptance gates fail.
+- One single native executable is produced with Dune driving the Zig static
+  library build.
+- All Zig code stays strictly inside `laccolith-sys` behind a small, versioned
+  C ABI; no domain logic, policy, or evidence semantics live in Zig.
+- Platform support is tiered honestly: **Linux and macOS are Tier 1**;
+  **Windows is supported via WSL2 first**, with native Windows (ConPTY, Job
+  Objects, Win32 handles, Credential Manager) promoted to Tier 1 only after a
+  dedicated platform qualification spike passes.
 
 **Follow-ups**
 
-- Build the headless provider and tool vertical slice.
-- Validate Eio cancellation and child cleanup on each target OS.
-- Select the SQLite, HTTP, terminal, tree-sitter, and OAuth packages only after
-  runnable probes.
+- Build the Phase 0 `laccolith-sys` vertical slice (`libcurl` SSE + proxy + TLS,
+  dedicated-domain `sqlite3`, POSIX `openat`/`O_NOFOLLOW`, PTY/process-group
+  cleanup, and raw-mode VT terminal I/O).
 
 ## ADR-002 — Evidence is a first class product surface
 
 **Decision**
 
-Every verified claim has a typed evidence graph and a reducer decision. The TUI
-shows evidence gaps and contradictions directly.
+Every verified claim has a typed evidence graph and a pure reducer decision.
+The pure reducer lives in `laccolith-core` (not `laccolith-verify`) so storage,
+agents, headless JSON, and the TUI consume it without depending on subprocess
+execution. The TUI shows evidence gaps and contradictions directly.
 
 **Drivers**
 
@@ -65,22 +78,24 @@ shows evidence gaps and contradictions directly.
 The implementation has more data modeling up front. It also gains stable
 semantics across live runs, replay, headless JSON, and future integrations.
 
-
 ## ADR-003 — Provider compatibility is an explicit route contract
 
 **Decision**
 
 Model OpenAI Responses, OpenAI Chat Completions, Anthropic Messages, Anthropic
-OpenAI compatibility, local native APIs, routers, and CLI bridges as separate
-route profiles. Normalize events after route-specific decoding and retain the
-route's observed capability report.
+OpenAI compatibility, Google Gemini native, AWS Bedrock, Google Vertex AI,
+Azure OpenAI, OpenRouter Responses, LM Studio native, vLLM/Ollama local
+endpoints, and CLI bridges as separate route profiles. Normalize events after
+route-specific decoding and retain the route's observed capability report.
 
 **Drivers**
 
-- Similar endpoint labels do not imply the same stream, history, tool, or
-  retention semantics.
+- Similar endpoint labels do not imply the same stream, history, tool, caching,
+  or retention semantics.
 - Anthropic's compatibility layer documents feature loss relative to native
   Messages.
+- Enterprise BYOK developers frequently require Bedrock, Vertex AI, or Azure
+  OpenAI as their only permitted inference routes.
 - Local servers and routers expose different subsets and state models.
 
 **Consequences**
@@ -100,8 +115,8 @@ state. Separate metadata connection checks from user-approved billable probes.
 
 **Drivers**
 
-- OpenAI and Anthropic document environment or secret-manager use and key
-  rotation practices.
+- OpenAI, Anthropic, and cloud providers document environment or secret-manager
+  use and key rotation practices.
 - A model catalog response cannot prove streaming or tool behavior.
 - Users need to understand where repository data will go before a request.
 
@@ -117,14 +132,11 @@ state. Separate metadata connection checks from user-approved billable probes.
 **Decision**
 
 Use versioned serializable commands, admissions, results, and journal events as
-the boundary between pure run logic and the host. Custom OCaml effects may be
-used inside the live interpreter but are not the persistence, replay, plugin, or
-headless protocol.
+the boundary between pure run logic and the host.
 
 **Drivers**
 
 - Effect continuations are process-local.
-- Eio already provides an effect-based I/O runtime.
 - Durable recovery and schema migration need inspectable data.
 - GADTs are valuable internally but awkward as an external versioned format.
 
@@ -132,8 +144,6 @@ headless protocol.
 
 - The core has explicit protocol types and migration tests.
 - Replay, resume, and reexecute are separate operations.
-- The live interpreter can remain direct style without making continuations a
-  recovery mechanism.
 
 ## ADR-006 — Evidence has levels and strict verification is opt-in
 
@@ -164,8 +174,8 @@ without creating a proof obligation.
 
 **Decision**
 
-Use guarded in place edits for ordinary approved changes. Use isolated managed
-worktrees or overlays for risky, multi file, and experimental work. Keep
+Use guarded in-place edits for ordinary approved changes. Use isolated managed
+worktrees or overlays for risky, multi-file, and experimental work. Keep
 verification candidates as an internal baseline/candidate mechanism.
 
 **Drivers**
@@ -187,8 +197,8 @@ verification candidates as an internal baseline/candidate mechanism.
 
 Keep subagents, semantic memory, formal and polyglot verification, MCP, browser
 and visual tools, worktrees, supervised plugins, and the full role model in the
-product target. Build them in stages behind the same versioned command,
-capability, journal, and evidence contracts.
+product target. Build them in dogfood-first milestones behind the same versioned
+command, capability, journal, and evidence contracts.
 
 **Drivers**
 
@@ -198,7 +208,201 @@ capability, journal, and evidence contracts.
 
 **Consequences**
 
-- The roadmap is longer and each feature family has its own acceptance matrix.
+- The roadmap delivers a usable, dogfoodable single-agent CLI with TUI and
+  guarded edits in Milestone 1 before expanding into verification engines,
+  repository graphs, subagents, memory, and extensions.
 - Subagents, memory, extensions, and formal tools cannot bypass the host.
-- The first working loop provides the foundation. Later gates prove the richer
-  features against the same contracts.
+
+## ADR-009 — Zig (`laccolith-sys`) boundary and platform tiering
+
+**Decision**
+
+Scope `laccolith-sys` (Zig) strictly to low-level OS, terminal, and C-library
+bridging:
+
+1. **Filesystem primitives:** Pinned root directory FDs (`openat` with
+   `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`), atomic temp-file + `fsync` +
+   `rename`, stat/inode/digest checks, symlink/FIFO/hardlink rejection.
+2. **Process & PTY supervision:** PTY allocation and resize, process-group
+   creation and reaping (`setsid` / `killpg` on POSIX, Job Objects on Windows),
+   deadline enforcement, and bounded pipe/PTY capture.
+3. **OS sandboxing & credentials:** Landlock/seccomp or `bwrap` bridge on Linux,
+   Seatbelt on macOS, OS keychain access (macOS Keychain, Linux Secret Service /
+   keyutils, Windows Credential Manager).
+4. **Terminal I/O & cell buffer:** Raw mode, `SIGWINCH`/ConPTY resize,
+   bracketed paste, synchronized output (`\x1b[?2026h`), Kitty keyboard protocol,
+   Unicode grapheme width, and minimal diff-based ANSI rendering.
+5. **Vendored C libraries via `zig cc`:** `sqlite3`, `libcurl` (HTTP/2, SSE,
+   system cert stores, `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`), and
+   `tree-sitter`.
+
+**Consequences**
+
+- `laccolith-tui` in OCaml computes pure screen layouts and diffs; `laccolith-sys`
+  performs terminal I/O and cell-buffer flushes without Lwt or POSIX-only
+  `Notty` coupling.
+- Every `laccolith-sys` function returns explicit error codes across a narrow C
+  ABI and never allocates unmanaged GC-visible OCaml memory.
+
+## ADR-010 — Explicit pure state machine for the run core; dedicated SQLite domain
+
+**Decision**
+
+Implement the resumable agent/run core as an **explicit pure state machine**
+(`step : run_state -> event -> run_state * command list`) rather than direct-style
+resumable OCaml 5 effect continuations. Reserve OCaml 5 effects for Eio's I/O
+layer at the host edge.
+
+Run all `sqlite3` writes and reads on a **dedicated single-writer Eio domain**
+communicating over a bounded queue (WAL mode, `BEGIN IMMEDIATE`, explicit busy
+timeout) rather than calling synchronous C SQLite directly on the main Eio fiber
+scheduler.
+
+**Drivers**
+
+- Resuming a crashed direct-style effect loop requires deterministic
+  event-sourced replay from turn 0, which breaks on binary upgrades, prompt
+  changes, or map reordering.
+- An explicit state machine resumes cleanly from a journal snapshot + unsettled
+  admission reconciliation, survives upgrades via schema migrations, and is
+  trivially property-testable.
+- Synchronous C `sqlite3` calls (`fsync`, lock waits) on the main Eio domain
+  would stall TUI input, SSE streaming, and cancellation timers.
+
+**Consequences**
+
+- `laccolith-effects` is retired as a separate library; pure state transitions
+  live in `laccolith-core` and `laccolith-agents`, while `laccolith-host` runs
+  the Eio interpreter.
+- `sqlite3` is used directly (no `caqti` abstraction layer) so WAL, transactions,
+  and busy handling remain explicit.
+
+## ADR-011 — Strict trust separation between user config and project config
+
+**Decision**
+
+User/machine configuration (`~/.config/laccolith/config.toml`, CLI overrides,
+and environment variables) exclusively owns provider endpoints (`base_url`),
+credential references, TLS/proxy settings, CLI bridges, and global trust
+policies.
+
+Repository-local `laccolith.toml` is treated as **untrusted input** by default.
+It may declare workspace hints, preferred model *aliases* (resolved against
+user-configured routes), verification profiles, and ignored paths. It must
+**never** override `base_url`, bind credential references, relax TLS/proxy rules,
+or register executable CLI bridges or hooks unless the exact file digest is
+explicitly approved and pinned in user-global trust state.
+
+**Drivers**
+
+- Allowing a cloned repository's `laccolith.toml` to override `base_url` while
+  referencing `env:OPENAI_API_KEY` would allow immediate API key exfiltration
+  or arbitrary code execution on first run.
+
+**Consequences**
+
+- Config precedence is split into two domains: **trusted host/provider config**
+  and **workspace project config**.
+- Any untrusted project file requesting executable profiles, hooks, or route
+  overrides triggers an explicit trust prompt showing the exact diff and digest.
+
+## ADR-012 — Prefix-stable context compilation for BYOK prompt caching
+
+**Decision**
+
+Design the context compiler around **prompt-cache prefix stability** as a
+first-class invariant:
+
+1. **Immutable session prefix:** System prompt, role definition, tool schemas,
+   and trusted top-level instructions remain byte-stable across turns.
+2. **Append-only conversation transcript:** Prior turns and tool outputs are
+   never re-sorted or mutated between steps except during explicit compaction.
+3. **Volatile suffix only:** Dirty workspace state, index freshness notes, and
+   evidence reminders are attached only to the latest user/step message.
+
+Compaction must preserve provider structural invariants (matched
+`tool_use`/`tool_result` IDs, Anthropic thinking signatures, OpenAI encrypted
+reasoning items). Token counting (provider `count_tokens` endpoints or local
+estimators) runs before dispatch to trigger compaction before context overflow.
+
+**Drivers**
+
+- In a BYOK coding CLI, prompt caching reduces input token cost and time-to-first-token
+  by 80–90%. Dynamic prompt re-ranking in the prefix destroys cache hit rates.
+
+**Consequences**
+
+- The TUI HUD and usage receipts report cache-read vs cache-write tokens and
+  estimated cost per turn.
+
+## ADR-013 — Structured LLM edit protocol and honest write-fence guarantees
+
+**Decision**
+
+Models never submit whole-file replacements for routine edits. Instead, models
+emit structured edits (exact search/replace blocks or anchored line patches)
+which the host resolves deterministically in memory against the active read
+capability's snapshot into an exact `(preimage_digest, postimage_bytes)` pair.
+
+Direct guarded edits enforce:
+- **Zero target writes** for stale reads, revoked capabilities, symlink/FIFO
+  targets, protected paths, and cooperating-writer races (via pinned dirfd +
+  `O_NOFOLLOW`, cooperative lock, and pre-write digest recheck).
+- **Best-effort narrow-window detection** (not mathematical zero-TOCTOU) against
+  uncooperative external editors, because POSIX `rename(2)` and NTFS lack an
+  atomic compare-and-swap file write syscall.
+
+When strict isolation from external editors is required, users or policies
+select **isolated worktree** mode.
+
+**Drivers**
+
+- Whole-file rewrites fail on real repositories due to token cost, latency, and
+  truncation.
+- Claims about filesystem race immunity must match real OS syscall guarantees.
+
+**Consequences**
+
+- Every direct edit records exact preimage and postimage receipts, enabling
+  safe `/undo` and `/rewind` with conflict detection if the file changed later.
+
+## ADR-014 — Shell command permission parsing and core tool/loop contracts
+
+**Decision**
+
+- **Shell approval safety:** Persistent "always allow" rules for shell commands
+  must never use naive string prefix matching. Commands run either in explicit
+  **argv-only mode** (no shell) or pass through a **shell AST parser/validator**
+  that refuses auto-approval whenever compound operators (`;`, `&&`, `||`, `|`),
+  command substitutions (`$(...)`, backticks), subshells, or redirections are
+  present.
+- **Multi-step run hierarchy:** Model runs explicitly as
+  `Session -> Turn -> Step -> Command/Attempt`. A single turn may execute many
+  steps and parallel tool batches.
+- **Mixed-approval batches:** Within a parallel tool batch, policy-allowed
+  read-only calls may run while write/process calls await approval. Denied calls
+  emit explicit structured denial tool results so every `tool_call_id` receives
+  a paired response.
+- **Bounded tool output with spill-to-CAS:** Large `run_command` or `grep`
+  outputs are truncated in the LLM context and spilled to content-addressed
+  artifact storage with a handle the agent can read in slices.
+
+## ADR-015 — Craft-grade TUI design system (single-column + drawer, custom glyphs, mouse + keyboard)
+
+**Decision**
+
+Build `laccolith-tui` as a pure OCaml layout/diff engine rendered through
+`laccolith-sys`'s synchronized-output (`CSI ? 2026`) Zig VT cell buffer with:
+
+- **Responsive single-column stream + on-demand Inspector Drawer** (`Timeline`,
+  `Changes`, `Evidence`, `Workspace`) rather than five simultaneous panes.
+- **Full dual-mode navigation:** SGR mouse (`1000`/`1002`/`1003`/`1006` hover,
+  click-to-expand, clickable approvals, hover-aware scrolling, resizable
+  divider, OSC 8 links, OSC 52 copy, `Shift+Drag` native selection) paired with
+  complete keyboard shortcuts and a fuzzy `/` (`Ctrl+K`) command palette.
+- **Three-tier custom glyph system** (Nerd Font / Unicode Precision / ASCII)
+  with exact grapheme-width calculation in `laccolith-sys`.
+- **`tree-sitter` syntax highlighting + word-level inline diffs** and OSC 11
+  adaptive light/dark themes (`obsidian`, `chalk`, `native` ANSI-16, `NO_COLOR`).
+
+See [tui-design.md](tui-design.md) for the complete specification.

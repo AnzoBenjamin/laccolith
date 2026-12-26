@@ -12,30 +12,35 @@ The feature-by-feature suitability assessment is in
 
 ## Decisions that are now fixed
 
-1. The product uses one native OCaml executable with versioned command, result,
-   and event contracts and no public SDK in the first release.
+1. The product uses one native **OCaml 5 + Zig (`laccolith-sys`)** executable
+   with versioned command, result, and event contracts, an explicit pure run
+   state machine, and no public SDK in the first release.
 2. Provider profiles identify an exact provider, endpoint, API dialect, model,
    authentication mode, state model, and observed capability set. The strings
    `openai-compatible` and `anthropic-compatible` never select behavior by
    themselves.
 3. OpenAI Responses, OpenAI Chat Completions, Anthropic Messages, Anthropic's
-   OpenAI compatibility layer, local native APIs, local OpenAI-compatible APIs,
-   routers, and CLI bridges are separate adapters.
-4. Provider state is local and replayable by default. A provider-managed state
+   OpenAI compatibility layer, Google Gemini native, AWS Bedrock, Google Vertex
+   AI, Azure OpenAI, local native APIs, local OpenAI-compatible APIs, routers,
+   and CLI bridges are separate adapters.
+4. User/machine config (`~/.config/laccolith/config.toml`) exclusively owns
+   provider endpoints, credential references, TLS/proxy settings, and CLI
+   bridges. Untrusted repo `laccolith.toml` files cannot override them without
+   digest-pinned approval (ADR-011).
+5. Provider state is local and replayable by default. A provider-managed state
    feature is opt-in and must be represented in the route's privacy and recovery
-   policy.
-5. The native Anthropic Messages adapter is the production path for Anthropic
+   policy. Prompt-cache prefix stability and pre-dispatch token counting are
+   first-class BYOK invariants (ADR-012).
+6. The native Anthropic Messages adapter is the production path for Anthropic
    features. The OpenAI compatibility route is a bounded evaluation route with
    an explicit feature loss report.
-6. The executable and repository are named `laccolith`. The name is provisional
+7. The executable and repository are named `laccolith`. The name is provisional
    only until package, source-host, domain, and trademark checks are complete.
-7. The first release has explicit evidence levels. Strict verification applies
+8. The first release has explicit evidence levels. Strict verification applies
    to requested validation, review, and verification claims, not to every
    conversational response.
-8. The production route set includes native OpenAI Responses and Chat
-   Completions, Anthropic Messages and its declared compatibility route,
-   routers, local native APIs, local compatibility APIs, and documented CLI
-   bridges. Each route has its own fixtures and failure policy.
+9. Platform support is tiered: Linux and macOS are Tier 1; Windows starts on
+   WSL2 with native Windows promoted only after its own qualification spike.
 
 ## OCaml capabilities to use deliberately
 
@@ -177,8 +182,13 @@ consume quota. The CLI must say which action will happen before it happens.
 
 ### Credential and configuration rules
 
-- Precedence is command-line override, process environment reference, project
-  config, user config, credential store, then safe default.
+- Trusted host/provider config (CLI override → process env → user-global
+  `~/.config/laccolith/config.toml` → OS credential store via `laccolith-sys` →
+  safe default) exclusively owns `base_url`, credential references, TLS/proxy
+  policy, and CLI bridges.
+- Untrusted repository `laccolith.toml` may only set workspace hints, ignored
+  paths, verification profiles, and model aliases unless explicitly approved
+  and pinned by digest in user trust state.
 - Store `env:NAME`, OS-keychain references, or short-lived token references.
   Allow one-off stdin input without persisting it.
 - Never write raw keys to `laccolith.toml`, shell history, event logs, prompts,

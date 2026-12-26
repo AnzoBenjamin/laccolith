@@ -1,0 +1,5 @@
+(library
+ (name laccolith_index)
+ (public_name laccolith.index)
+ (modes native)
+ (libraries laccolith_core laccolith_sys unix))

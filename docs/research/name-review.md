@@ -37,29 +37,28 @@ must record those checks and the selected ownership decision.
 
 ## Product vocabulary
 
-User-facing terms should make the operation clear. Internal code should prefer
-precise technical names when a metaphor would hide authority or lifecycle.
+User-facing surfaces, CLI commands, headless JSON schemas, and internal code
+should use **plain, precise engineering terms** rather than custom metaphors.
+Introducing a parallel fantasy vocabulary (such as "Writ", "Anchor", "Seal",
+"Crucible", or "Loom") adds cognitive load without clarifying authority or
+lifecycle.
 
-| Concept | Laccolith term | Use |
+| Concept | Standard Laccolith term | Use |
 |---|---|---|
-| Agent run | Thread | A visible sequence of effects and decisions |
-| Agent effect | Act | A requested operation shown in the timeline |
-| Capability | Writ | A scoped authority issued by the host |
-| Workspace authority | Anchor | The identity and trust basis for a workspace |
-| Evidence graph | Ledger | Claims, receipts, dependencies, and contradictions |
-| Verification receipt | Seal | A bounded result tied to exact inputs |
-| Candidate workspace | Crucible | An isolated proposed change set |
-| Repository index | Loom | The generation-backed code structure |
-| Context compiler | Weave | Retrieval and prompt assembly |
-| Memory record | Trace | A durable record with source and validity links |
-| Review queue | Bench | Work awaiting human or role review |
-| Durable checkpoint | Waypoint | A recoverable local state |
-| Provider profile | Route | An exact provider and dialect configuration |
-| Built-in role | Craft | A reviewed role definition |
-
-These terms are optional labels. The CLI must also show plain descriptions such
-as “workspace capability” and “provider route” wherever the metaphor could be
-ambiguous.
+| Agent run | Run / Session / Turn / Step | Visible sequence of steps, commands, and decisions |
+| Host operation | Command / Event | Requested operation and its journaled outcome |
+| Scoped permission | Capability / Lease | Scoped authority issued and rechecked by the host |
+| Workspace identity | Workspace / Trust | Canonical workspace root and trust policy |
+| Evidence graph | Evidence / Claims | Claims, receipts, dependencies, and contradictions |
+| Verification proof | Receipt | Bounded result tied to exact inputs and postimages |
+| Isolated edits | Candidate / Worktree | Isolated proposed change set |
+| Repository index | Index / Generation | Generation-backed code structure and search |
+| Context assembly | Context compiler | Prefix-stable retrieval and prompt assembly |
+| Durable memory | Memory / Note | Governed record with source and validity links |
+| Review surface | Review | Work awaiting human or role review |
+| Durable recovery | Checkpoint | Recoverable journal snapshot and reconciliation point |
+| Provider profile | Route | Exact provider, endpoint, and dialect configuration |
+| Built-in role | Role | Reviewed role definition interpreted by the run engine |
 
 ## Search notes
 

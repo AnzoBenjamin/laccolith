@@ -1,513 +1,277 @@
 # Production workplan
 
-This plan takes Laccolith from a research kernel to a production coding CLI.
-It assumes a single native OCaml executable, local BYOK provider calls, and no
-public SDK in the first product release.
+This is the single canonical implementation roadmap for Laccolith. It replaces
+earlier phase numbering splits and sequences the complete product around
+**early dogfooding**: Milestone 1 delivers a fast, usable, daily-driver OCaml 5
++ Zig coding CLI with guarded edits, durable recovery, and TUI/headless parity
+so Laccolith can be used to build Milestones 2–4.
 
-The work is ordered around the parts that can invalidate the product choice.
-The provider and host vertical slice comes first. The TUI and advanced agents
-come after the execution contracts are stable. Every phase has a runnable gate.
+It assumes a single native executable (**OCaml 5 + Zig `laccolith-sys`**),
+local BYOK provider calls, Tier 1 Linux/macOS support (Windows via WSL2 first,
+native Windows promoted after its dedicated qualification spike), and no public
+SDK in the first release.
 
 ## Production definition
 
-Laccolith is production grade when all of the following are true.
+Laccolith reaches its **dogfoodable core** at Milestone 1 and its **full
+production release** when all milestones pass their gates:
 
-- A new user can install the binary, configure a provider, trust a workspace,
-  run a task, inspect the resulting diff, and resume an interrupted session.
+- A new user can install the binary, configure a provider in user-global
+  config, trust a workspace, run a multi-step task, inspect/undo diffs, and
+  resume an interrupted session.
+- Untrusted repository `laccolith.toml` files cannot redirect `base_url`, bind
+  user credential references, or execute CLI bridges/hooks without explicit
+  digest-pinned approval.
 - The CLI never presents a model assertion, tool stdout, stale artifact, or
   incomplete run as verified evidence.
-- A stale or conflicting edit basis produces zero target writes in the tested
-  admission races.
-- Every child process owned by a run has a bounded lifetime and an explicit
-  cleanup outcome.
-- Live, replay, headless, and deterministic test paths share the same event and
-  decision semantics.
+- A stale, revoked, symlink/FIFO, or cooperating-writer edit race produces zero
+  target writes, and uncooperative external-editor conflicts are surfaced
+  honestly.
+- Every child process owned by a run has a bounded lifetime, process-group
+  reaping, and an explicit cleanup outcome.
+- Live, replay, headless JSON, and TUI paths share the same pure state-machine
+  and evidence-reducer semantics.
 - Supported platforms independently pass their filesystem, process, terminal,
   provider, and packaging qualification suites.
-- A failed, cancelled, or uncertain effect can be inspected and reconciled
-  after restart without silently repeating an external side effect.
 - Release artifacts are reproducible, checksummed, documented, and smoke tested
   from a clean machine.
 
-Before Phase 1, record the exact support matrix, security assumptions,
-performance targets, provider list, retention policy, and release channels in a
-versioned product requirements document. These choices must not remain implicit
-in implementation work.
-
-## Full product delivery bands
-
-The complete feature set is the production target. Delivery bands describe
-construction order and dependency boundaries. A feature moves from planned to
-scaffolding, working integration, accepted capability, and shipped only after
-its own evidence gates pass.
-
-### Band A — Host and authority foundation
-
-Build the pure command and event model, Eio host, provider routes, workspace
-identity, trust policy, guarded direct edits, isolated workspaces, durable
-journal, recovery, process supervision, and headless JSON surface.
-
-### Band B — Agent and repository intelligence
-
-Build the full role model, subagents, context compiler, compaction, retrieval
-baseline, structural and graph index, memory records, semantic memory
-promotion, and TUI projections over the same host journal.
-
-### Band C — Verification and external engines
-
-Build project validation profiles, toolchain verification plans, candidate
-staging, comparison, bounded investigation, witness replay, formal adapters,
-polyglot profiles, and evidence qualification. Each external engine has an
-independent support row and host receipt.
-
-### Band D — Extensions and managed collaboration
-
-Build hooks, skills, MCP, browser and visual tools, supervised plugins, WASM
-where justified, editor integration, language server producers, worktree
-leases, managed jobs, publication, import, and export.
-
-### Band E — Qualification and release
-
-Qualify every advertised feature and host independently through security,
-recovery, fault injection, performance, compatibility, packaging, and clean
-machine release gates.
-
-The bands are sequencing constraints. They do not authorize dropping a product
-capability when a band is hard. A difficult feature remains planned with an
-honest maturity state until its own acceptance gate passes.
-
 ## Workstream layout
 
-The repository should converge on these libraries and one executable.
-
 ```text
-laccolith-core       pure domain types, IDs, paths, digests, errors, reducer
-laccolith-effects    typed effect declarations and handler contracts
-laccolith-host       workspace authority, files, processes, isolation, trust
-laccolith-store      SQLite event log, projections, migrations, recovery
-laccolith-provider   BYOK config, streaming providers, OAuth, retry policy
-laccolith-index      repository metadata, structure, graph, generations
-laccolith-verify     plans, staging, receipts, comparison, investigation
-laccolith-agents     built-in roles, prompts, subagents, context compiler
-laccolith-tui        terminal state, rendering, input, approvals, projections
-bin/laccolith        CLI entrypoint and command routing
+laccolith-core       (OCaml, pure) domain types, opaque caps, state machine,
+                                   edit patch resolver, shell AST validator,
+                                   pure canonical evidence reducer
+laccolith-sys        (Zig, .a)     openat/O_NOFOLLOW, PTY/process groups,
+                                   sandbox/keychain, raw VT cell buffer,
+                                   zig-cc sqlite3 + libcurl + tree-sitter
+laccolith-host       (OCaml + Eio) workspace trust, policy, mutation broker,
+                                   Eio command interpreter, process/net host
+laccolith-store      (OCaml)       dedicated single-writer Eio SQLite domain,
+                                   WAL journal, CAS artifacts, recovery
+laccolith-provider   (OCaml)       route registry, Angstrom SSE decoders,
+                                   token counting, cache accounting, retries
+laccolith-index      (OCaml)       gitignore discovery, tree-sitter outlines,
+                                   graph queries, generations, freshness
+laccolith-verify     (OCaml)       candidate staging, toolchain adapters,
+                                   comparisons, investigation, witness replay
+laccolith-agents     (OCaml)       multi-step loop, roles, subagents,
+                                   prefix-stable context compiler, compaction
+laccolith-tui        (OCaml)       pure layout/diff/timeline/evidence views
+                                   rendered over laccolith-sys VT cell buffer
+bin/laccolith        (OCaml)       single native executable (TUI + headless)
 ```
 
-The pure libraries must not import terminal, provider, or filesystem modules.
-The host must not receive authority from model supplied strings. The TUI must
-consume events and issue commands through the same host interface as headless
-mode.
+`laccolith-core` must not import Eio, `laccolith-sys`, terminal, provider, or
+filesystem modules. `laccolith-sys` must contain zero domain, policy, or
+evidence logic.
 
-## Phase 0 — Product contract and repository foundation
+---
 
-### Deliverables
+## Milestone 1 — Dogfoodable Core CLI (Phases 0–4)
 
-- Define the product name, configuration file, state directory, command names,
-  supported operating systems, minimum OS versions, and release channels.
-- Define the local-only and BYOK threat model. List what may leave the machine,
-  which provider calls are allowed, and what is never uploaded.
-- Establish a Dune workspace with separate libraries, an executable, formatting,
-  linting, documentation, and test commands.
-- Add CI for the supported OCaml compiler versions and every target platform.
-- Add reproducible build metadata, dependency lock policy, generated version
-  information, and a clean checkout build.
-- Choose package candidates through small runnable probes for Eio, SQLite,
-  HTTP/SSE, JSON, terminal UI, process control, OAuth, parser bindings, and
-  extension runtimes. Each candidate enters its own qualification gate before
-  the feature that depends on it is marked working.
+Goal: Use Laccolith daily to develop Laccolith itself on Linux and macOS (and
+WSL2). Every core safety, recovery, and BYOK economic invariant is proven here.
 
-### Gate P0
+### Phase 0 — Stack & `laccolith-sys` foundation
 
-The repository builds from a clean checkout on every target host. The binary
-prints version and capability information. CI can distinguish a build failure,
-an unavailable platform feature, and a skipped test. No production feature is
-allowed to depend on an unqualified package choice.
+- Configure Dune to build and statically link `laccolith-sys` (Zig) into one
+  native OCaml 5 executable on Linux and macOS.
+- Prove `laccolith-sys` spikes:
+  - `libcurl` HTTP/2 + SSE streaming + `HTTPS_PROXY`/`NO_PROXY` + system CA
+    verification + mid-stream cancellation
+  - `sqlite3` (WAL, `BEGIN IMMEDIATE`) isolated on a dedicated single-writer
+    Eio domain
+  - `openat` + `O_NOFOLLOW` + atomic temp/`fsync`/rename
+  - PTY/pipe process-group spawn and cleanup (`setsid` / `killpg`)
+  - Raw-mode VT terminal I/O, resize (`SIGWINCH`), bracketed paste, and
+    synchronized output (`\x1b[?2026h`)
+- Set up CI, formatting, reproducible lock policy, and clean-checkout builds.
 
-## Phase 1 — Pure kernel and versioned protocol
+**Gate M1.0:** Clean checkout builds a single binary on Linux and macOS; all
+five `laccolith-sys` probes pass with cancellation and fault cases.
 
-### Deliverables
+### Phase 1 — Pure core, state machine & evidence reducer
 
-- Define abstract types for workspace, project, run, actor, task, path, digest,
-  revision, operation, capability, artifact, receipt, claim, and evidence.
-- Define versioned command and result ADTs. Use small internal GADTs only where
-  request/result coupling is erased before persistence.
-- Define explicit result states: success, failed, blocked, incomplete,
-  unavailable, cancelled, and uncertain.
-- Define the versioned event envelope used by live, headless, replay, and TUI
-  paths. Include schema version, causality, owner, timestamps, and digests.
-- Define typed errors by subsystem. Keep user display text separate from stable
-  error identity and recovery instructions.
-- Implement the pure evidence reducer and decision table.
-- Add property tests for reducer invariants and serialization round trips.
+- Replace the Day-0 sketch in `lib/laccolith_core.ml` with opaque abstract
+  types for workspace, path, digest, capability lease, run, turn, step,
+  command, event, claim, and receipt.
+- Implement the explicit pure run state machine
+  (`step : run_state -> event -> run_state * command list`) supporting
+  `Session -> Turn -> Step -> Command/Attempt` and mixed-approval parallel tool
+  batches.
+- Implement the structured LLM edit resolver (search/replace and anchored
+  patches → exact `(preimage_digest, postimage_bytes)`).
+- Implement the shell-command AST permission validator (rejecting compound
+  operators, subshells, command substitutions, and redirections for auto-allow).
+- Implement the pure canonical evidence reducer (unverified, observed,
+  validated, reviewed, verified, incomplete, blocked, unavailable, cancelled,
+  uncertain) with property tests and an independent decision table.
 
-### Gate P1
+**Gate M1.1:** Pure unit/property tests prove reducer invariants, serialization
+round trips, edit patch resolution, and shell AST rejection of injection cases.
 
-The reducer has positive, negative, stale, contradictory, incomplete, and
-unavailable cases. Live projections and JSON projections produce identical
-decisions from identical event inputs. A small independent model or decision
-table catches planted omissions in freshness, scope, and coverage checks.
+### Phase 2 — Host, dedicated SQLite store & core providers
 
-## Phase 2 — Host vertical slice
+- Implement user-vs-project config trust separation (ADR-011): user-global
+  `~/.config/laccolith/config.toml` + `env:`/keychain references; untrusted
+  repo `laccolith.toml` blocked from overriding endpoints/credentials.
+- Implement the dedicated single-writer Eio SQLite journal (`laccolith-store`)
+  with CAS artifact spilling, redaction, snapshots, crash recovery, and
+  separate `resume`, `replay`, `reexecute`, and `inspect` operations.
+- Implement native **OpenAI Responses** and **Anthropic Messages** adapters
+  with Angstrom SSE decoders, usage/cache accounting, token counting, retry
+  coordination, and deterministic fixture servers.
+- Implement core built-in tools: `read_file`, `edit_file`, `create_file`,
+  `delete_file`, `move_file`, `glob`, `list_dir`, `grep`, `run_command`
+  (PTY/pipe + spill-to-CAS), `ask_user`, and `web_fetch`.
+- Implement direct guarded edits via `laccolith-sys` (`openat`/`O_NOFOLLOW`,
+  cooperative lock, pre-write digest check, atomic rename, exact
+  preimage/postimage receipts).
 
-### Deliverables
+**Gate M1.2:** Headless run streams responses, edits files safely, spills large
+command outputs to CAS, cancels and cleans up child process groups, and resumes
+cleanly after a mid-turn kill without duplicating settled effects.
 
-- Build the live effect handler on Eio with switches, cancellation, deadlines,
-  bounded output, and structured process ownership.
-- Implement provider configuration loading with secret redaction and explicit
-  trust boundaries.
-- Implement native OpenAI Responses and Anthropic Messages routes plus one
-  qualified local or router route behind a normalized typed interface. Keep
-  OpenAI Chat, compatibility routes, and CLI bridges separate with their own
-  decoder and fixtures when they enter qualification.
-- Implement a deterministic fake provider and a local HTTP fixture server.
-- Implement `read_file` and `run_process` with workspace scoping and JSON events.
-- Implement the initial append-only journal for admissions, results, checkpoints,
-  and artifact references. The full projection store follows in Phase 4.
-- Implement one checkpoint event, restart reconstruction, and an explicit
-  uncertain-effect state.
-- Provide a headless command that streams events without the TUI.
+### Phase 3 — Single-agent loop, prefix-stable context & TUI
 
-### Gate P2
+- Implement the prefix-stable context compiler (immutable session prefix,
+  append-only transcript, volatile suffix) with hierarchical `AGENTS.md` /
+  `CLAUDE.md` discovery and pre-overflow compaction preserving provider
+  structural invariants.
+- Implement the interactive TUI (`laccolith-tui` over `laccolith-sys` VT cell
+  buffer) projecting the exact same journal as headless JSON:
+  - Conversation + live HUD (context fill, cache hit ratio, mutation mode, cost)
+  - Run timeline, workspace, evidence, and diff/change views
+  - Approval prompts, mid-run `Esc` interrupt/steering, `/undo`, `/rewind`,
+    `/fork`, `!cmd` shell escape, `@file` completion, image paste, stdin piping
+- Define and enforce stable headless JSON exit codes (`0`–`6`).
 
-On each supported host, a headless run can stream a response, read a file, run a
-bounded command, cancel the run, clean up its child process, and resume from a
-checkpoint. Provider failures, malformed streams, timeouts, and missing host
-capabilities produce structured outcomes.
+**Gate M1.3 (Dogfood Gate):** Laccolith can be used daily on its own repository
+in both TUI and headless modes, with prompt-cache hits verified in usage
+receipts, `/undo` conflict detection working, and full TUI/headless parity.
 
-Do not begin the full agent port until this gate passes. It is the proof that
-OCaml and the selected host libraries can support the product’s basic loop.
+---
 
-## Phase 3 — Workspace authority and edit transactions
+## Milestone 2 — Verification Differentiator, Worktrees & Full BYOK (Phases 5–6)
 
-### Deliverables
+### Phase 5 — Project validation, isolated worktrees & evidence UX
 
-- Canonicalize workspace roots and bind every operation to a workspace identity.
-- Implement whole-file and scoped read snapshots with content digests.
-- Issue abstract read capabilities with path, scope, run, generation, and basis.
-- Implement exact conditional create, update, delete, move, and no-clobber
-  operations.
-- Make direct guarded edits the default mutation mode. Use isolated worktrees
-  or overlays for explicitly risky or multi-file tasks.
-- Extend the initial journal into a cooperative mutation broker and durable
-  operation journal. Do not start a mutation without a journal admission.
-- Implement multi-file transaction preflight, commit, rollback, and recovery.
-- Recheck generation, bytes, path identity, and approval at the write fence.
-- Add symlink, FIFO, hardlink, directory replacement, permission, and external
-  editor controls.
-- Keep foreign editor changes visible as conflicts rather than absorbing them
-  into the agent’s ownership.
+- Implement isolated Git worktree / overlay mutation mode and explicit
+  publication approval for risky or multi-file work.
+- Implement native project verification profiles (tests, builds, linters,
+  formatters, compilers) with exact cwd/argv/env/limits/cleanup receipts.
+- Wire candidate staging, baseline/candidate same-scope comparison, and strict
+  evidence-reducer decisions into both TUI evidence views and headless JSON.
+- Implement OS sandboxing adapters (Linux Landlock/`bwrap`, macOS Seatbelt)
+  with fail-closed `unavailable` reporting when absent.
 
-### Gate P3
+**Gate M2.1:** A real test/compiler run produces an admissible receipt; a
+planted stale artifact or skipped input blocks the claim; missing sandbox or
+tool reports `unavailable`.
 
-Race fixtures cover cooperating writers, external writers, stale reads, changed
-dependencies, crashes at every transaction stage, and restart during recovery.
-The stale and revoked cases perform zero target writes. Every successful commit
-has an exact postimage receipt. Ambiguous writes remain uncertain until the
-operation identity is reconciled.
+### Phase 6 — Complete BYOK provider suite & setup wizard
 
-## Phase 4 — Durable store and event recovery
+- Implement `laccolith init`, `laccolith provider ...`, and `laccolith doctor`
+  with goal-based setup, separate metadata vs user-approved billable probes,
+  credential rotation/deletion, and redacted effective config.
+- Add native **Google Gemini**, **AWS Bedrock**, **Google Vertex AI**,
+  **Azure OpenAI**, **OpenAI Chat Completions**, **Anthropic OpenAI
+  compatibility** (with explicit feature-loss report), **OpenRouter Responses**,
+  **LM Studio native**, **vLLM/Ollama**, and supervised **CLI bridges**.
+- Add multi-file transaction preflight, commit, rollback, and recovery.
 
-### Deliverables
+**Gate M2.2:** Every route passes complete, malformed, truncated, disconnect,
+cancellation, retry, usage, and redaction fixtures; clean-machine setup works
+without exposing keys.
 
-- Qualify the SQLite binding and migration mechanism selected for the initial
-  journal.
-- Implement an append-only event source with atomic event and artifact refs.
-- Add projections for runs, effects, workspaces, capabilities, changes,
-  approvals, receipts, claims, and errors.
-- Add crash repair, idempotency, orphan cleanup, bounded retention, and schema
-  migration receipts.
-- Store large artifacts by content address with private access selectors.
-- Redact credentials and sensitive environment values before persistence.
-- Implement session listing, resume, inspect, export, and deletion.
+---
 
-### Gate P4
+## Milestone 3 — Repository Intelligence, Roles, Subagents & Memory (Phases 7–9)
 
-Kill and restart tests preserve event order, do not duplicate settled effects,
-and leave uncertain effects explicitly marked. A migration rehearsal covers an
-older database, interrupted migration, rollback, and recovery. Deleting a
-session removes authorized payloads while retaining only the documented
-redacted tombstone or audit reference.
+### Phase 7 — Repository intelligence (`laccolith-index`)
 
-## Phase 5 — Toolchain verification and evidence
+- Implement content-addressed index generations, incremental updates, watcher
+  invalidation, `tree-sitter` structural outlines (via `laccolith-sys`), import
+  resolution with unresolved closure, symbol/call graphs, and freshness reports.
+- Add optional trusted language-server / `compiler-libs` producers behind
+  explicit producer receipts.
 
-This phase ports the strongest ideas from Openbuff’s toolchain-verification
-program. The implementation must preserve its distinction between scaffolding,
-working integration, accepted capability, and shipped capability.
+**Gate M3.1:** Repeated queries over unchanged generations match; edits
+invalidate affected generations; partial coverage is surfaced and never grants
+mutation authority.
 
-### Deliverables
+### Phase 8 — Full role model & authenticated subagents
 
-- Define versioned verification plans, nodes, attempts, artifacts, claims,
-  witnesses, comparisons, decisions, and live receipts.
-- Implement typed DAG validation for composite and polyglot plans.
-- Admit external tools with exact cwd, argv, environment, executable identity,
-  deadline, output bounds, process ownership, and cleanup observation.
-- Implement candidate staging from an immutable input manifest.
-- Implement baseline/candidate execution and same-scope comparison.
-- Implement evidence coverage, freshness, revocation, contradiction, and
-  unresolved-obligation handling.
-- Implement bounded investigation with budgets, hypotheses, revisions,
-  checkpoints, and restart reconciliation.
-- Implement witness reduction and executable replay against the system under
-  test.
-- Keep Lean, TLA+, Alloy, Z3, Coq/Rocq, Souffle, and target compilers external.
+- Implement all seven built-in roles (Scout, Planner, Implementer, Verifier,
+  Investigator, Reviewer, Archivist) over the single run state machine.
+- Implement authenticated subagents with captured role hashes, bounded child
+  context, separate budgets, parent-owned cancellation, typed reports, and no
+  authority minting.
 
-### Gate P5
+**Gate M3.2:** Child crash/cancellation leaves parent state intact; subagents
+cannot escalate capabilities or convert prose into receipts.
 
-A real compiler or test fixture can produce a receipt, a planted stale artifact
-  is rejected, a skipped input blocks the dependent claim, and a missing tool
-  produces unavailable rather than success. The same claim decision is visible
-  in headless JSON, the TUI, the session store, and the agent context.
+### Phase 9 — Governed memory & learning
 
-## Phase 6 — Repository intelligence
+- Implement session records, explicit pinned notes, project and user memory
+  scopes with source links, dependency hashes, privacy labels, expiry,
+  correction, supersession, forgetting, and contradiction handling.
+- Implement the post-turn extraction outbox with deduplication, poison-job
+  quarantine, redaction, and explicit promotion. Memory never grants execution
+  or verification authority.
 
-### Deliverables
+**Gate M3.3:** Stale, injected, or contradicted memory is detected and cannot
+satisfy current verification obligations.
 
-- Implement path and metadata indexing with ignored paths and bounded file
-  discovery.
-- Add structural outlines for the initial supported language set.
-- Add language-aware import extraction and conservative resolution.
-- Build a content-addressed index generation with incremental updates and watch
-  invalidation.
-- Add path, symbol, import, text, script, documentation, and graph queries.
-- Return generation identity, match evidence, unresolved closure, and freshness
-  state with every query.
-- Add trusted language-server or compiler producers only after the baseline
-  index is correct.
-- Add query caches keyed by normalized query and workspace generation.
+---
 
-### Gate P6
+## Milestone 4 — Formal Verification, Extensions & Release Qualification (Phases 10–12)
 
-Repeated queries over unchanged input return equivalent results. Edits and
-  watcher gaps invalidate the affected generation. A missing parser or language
-  tool is shown as partial coverage. The index never grants edit authority.
+### Phase 10 — Formal & polyglot verification engines
 
-## Phase 7 — Agent runtime, context, and memory
+- Implement composite typed verification DAGs, bounded investigation with
+  hypothesis budgets, witness reduction and executable replay, and repeat
+  confirmation for flaky checks.
+- Add external adapters for Lean, TLA+, Alloy, Z3, Coq/Rocq, Souffle, and
+  polyglot compiler/oracle profiles (Rust, Python, C, Go, JVM, HDL). Each earns
+  planned → scaffolding → working → accepted → shipped independently.
 
-### Deliverables
+### Phase 11 — Hooks, skills, MCP, browser & plugins
 
-- Implement agent computations over versioned commands and explicit host
-  results. Local effects may be used inside the live interpreter.
-- Add live, replay, and deterministic interpreters without separate agent logic.
-- Add prompt loading with trusted scopes, tool declarations, role metadata, and
-  versioned built-in prompts.
-- Implement planner, implementer, and verifier responsibilities first. Keep
-  scouting as a planner mode and review as a policy step.
-- Add context budget accounting, pinned control state, retrieval caching, and
-  bounded compaction.
-- Store recoverable session records and explicit pinned notes, then add semantic
-  memory extraction through the same governed record and invalidation model.
-- Add subagents after single-run authority and recovery are stable, using the
-  same command, budget, cancellation, and evidence contracts.
+- Implement reviewed Markdown/TOML hooks, skills, and user agent definitions
+  with trust pinning and lifecycle failure policies.
+- Implement MCP client and server transports with per-server identity and tool
+  grants.
+- Implement isolated browser/visual artifact tools (read-only defaults,
+  interaction approval, capture budgets, cleanup).
+- Implement supervised process extensions first, then qualified WASM modules
+  only after runtime/resource/ABI controls pass. Reserve `Dynlink` strictly for
+  trusted in-process OCaml modules.
 
-### Gate P7
+### Phase 12 — Platform parity, security & release qualification
 
-The agent can complete a read-only task, an edit task, and a failed validation
-task through the same command interpreter. Replay consumes recorded results,
-resume reconciles unsettled admissions, and reexecute creates a new attempt.
-Compaction retains control state, active obligations, and pinned evidence refs.
+- Execute the independent **native Windows qualification spike** (ConPTY, Job
+  Objects, Win32 file handles, Credential Manager) to promote Windows from
+  Tier 2 (WSL2) to Tier 1 only when all suites pass.
+- Freeze a paired evaluation corpus; measure task outcome, evidence
+  completeness, stale-write refusal, cache hit rate, recovery, startup, memory,
+  and binary size.
+- Complete threat-model audit (prompt injection, config exfiltration, path
+  traversal, symlink races, shell AST bypass, malicious MCP/plugins, log
+  leakage), reproducible release binaries, checksums, signatures, SBOM, and
+  clean-machine smoke/upgrade/rollback receipts.
 
-## Phase 8 — Provider completeness and external tools
-
-### Deliverables
-
-- Complete the explicit provider profiles and dialects described in
-  `docs/research/provider-protocols.md`. Compatibility labels alone are not
-  sufficient for a production integration.
-- Add ChatGPT/OAuth only after token storage, refresh, revocation, and failure
-  behavior are explicitly specified.
-- Implement retries and failover under one admission owner with durable
-  reservations and no duplicate external side effects.
-- Add provider capability catalogs with exact route and model identity.
-- Add route-specific provider profiles and capability fixtures.
-- Implement hooks and skills with trust, scope, lifecycle, and failure policy.
-- Keep MCP, browser, and visual tools behind their external target admission
-  and extension supervision gates while the host foundation is being built.
-
-### Gate P8
-
-Provider route fixtures cover malformed messages, partial streams, disconnects,
-duplicate events, cancellation, retry, and credential redaction. MCP and other
-remote extension fixtures are required when those extension capabilities are
-being qualified.
-An untrusted extension cannot obtain tools outside its grant. Remote side
-effects require an explicit target and are never silently retried after
-uncertain completion.
-
-## Phase 9 — TUI and CLI experience
-
-### Deliverables
-
-- Implement the TUI over the same event stream used by headless mode.
-- Provide conversation, run timeline, workspace, evidence, and change views.
-- Add diff review, approval prompts, plan controls, inspect and replay views.
-- Add slash commands for plan, inspect, run, verify, investigate, review,
-  replay, context, provider, trust, and worktree.
-- Add terminal resize, paste, interrupt, scrollback, and long-output handling.
-- Add noninteractive commands for CI and scripts with stable JSON schemas.
-- Add accessibility basics: keyboard navigation, readable status labels,
-  color-independent state, and plain output mode.
-
-### Gate P9
-
-The TUI does not introduce a second execution path. Every action can be traced
-to the same event and receipt stream as headless mode. Interactive interrupt,
-approval, resize, reconnect, and session resume work on each supported host.
-
-## Phase 10 — Extension and integration surface
-
-### Deliverables
-
-- Define the Markdown/TOML agent and skill format with schema validation.
-- Add supervised process extensions before considering a WASM ABI.
-- Add a qualified WASM ABI only after runtime, resource, and schema controls are
-  proven. Never use Dynlink as the untrusted extension boundary.
-- Add language server integrations and editor protocol support through adapters.
-- Add worktree coordination and managed jobs after single-workspace recovery is
-  stable.
-- Provide migration and import tools for selected session and prompt formats.
-
-### Gate P10
-
-Every extension declares inputs, outputs, capabilities, limits, and identity.
-The host observes actual reads and writes where the contract requires them.
-Removing or disabling an extension leaves the core CLI and stored sessions
-usable.
-
-## Phase 11 — Qualification, security, and release
-
-### Deliverables
-
-- Freeze a baseline repository/task corpus and run paired agent evaluations.
-- Measure task outcome, evidence completeness, stale-write refusal, recovery,
-  cancellation, startup, latency, memory, binary size, and index freshness.
-- Qualify Linux, macOS, and Windows independently. Do not infer platform status
-  from another host.
-- Run threat-model review for prompt injection, path traversal, symlink races,
-  credential exposure, malicious MCP servers, plugin escape, and log leakage.
-- Produce release binaries, checksums, signatures, manifests, SBOM/license
-  records, and clean-machine smoke receipts.
-- Add `laccolith doctor` for installation, provider, trust, platform, and state
-  diagnostics.
-- Write user guides for configuration, permissions, sessions, evidence,
-  plugins, privacy, and recovery.
-
-### Gate P11
-
-The release candidate passes all required platform suites, security controls,
-clean-install smoke tests, upgrade and rollback rehearsals, and paired task
-evaluation thresholds recorded in the product requirements. Any skipped or
-unavailable required capability blocks the release instead of being counted as
-passing.
+---
 
 ## Cross-cutting engineering rules
 
-### Testing
-
-Use several layers instead of relying on the agent evaluation alone.
-
-- Pure unit and property tests for reducers, parsers, schemas, and state
-  machines.
-- Integration tests for SQLite, providers, process ownership, file authority,
-  and index generations.
-- Fault injection for cancellation, crash points, partial writes, disconnects,
-  stale bases, and missing cleanup.
-- Pseudo-terminal tests for the TUI and headless equivalence.
-- Cross-platform qualification for every advertised host capability.
-- Paired end-to-end tasks against a frozen baseline and held-out repositories.
-
-### Observability without telemetry
-
-Local diagnostics should include structured event logs, run receipts, timing
-breakdowns, resource counters, and redacted failure reports. Nothing leaves the
-machine unless a user explicitly exports it. Diagnostics must never become an
-alternate authority path.
-
-### Security
-
-Treat model output, project instructions, repository files, tool stdout, MCP
-responses, and imported artifacts as untrusted input. Keep trust, capability,
-execution, evidence, and UI display as separate domains. Apply least privilege
-to every child process and plugin. Fail closed when enforcement or observation
-is missing.
-
-### Release discipline
-
-Each phase lands behind a runnable command or fixture. A schema, adapter,
-descriptor, mock, or generated test does not close a feature. Every claimed
-capability needs a positive case, a planted negative case, an unavailable case,
-and a retained receipt showing which implementation actually ran.
-
-## Recommended sequencing after Phase 2
-
-Once the vertical slice and workspace authority are stable, the following lanes
-can proceed in parallel while preserving the gates. They implement the complete
-feature set rather than alternate product scopes.
-
-- **Data lane** — store, event recovery, evidence graph, and memory projections.
-- **Intelligence lane** — indexing, parsing, generations, and query retrieval.
-- **Execution lane** — toolchain admission, staging, comparisons, and
-  investigations.
-- **Agent lane** — effect runtime, prompts, roles, context, and subagents.
-- **Experience lane** — headless commands first, then TUI projections.
-
-The lanes must integrate through versioned core events and capability contracts.
-No lane may create a private mutation or evidence semantics.
-
-## Production milestone
-
-The production milestone is the complete product described in
-`docs/roadmap/feature-map.md`. A release is ready when the user can configure
-BYOK routes, run all built in roles and subagents, inspect and modify a
-workspace through direct or isolated modes, retrieve repository intelligence,
-run project and formal/polyglot verification profiles, inspect evidence and
-memory, use qualified extensions and browser tools, resume or replay sessions,
-and automate the same work through headless JSON.
-
-Each feature reports its maturity and host coverage independently. A missing
-provider capability, unavailable OS enforcement, incomplete index producer, or
-unqualified extension is visible as unavailable or incomplete and cannot be
-presented as shipped.
-
-## Research-derived release controls
-
-The production gate also requires the decisions in
-`docs/research/technical-gaps-and-decisions.md` and the route details in
-`docs/research/provider-protocols.md`.
-
-### OCaml boundary controls
-
-- Keep the pure kernel independent of Eio, HTTP, terminal, and filesystem
-  modules.
-- Keep all effect continuations process-local. Recovery is always event based.
-- Keep domain parallelism behind owned queues or message passing and record
-  worker identity in receipts.
-- Keep compiler-libs producers versioned and separate from the portable index.
-- Treat Dynlink as trusted in-process loading only. Untrusted extensions use a
-  supervised process or a qualified WASM boundary.
-- Reject `Marshal`, raw polymorphic variants, and unchecked C values at durable
-  persistence boundaries.
-
-### Provider drift controls
-
-- Every route has a source manifest with documentation URL, retrieval date,
-  API version, adapter version, fixture set, and observed capability digest.
-- OpenAI Responses, OpenAI Chat, Anthropic Messages, Anthropic compatibility,
-  routers, local native APIs, and CLI bridges cannot share a decoder or a
-  capability claim without a route-specific fixture.
-- `declared`, `observed`, `effective`, and `unavailable` capability states are
-  stored separately. A model catalog or HTTP success response is discovery only.
-- Provider state and retention are explicit user-visible settings. A route that
-  stores remote state cannot be treated as equivalent to a stateless route.
-- Any stream ending after dispatch is uncertain until reconciled. Retry and
-  failover are owned by one admission coordinator.
-
-### BYOK quality controls
-
-- Setup separates authentication checks from billable generation probes.
-- The effective configuration view identifies every source and shows the data
-  destination, retention, route limitations, and cost signal.
-- Credential references, redaction, rotation, deletion, endpoint validation,
-  and CLI bridge supervision each have positive, negative, and unavailable
-  fixtures.
-- Provider setup never sends repository content. Capability probes use a small
-  synthetic prompt and require user approval when they can consume quota.
+- **Testing:** Pure unit/property tests, SQLite/provider/FS/process integration
+  tests, fault injection (crash points, disconnects, stale bases), PTY TUI
+  tests, and paired end-to-end benchmarks.
+- **Zero hidden telemetry:** Local structured logs and receipts only; nothing
+  leaves the machine unless explicitly exported by the user.
+- **Honest stop conditions:** Pause any feature family if host enforcement
+  cannot be demonstrated on a claimed platform, stale/revoked authority can
+  write, recovery cannot distinguish settled from uncertain effects, or live,
+  replay, headless, and TUI semantics diverge.

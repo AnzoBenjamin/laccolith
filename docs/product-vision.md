@@ -2,60 +2,116 @@
 
 ## Product identity
 
-Laccolith is a local coding environment that places the agent’s actions inside
-an inspectable execution model. It does not host inference, sell model access,
-or proxy provider calls. Users configure their own providers and keys. The
-local process owns repository context, tool execution, changes, validation,
-evidence, and recovery.
+Laccolith is a local-first, BYOK coding CLI built on an **OCaml 5 + Zig** native
+executable that places the agent's actions inside an inspectable execution
+model. It does not host inference, sell model access, or proxy provider calls.
+Users configure their own providers and keys. The local process owns repository
+context, tool execution, changes, validation, evidence, and recovery.
 
-The product is designed around a distinction that ordinary coding agents often
-blur. A model can propose a fact, a tool can report an observation, a verifier
-can establish a bounded result, and a reviewer can approve a change. Those are
+The product is designed around a distinction that ordinary coding agents blur.
+A model can propose a fact, a tool can report an observation, a verifier can
+establish a bounded result, and a reviewer can approve a change. Those are
 different events with different authority.
 
-## The default turn
+## The multi-step turn
 
-1. The host identifies the workspace, selected revision, trust policy, and
-   current dirty state.
-2. The context compiler retrieves relevant instructions, repository structure,
-   memory, and prior evidence under a bounded budget.
-3. The agent proposes an investigation or edit plan.
-4. The host interprets requested effects and checks capabilities before each
-   effect runs.
-5. The host selects direct guarded editing or an isolated candidate mode and
-   binds proposed changes to an immutable basis.
+A session consists of turns, each containing one or more model steps and tool
+batches (`Session -> Turn -> Step -> Command / Attempt`):
+
+1. The host identifies the workspace, selected revision, trust policy,
+   hierarchical instruction files (`AGENTS.md` / `CLAUDE.md`), and dirty state.
+2. The prefix-stable context compiler assembles the immutable session prefix
+   (system prompt, role, tool schemas, trusted instructions), append-only
+   transcript, and volatile suffix (dirty state, index freshness, evidence
+   status) under a counted token budget so BYOK prompt caching stays warm.
+3. Across one or more steps, the agent inspects files (`read_file`, `glob`,
+   `grep`), proposes structured edits (`edit_file` search/replace or anchored
+   patches), or requests bounded commands (`run_command`).
+4. The host interprets requested commands through an explicit pure state
+   machine, checks capabilities and shell AST permission rules before each
+   effect runs, and handles mixed-approval parallel batches cleanly.
+5. The host resolves structured edits against the active read snapshot into
+   exact `(preimage_digest, postimage_bytes)` pairs, selects direct guarded
+   editing or an isolated worktree, and commits through the write fence.
 6. Validation runs in an admitted toolchain profile with explicit limits when
    the task asks for a check.
-7. The evidence reducer classifies requested claims. Ordinary explanations can
-   remain unverified, while validation and verification claims require the
-   appropriate receipts.
-8. The user sees the decision, the receipts supporting it, the active mutation
-   mode, and the exact paths changed.
+7. The pure evidence reducer classifies requested claims. Ordinary explanations
+   can remain unverified, while validation, review, and verification claims
+   require the appropriate receipts.
+8. The user sees the decision, supporting receipts, active mutation mode,
+   cache/cost accounting, and exact paths changed.
 
 The agent can continue after an inconclusive result. It cannot turn a missing
 receipt into a successful claim by changing the wording of its response.
 
 ## Interaction model
 
-The TUI combines a conversation pane with four persistent projections. It starts
-with a policy-selected read allowance. It asks for approval when a run crosses
-into writes, process execution, remote network targets, credential use, or
-publication. The user can change these defaults per workspace.
+The TUI uses a **single-column conversation stream** with inline collapsible
+tool, diff, and evidence cards, a live bottom HUD (context fill, prompt-cache
+hit ratio, active mutation mode, session cost), and an **on-demand Inspector
+Drawer** (`Timeline` | `Changes` | `Evidence` | `Workspace`, toggled via
+`Ctrl+B` / `Ctrl+1..4` or docked automatically on wide terminals). Full-screen
+overlays handle side-by-side diff review, evidence inspection, and `/replay`
+scrubbing. Full visual, glyph, theme, mouse, and keyboard specifications live
+in [tui-design.md](architecture/tui-design.md).
 
-The user sees whether a response is unverified, observed, validated, reviewed,
-or verified. The strict evidence view appears when a task requests a claim that
-needs validation or verification.
+It starts with a policy-selected read allowance and asks for approval via a
+non-jarring inline approval bar (`[y] Allow once`, `[a] Always allow` with
+exact AST-safe rule preview, `[d] Full diff`, `[n] Deny with feedback`) when a
+run crosses into writes, process execution, remote network targets, credential
+use, or publication.
 
+Daily-driver interaction features include:
 
-- **Run timeline** shows effects, waits, retries, cancellations, and checkpoints.
-- **Workspace view** shows selected roots, dirty paths, worktrees, and trust.
-- **Evidence view** shows claims, supporting receipts, gaps, contradictions, and
+- **Mouse + keyboard parity:** Full SGR mouse navigation (hover highlights,
+  click-to-expand cards, clickable approval buttons, hover-aware scrolling,
+  resizable drawer divider, OSC 8 file links, OSC 52 clipboard copy) paired
+  with complete keyboard shortcuts and a fuzzy `/` (`Ctrl+K`) command palette.
+- **Craft-grade polish:** Synchronized-output (`CSI ? 2026`) 60fps diff
+  rendering, 3-tier custom glyph packs (Nerd Font / Unicode Precision / ASCII),
+  `tree-sitter` syntax highlighting + word-level inline diffs, and OSC 11
+  light/dark adaptive themes with `NO_COLOR` and `TERM=dumb` support.
+- **Mid-run steering & interrupt:** press `Esc` to cancel an active stream or
+  child process, or queue a steering message without losing settled steps.
+- **Safe rollback & branching:** `/undo` and `/rewind` roll back direct edits
+  using recorded preimage receipts (with conflict detection if edited
+  externally); `/fork` branches a session from any checkpoint.
+- **Fast input ergonomics:** `@file` fuzzy completion, clipboard/file image
+  attachments, large-paste collapsing, `Ctrl+G` `$EDITOR` handoff, `!cmd` local
+  shell escape, and Unix stdin piping (`git diff | laccolith -p "review this"`).
+- **Quiet, high-signal evidence:** ordinary prose stays clean without noisy
+  banners; observations appear as subtle metadata lines; checks and claims
+  display crisp color-independent pills (`verified`, `validated`, `incomplete`,
+  `stale`, `uncertain`) expandable in one click or keystroke.
+
+The four Inspector Drawer projections are:
+
+- **Timeline** shows steps, commands, waits, retries, cancellations, and
+  checkpoints.
+- **Changes** shows diffs, preimage/postimage receipts, review state,
+  validation state, and publication history.
+- **Evidence** shows claims, supporting receipts, gaps, contradictions, and
   replay actions.
-- **Change view** shows candidate diffs, review state, validation state, and
-  publication history.
+- **Workspace** shows selected roots, dirty paths, worktrees, and trust.
 
 The user can collapse detail without losing the underlying event stream. A
-headless JSON mode exposes the same events and uses the same reducers.
+headless JSON mode exposes the same events, uses the same reducers, and emits
+stable machine-readable exit codes (`0` success, `1` runtime/provider error,
+`2` usage/config error, `3` approval blocked in headless mode, `4` verification
+failed, `5` cancelled, `6` uncertain unsettled effect).
+
+The conversation is the primary view. Timeline, workspace, evidence, and
+change views open as focusable drawers or replace the conversation area during
+review. The default status bar stays compact and shows repository, route,
+model, run state, mutation mode, context fill, and cost signal. Cache details,
+provider diagnostics, and full receipt graphs open on demand.
+
+Approval cards show the exact effect, paths or target, command, credential
+scope, mutation mode, cost signal, expiry, retry behavior, and policy reason.
+Change cards show the diff, basis, preimage, postimage, validation, conflicts,
+undo, and publication actions. Recovery cards distinguish resume, replay,
+reexecute, inspect, and reconcile so the user can choose the operation that
+matches their intent.
 
 ## Built-in roles
 
@@ -68,18 +124,17 @@ headless JSON mode exposes the same events and uses the same reducers.
 - **Reviewer** checks current postimages and evidence before publication.
 - **Archivist** extracts durable lessons through the governed memory outbox.
 
-Roles are ordinary definitions interpreted by one run engine. Each role declares
-its tools, context policy, evidence obligations, and authority limits. A role can
-be prompt-driven or programmatic, but prompt text does not create authority.
-Subagents use the same roles with bounded child context, authenticated task
-identity, and typed result handoff.
+Roles are ordinary definitions interpreted by one pure run state machine. Each
+role declares its tools, context policy, evidence obligations, and authority
+limits. Prompt text never creates authority. Subagents use the same roles with
+bounded child context, authenticated task identity, and typed result handoff.
 
 ## Product principles
 
 1. **Evidence is first class.** Every important conclusion has a traceable
    basis and explicit coverage.
 2. **Effects are visible.** Provider calls, reads, writes, process launches,
-   approvals, and checkpoints are typed host operations.
+   approvals, and checkpoints are typed host commands and journal events.
 3. **Mutation is conditional.** A proposal is not permission, and a stale basis
    cannot be applied.
 4. **Incomplete is honest.** Unsupported tools, missing cleanup, partial runs,
@@ -87,10 +142,8 @@ identity, and typed result handoff.
 5. **The TUI and headless mode share one engine.** UI projections never create
    execution authority or alter claim semantics.
 6. **The durable boundary is data.** Commands, results, admissions, and journal
-   events are versioned values. Process-local continuations are implementation
-   details.
-7. **The full product earns complexity through gates.** Semantic memory,
-   subagents, formal verification, remote MCP, browser tools, worktrees, and
-   plugins are built behind explicit authority, recovery, and qualification
-   contracts.
-
+   events are versioned values driven by an explicit pure state machine.
+7. **Dogfood early, earn complexity through gates.** Deliver a fast, usable
+   single-agent CLI with guarded edits and TUI in Milestone 1, then earn
+   formal verification, repository graphs, semantic memory, subagents, MCP,
+   browser tools, worktrees, and plugins behind explicit qualification gates.

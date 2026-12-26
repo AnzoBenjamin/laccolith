@@ -14,13 +14,20 @@ not a port branch of Openbuff and must not add files to the parent repository.
 - All user facing mutations require an explicit authority path. A model output,
   tool stdout, or imported artifact cannot mint authority by itself.
 
-## OCaml conventions
+## OCaml + Zig conventions
 
-- Keep policy reducers pure and side effects behind small module interfaces.
+- Keep policy reducers, the run state machine, edit patch resolution, and shell
+  AST permission validation pure in `laccolith-core`.
+- Keep all Zig code strictly inside `laccolith-sys` behind a narrow, versioned
+  C ABI for OS/terminal/C-library bridging; never put domain, policy, or
+  evidence logic in Zig.
 - Prefer algebraic data types and exhaustive matches over string tags.
 - Use abstract types and private constructors for capabilities.
-- Use Eio for direct-style I/O when the dependency is introduced.
-- Use effects for host operations only when the handler boundary is explicit.
+- Use Eio for direct-style host I/O, and isolate blocking SQLite I/O on a
+  dedicated single-writer Eio domain.
+- Use an explicit pure state machine (`run_state -> event -> run_state *
+  command list`) for resumable agent workflows rather than process-local OCaml
+  effect continuations.
 - Do not expose raw filesystem paths or subprocess handles from the core model.
 
 ## Change discipline

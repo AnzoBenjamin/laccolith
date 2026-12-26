@@ -1,33 +1,49 @@
 # Complete product feature map
 
-Laccolith is a local first, BYOK coding CLI with a single OCaml host, a
-versioned command and event protocol, a guarded workspace authority, and an
-evidence model. The feature families below are the product target. The
-production workplan defines the order and gates for building them.
+Laccolith is a local-first, BYOK coding CLI built as a single native
+**OCaml 5 + Zig (`laccolith-sys`)** executable with a versioned command and
+event protocol, an explicit pure run state machine, a guarded workspace
+authority, and a first-class evidence model. The feature families below are the
+product target. [production-workplan.md](production-workplan.md) defines the
+dogfood-first milestone order and gates for building them.
 
 ## Interaction and control
 
-- Conversational TUI with run timeline, workspace, evidence, and change views.
+- Conversational TUI with live HUD (context fill, prompt-cache hit ratio,
+  active mutation mode, session cost) and run timeline, workspace, evidence,
+  and change views.
 - Headless JSON commands with the same events, receipts, terminal states, and
-  exit codes as the TUI.
+  stable exit codes (`0`–`6`) as the TUI.
+- Daily-driver ergonomics: mid-run `Esc` interrupt/steering, `/undo` and
+  `/rewind` via exact preimage receipts, `/fork` session branching, `!cmd`
+  shell escape, `@file` fuzzy completion, image attachments, and stdin piping.
 - Plan, inspect, run, verify, investigate, review, replay, context, provider,
   trust, worktree, and session controls.
-- Risk based policy for reads, writes, process execution, remote targets,
-  credential use, publication, and extension installation.
-- Keyboard navigation, plain output, color independent state, resize, paste,
-  interrupt, scrollback, reconnect, and crash restoration.
+- Risk-based policy with argv-only execution or shell AST permission validation
+  for reads, writes, process execution, remote targets, credential use,
+  publication, and extension installation.
+- Keyboard navigation, plain output, color-independent state, resize, bracketed
+  paste, synchronized output, interrupt, scrollback, reconnect, and crash
+  restoration over `laccolith-sys` VT cell buffers.
 
 ## Agent runtime
 
+- Explicit multi-step run hierarchy (`Session -> Turn -> Step -> Command`) over
+  a pure state machine with mixed-approval parallel tool batch handling.
+- Core built-in toolset: `read_file`, `edit_file` (structured search/replace
+  and anchored patches), `create_file`, `delete_file`, `move_file`, `glob`,
+  `list_dir`, `grep`, `run_command` (PTY/pipe + spill-to-CAS), `ask_user`, and
+  `web_fetch`.
 - Scout, planner, implementer, verifier, investigator, reviewer, and archivist
   roles interpreted by one run engine.
 - Prompt and programmatic roles with declared tools, context budgets, evidence
   obligations, and authority limits.
 - Authenticated subagents with bounded context, independent budgets, parent
   owned cancellation, typed reports, and no authority minting.
-- Context compiler with trusted instruction scopes, repository retrieval,
-  progressive disclosure, semantic compaction, pinned control state, and cost
-  accounting.
+- Prefix-stable context compiler (immutable session prefix, append-only
+  transcript, volatile suffix) with hierarchical `AGENTS.md` / `CLAUDE.md`
+  discovery, pre-dispatch token counting, semantic compaction preserving
+  provider invariants, and prompt-cache/cost accounting.
 - Durable session records, explicit pinned notes, governed semantic memory,
   source links, dependency validity, correction, supersession, expiry, and
   forgetting.
@@ -73,13 +89,17 @@ production workplan defines the order and gates for building them.
 - Native OpenAI Responses and Chat Completions routes.
 - Native Anthropic Messages route and explicitly declared Anthropic OpenAI
   compatibility route.
+- Native Google Gemini, AWS Bedrock, Google Vertex AI, and Azure OpenAI routes.
 - OpenRouter, LM Studio native, vLLM, Ollama, custom local endpoints, and other
   qualified local or router routes.
 - Documented CLI bridges for supported provider login flows.
-- Route specific encoders, stream state machines, capability reports, model
-  discovery, retention and state policy, retry, cancellation, cost accounting,
-  and redaction.
-- Goal based setup wizard, credential references, OS keychain or environment
+- Strict trust separation between user-global provider/credential config and
+  untrusted repository `laccolith.toml`.
+- Route-specific encoders, Angstrom stream state machines over `libcurl`,
+  capability reports, model discovery, retention and state policy, prompt-cache
+  and token-count accounting, retry, cancellation, cost accounting, and
+  redaction.
+- Goal-based setup wizard, credential references, OS keychain or environment
   integration, effective configuration view, provider probe, doctor, rotation,
   deletion, and headless CI setup.
 
@@ -96,17 +116,20 @@ production workplan defines the order and gates for building them.
 
 ## Storage, recovery, and diagnostics
 
-- SQLite journal with schema migrations, projections, snapshots, retention,
-  orphan cleanup, idempotency, and recovery receipts.
-- Content addressed bounded artifacts with private selectors and redacted
-  persistence.
+- SQLite journal on a dedicated single-writer Eio domain (WAL mode) with schema
+  migrations, projections, snapshots, retention, orphan cleanup, idempotency,
+  and recovery receipts.
+- Content-addressed bounded artifacts (CAS) with private selectors, large tool
+  output spilling, and redacted persistence.
 - Separate `resume`, `replay`, `reexecute`, and `inspect` operations.
 - Local structured diagnostics, timing, resource counters, cleanup outcomes,
   and explicit user export. No hidden telemetry.
 
 ## Release qualification
 
-- Independent Linux, macOS, and Windows support matrices.
+- Tiered platform qualification: Linux and macOS as Tier 1; Windows via WSL2
+  first, with native Windows promoted to Tier 1 only after passing its
+  independent qualification suite.
 - Positive, negative, unavailable, incomplete, cancellation, crash, stale basis,
   malformed protocol, cleanup, and redaction cases for each feature family.
 - Frozen paired task corpus, fault injection, security review, reproducible

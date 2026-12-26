@@ -1,5 +1,15 @@
 (executable
  (name laccolith)
  (public_name laccolith)
- (libraries laccolith_core))
-
+ (modes native)
+ (libraries
+  laccolith_core
+  laccolith_sys
+  laccolith_store
+  laccolith_index
+  laccolith_host
+  laccolith_provider
+  laccolith_agents
+  laccolith_verify
+  laccolith_tui
+  unix))

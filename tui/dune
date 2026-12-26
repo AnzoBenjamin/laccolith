@@ -1,0 +1,5 @@
+(library
+ (name laccolith_tui)
+ (public_name laccolith.tui)
+ (modes native)
+ (libraries laccolith_core laccolith_sys))

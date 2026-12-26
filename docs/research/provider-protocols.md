@@ -86,8 +86,10 @@ also require an Anthropic workspace header. The adapter records both values in
 the route identity without retaining the secret.
 
 Prompt caching, thinking display, citations, PDFs, and resumable message
-features are provider-specific capabilities. Cache hints are advisory and must
-not change evidence or authority semantics.
+features are provider-specific capabilities. Prompt caching is a first-class
+BYOK economic invariant (ADR-012): the context compiler preserves an immutable
+session prefix and append-only transcript so cache breakpoints hit reliably,
+while cache hints remain advisory for authority and evidence semantics.
 
 ## Anthropic OpenAI compatibility
 
@@ -105,6 +107,24 @@ sampling settings are model-dependent errors.
 Laccolith exposes this route only when a user explicitly selects it. The route
 shows a feature-loss report, validates tool arguments locally, and refuses to
 claim native Anthropic capabilities from a compatibility response.
+
+## Google Gemini native and enterprise cloud routes
+
+### Google Gemini native
+
+Gemini's native API uses `contents` with `parts` (text, function calls,
+function responses, inline/file media, thought parts), SSE streaming, native
+context caching, and a dedicated `countTokens` endpoint. It is modeled as its
+own native adapter rather than routed through an OpenAI compatibility layer.
+
+### AWS Bedrock, Google Vertex AI, and Azure OpenAI
+
+Enterprise BYOK developers frequently cannot use direct consumer API keys.
+These routes differ in authentication (AWS SigV4 / SSO profiles, Google ADC /
+OAuth2, Azure Entra ID / API keys), regional endpoint templates, deployment
+IDs, and event framing (e.g., Bedrock EventStream binary framing vs SSE). Each
+is a separate route profile with its own auth signer, stream decoder, and
+redaction rules.
 
 ## Routers and local servers
 
@@ -160,7 +180,10 @@ The adapter returns normalized events and a report containing:
 - state model and retention setting
 - stream framing and terminal state
 - tool-call correlation, argument validity, and parallel behavior
-- usage, rate limits, request ID, and cost estimate or provider-reported cost
+- usage (including prompt-cache read/write tokens), rate limits, request ID,
+  and cost estimate or provider-reported cost
+- pre-dispatch token-count support (via provider `count_tokens` / `countTokens`
+  endpoint or local estimator) so compaction triggers before context overflow
 - raw event digest and redacted diagnostics
 
 The normalized event stream has explicit `started`, `delta`, `tool_call`,

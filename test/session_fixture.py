@@ -97,7 +97,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.wfile.write(event({"choices": [{"index": 0, "delta": delta}]}))
             self.wfile.write(event({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}))
             if text == "show-usage":
-                self.wfile.write(event({"choices": [], "usage": {"prompt_tokens": 21, "completion_tokens": 4}}))
+                self.wfile.write(event({"choices": [], "usage": {"prompt_tokens": 21,
+                    "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 15}}}))
             self.wfile.write(b"data: [DONE]\n\n")
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -280,6 +281,20 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
     replay_before = len(requests)
     rows("replay", parity_sid, "--json")
     assert len(requests) == replay_before
+
+    # A provider-reported cache hit updates the TUI HUD and durable usage row.
+    usage_sid = rows("-p", "usage-seed", "--json")[0]["session_id"]
+    usage_tui = Terminal(opts, "resume", usage_sid, size=(40, 12))
+    try:
+        usage_tui.wait(b"Resumed session")
+        usage_tui.send(b"show-usage\r")
+        usage_tui.wait(b"ctx 25/32k (71% cached)")
+    finally:
+        usage_tui.close()
+    usage_receipts = [json.loads(e["payload"]) for e in rows("replay", usage_sid, "--json")
+                      if e.get("kind") == "usage.v1"]
+    assert usage_receipts[-1]["input"] == 21 and usage_receipts[-1]["output"] == 4
+    assert usage_receipts[-1]["cache_read"] == 15
 
     # Narrow and wide PTYs both complete and retain the same selected context.
     for width, height in ((40, 12), (160, 48)):

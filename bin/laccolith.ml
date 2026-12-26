@@ -78,6 +78,9 @@ let print_doctor (c : Laccolith_sys.capabilities) =
   Printf.printf "  · project config: %s\n" proj_status;
   Printf.printf "  · instructions: %s\n"
     (if instr_files = [] then "none" else String.concat ", " instr_files);
+  Printf.printf "  · sandbox: %s\n"
+    (Laccolith_verify.Sandbox.backend_to_string
+       (Laccolith_verify.Sandbox.detect ()));
   Printf.printf "  · workspace: %s\n" cwd
 
 let run_provider_show () =
@@ -306,7 +309,7 @@ let run_replay ~session_id_opt ~json =
                   clean)
               entries))
 
-let run_verify ~argv_list ~json =
+let run_verify ~argv_list ~require_sandbox ~json =
   let open Laccolith_core in
   let argv =
     match argv_list with
@@ -323,10 +326,11 @@ let run_verify ~argv_list ~json =
       level = Evidence.Verified;
     }
   in
-  let digest = Types.Content_digest.of_string (Sys.getcwd ()) in
+  let cwd = Sys.getcwd () in
+  let digest = Laccolith_verify.workspace_tree_digest ~root:cwd in
   match
-    Laccolith_verify.run_profile ~cwd:(Sys.getcwd ()) ~postimage_digest:digest
-      ~profile
+    Laccolith_verify.run_profile ~require_sandbox ~cwd ~postimage_digest:digest
+      ~profile ()
   with
   | Error e ->
       Printf.eprintf "verify error: %s\n" (Laccolith_sys.error_to_string e);
@@ -334,11 +338,14 @@ let run_verify ~argv_list ~json =
   | Ok res ->
       let status_str = Evidence.status_to_string res.decision.status in
       let level_str = Evidence.level_to_string res.decision.achieved_level in
+      let sb_str = Option.value ~default:"none" res.sandbox_backend in
       if json then (
         Printf.printf
-          {|{"schema_version":1,"event":"verification_decision","status":"%s","achieved_level":"%s","exit_code":%d,"timed_out":%b,"cleanup_observed":%b,"receipt_id":"%s"}|}
+          {|{"schema_version":1,"event":"verification_decision","status":"%s","achieved_level":"%s","exit_code":%d,"timed_out":%b,"cleanup_observed":%b,"sandbox":"%s","postimage_digest":"%s","receipt_id":"%s"}|}
           status_str level_str res.exit_code res.timed_out
           res.receipt.cleanup_observed
+          (Laccolith_provider.Request_builder.json_escape sb_str)
+          (Types.Content_digest.to_hex digest)
           (Types.Id.to_string res.receipt.id);
         print_newline ())
       else (
@@ -350,13 +357,63 @@ let run_verify ~argv_list ~json =
           | Uncertain -> "?"
           | _ -> "✗"
         in
-        Printf.printf "[%s %s] %s (exit=%d · cleanup=%b · receipt=%s)\n"
+        Printf.printf
+          "[%s %s] %s (exit=%d · cleanup=%b · sandbox=%s · digest=%s · receipt=%s)\n"
           glyph status_str profile.name res.exit_code
-          res.receipt.cleanup_observed
+          res.receipt.cleanup_observed sb_str
+          (String.sub (Types.Content_digest.to_hex digest) 0 10)
           (Types.Id.to_string res.receipt.id));
       (match res.decision.status with
       | Satisfied -> exit 0
       | Uncertain -> exit 6
+      | _ -> exit 4)
+
+let run_verify_compare ~baseline_cwd ~candidate_cwd ~argv_list ~require_sandbox
+    ~json =
+  let open Laccolith_core in
+  let argv =
+    match argv_list with
+    | [] -> [| "dune"; "runtest" |]
+    | xs -> Array.of_list xs
+  in
+  let engine = argv.(0) in
+  let profile : Laccolith_verify.profile =
+    {
+      name = String.concat " " (Array.to_list argv);
+      engine;
+      argv;
+      timeout_ms = 60000;
+      level = Evidence.Verified;
+    }
+  in
+  match
+    Laccolith_verify.compare_baseline_candidate ~require_sandbox ~baseline_cwd
+      ~candidate_cwd ~profile ()
+  with
+  | Error e ->
+      Printf.eprintf "verify compare error: %s\n"
+        (Laccolith_sys.error_to_string e);
+      exit 1
+  | Ok cmp ->
+      let v_str = Laccolith_verify.comparison_verdict_to_string cmp.verdict in
+      let b_str = Evidence.status_to_string cmp.baseline.decision.status in
+      let c_str = Evidence.status_to_string cmp.candidate.decision.status in
+      if json then (
+        Printf.printf
+          {|{"schema_version":1,"event":"verification_comparison","scope":"%s","same_scope":%b,"verdict":"%s","baseline_status":"%s","candidate_status":"%s","baseline_receipt":"%s","candidate_receipt":"%s"}|}
+          (Laccolith_provider.Request_builder.json_escape cmp.scope)
+          cmp.same_scope
+          (Laccolith_provider.Request_builder.json_escape v_str)
+          b_str c_str
+          (Types.Id.to_string cmp.baseline.receipt.id)
+          (Types.Id.to_string cmp.candidate.receipt.id);
+        print_newline ())
+      else
+        Printf.printf
+          "◆ verify compare [%s] scope=%s · same_scope=%b · baseline=%s · candidate=%s\n"
+          v_str cmp.scope cmp.same_scope b_str c_str;
+      (match cmp.verdict with
+      | Improved | Preserved_pass -> exit 0
       | _ -> exit 4)
 
 let read_all_stdin () =
@@ -580,6 +637,8 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
         | Some s -> s
         | None -> Printf.sprintf "tui-%d" (Unix.getpid ())
       in
+      let base_workspace_root = cwd in
+      let active_worktree = ref (None : Laccolith_verify.Worktree.lease option) in
       let ctx_ref = ref (fst (open_host_ctx ~session_id:initial_sid)) in
       let cleanup () =
         Laccolith_store.close_store !ctx_ref.store;
@@ -913,9 +972,30 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
                                   in
                                   if
                                     (tc.name = "edit_file"
-                                   || tc.name = "create_file")
+                                   || tc.name = "create_file"
+                                   || tc.name = "delete_file"
+                                   || tc.name = "move_file")
                                     && out.ok
                                   then last_edited_path := out.target_rel_path;
+                                  let stale_evidence =
+                                    if
+                                      (tc.name = "edit_file"
+                                     || tc.name = "create_file"
+                                     || tc.name = "delete_file"
+                                     || tc.name = "move_file")
+                                      && out.ok
+                                    then
+                                      Option.map
+                                        (fun (ev : Tui_model.evidence_badge) ->
+                                          {
+                                            ev with
+                                            status = `Stale;
+                                            label =
+                                              "stale · workspace modified after receipt";
+                                          })
+                                        acc_m.evidence
+                                    else acc_m.evidence
+                                  in
                                   Laccolith_store.append_event !ctx_ref.store
                                     ~session_id:!ctx_ref.session_id
                                     ~kind:"tool_exchange"
@@ -953,6 +1033,7 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
                                       ({
                                          acc_m with
                                          cards = acc_m.cards @ [ card ];
+                                         evidence = stale_evidence;
                                          auto_scroll = true;
                                          status_flash =
                                            Some ("Tool: " ^ out.summary);
@@ -1196,6 +1277,198 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
                   status_flash = Some ("Ran !" ^ cmd);
                 }
                 |> refresh_drawer
+            | Tui_model.Action_worktree -> (
+                match !active_worktree with
+                | Some lease ->
+                    let changed =
+                      match Laccolith_verify.Worktree.status lease with
+                      | Ok xs -> List.length xs
+                      | Error _ -> 0
+                    in
+                    {
+                      m with
+                      pending_action = None;
+                      status_flash =
+                        Some
+                          (Printf.sprintf
+                             "Already in isolated worktree (%s · %d changed · /publish or /discard)"
+                             lease.path changed);
+                    }
+                | None -> (
+                    let target =
+                      Printf.sprintf "/tmp/laccolith-wt-%d-%d" (Unix.getpid ())
+                        (int_of_float (Unix.time ()) mod 10000)
+                    in
+                    match
+                      Laccolith_verify.Worktree.create
+                        ~repo_root:base_workspace_root ~target_dir:target
+                    with
+                    | Error msg ->
+                        {
+                          m with
+                          pending_action = None;
+                          status_flash = Some ("Worktree failed: " ^ msg);
+                        }
+                    | Ok lease -> (
+                        match Laccolith_sys.open_workspace lease.path with
+                        | Error e ->
+                            ignore (Laccolith_verify.Worktree.remove lease);
+                            {
+                              m with
+                              pending_action = None;
+                              status_flash =
+                                Some
+                                  ("Worktree open failed: "
+                                  ^ Laccolith_sys.error_to_string e);
+                            }
+                        | Ok wt_handle ->
+                            active_worktree := Some lease;
+                            ctx_ref :=
+                              {
+                                !ctx_ref with
+                                workspace_root = lease.path;
+                                ws_handle = wt_handle;
+                                generation = !ctx_ref.generation + 1;
+                              };
+                            Laccolith_store.append_event !ctx_ref.store
+                              ~session_id:!ctx_ref.session_id
+                              ~kind:"worktree_entered" ~payload:lease.path;
+                            {
+                              m with
+                              pending_action = None;
+                              mutation_mode = "isolated-worktree";
+                              status_flash =
+                                Some
+                                  ("Entered isolated worktree: " ^ lease.path
+                                 ^ " (/publish or /discard)");
+                            }
+                            |> refresh_drawer)))
+            | Tui_model.Action_publish -> (
+                match !active_worktree with
+                | None ->
+                    {
+                      m with
+                      pending_action = None;
+                      status_flash =
+                        Some "Not in an isolated worktree (run /worktree first)";
+                    }
+                | Some lease -> (
+                    match Laccolith_verify.Worktree.diff lease with
+                    | Error msg ->
+                        {
+                          m with
+                          pending_action = None;
+                          status_flash = Some ("Diff failed: " ^ msg);
+                        }
+                    | Ok diff_txt when String.trim diff_txt = "" ->
+                        {
+                          m with
+                          pending_action = None;
+                          status_flash =
+                            Some
+                              "Worktree has no changes to publish (use /discard to exit)";
+                        }
+                    | Ok diff_txt ->
+                        let preview =
+                          String.split_on_char '\n' diff_txt
+                          |> List.filteri (fun i _ -> i < 8)
+                        in
+                        let m_prompt =
+                          {
+                            m with
+                            pending_action = None;
+                            approval =
+                              Some
+                                {
+                                  call_id = "worktree-publish";
+                                  title =
+                                    "publish worktree → " ^ base_workspace_root;
+                                  preview_lines = preview;
+                                  denying_with_feedback = false;
+                                  feedback_buf = "";
+                                };
+                            approval_decision = None;
+                          }
+                        in
+                        let m_dec, dec = wait_for_approval m_prompt in
+                        (match dec with
+                        | Decision_allow | Decision_always -> (
+                            match Laccolith_verify.Worktree.publish lease with
+                            | Error msg ->
+                                {
+                                  m_dec with
+                                  status_flash = Some ("Publish blocked: " ^ msg);
+                                }
+                            | Ok pr ->
+                                ignore (Laccolith_verify.Worktree.remove lease);
+                                active_worktree := None;
+                                (match
+                                   Laccolith_sys.open_workspace
+                                     base_workspace_root
+                                 with
+                                | Ok h ->
+                                    ctx_ref :=
+                                      {
+                                        !ctx_ref with
+                                        workspace_root = base_workspace_root;
+                                        ws_handle = h;
+                                        generation = !ctx_ref.generation + 1;
+                                      }
+                                | Error _ -> ());
+                                Laccolith_store.append_event !ctx_ref.store
+                                  ~session_id:!ctx_ref.session_id
+                                  ~kind:"worktree_published"
+                                  ~payload:pr.diff_stat;
+                                {
+                                  m_dec with
+                                  mutation_mode = "direct-guarded";
+                                  status_flash =
+                                    Some
+                                      (Printf.sprintf
+                                         "Published %d file(s) to base repo"
+                                         pr.files_changed);
+                                }
+                                |> refresh_drawer)
+                        | Decision_deny _ ->
+                            {
+                              m_dec with
+                              status_flash =
+                                Some
+                                  "Publish cancelled; changes remain isolated in worktree";
+                            })))
+            | Tui_model.Action_discard -> (
+                match !active_worktree with
+                | None ->
+                    {
+                      m with
+                      pending_action = None;
+                      status_flash = Some "No active isolated worktree";
+                    }
+                | Some lease ->
+                    ignore (Laccolith_verify.Worktree.remove lease);
+                    active_worktree := None;
+                    (match Laccolith_sys.open_workspace base_workspace_root with
+                    | Ok h ->
+                        ctx_ref :=
+                          {
+                            !ctx_ref with
+                            workspace_root = base_workspace_root;
+                            ws_handle = h;
+                            generation = !ctx_ref.generation + 1;
+                          }
+                    | Error _ -> ());
+                    Laccolith_store.append_event !ctx_ref.store
+                      ~session_id:!ctx_ref.session_id
+                      ~kind:"worktree_discarded" ~payload:lease.path;
+                    {
+                      m with
+                      pending_action = None;
+                      mutation_mode = "direct-guarded";
+                      status_flash =
+                        Some
+                          "Discarded isolated worktree; returned to direct-guarded";
+                    }
+                    |> refresh_drawer)
             | Tui_model.Action_verify -> (
                 let open Laccolith_core in
                 let profile : Laccolith_verify.profile =
@@ -1207,53 +1480,112 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
                     level = Evidence.Verified;
                   }
                 in
-                let digest =
-                  Types.Content_digest.of_string !ctx_ref.workspace_root
-                in
-                match
-                  Laccolith_verify.run_profile ~cwd:!ctx_ref.workspace_root
-                    ~postimage_digest:digest ~profile
-                with
-                | Ok res ->
-                    let status =
-                      match res.decision.status with
-                      | Satisfied -> `Verified
-                      | Incomplete -> `Incomplete
-                      | Uncertain -> `Uncertain
-                      | _ -> `Stale
+                match !active_worktree with
+                | Some lease -> (
+                    match
+                      Laccolith_verify.compare_baseline_candidate
+                        ~baseline_cwd:base_workspace_root
+                        ~candidate_cwd:lease.path ~profile ()
+                    with
+                    | Ok cmp ->
+                        let v_str =
+                          Laccolith_verify.comparison_verdict_to_string
+                            cmp.verdict
+                        in
+                        let status =
+                          match cmp.verdict with
+                          | Improved | Preserved_pass -> `Verified
+                          | Regressed | Both_failing -> `Stale
+                          | Inconclusive _ -> `Incomplete
+                        in
+                        let badge : Tui_model.evidence_badge =
+                          {
+                            status;
+                            label =
+                              Printf.sprintf "%s · %s (base=%s cand=%s)" v_str
+                                profile.name
+                                (Evidence.status_to_string
+                                   cmp.baseline.decision.status)
+                                (Evidence.status_to_string
+                                   cmp.candidate.decision.status);
+                            receipt_detail =
+                              Printf.sprintf "  base=%s · cand=%s · same_scope=%b"
+                                (Types.Id.to_string cmp.baseline.receipt.id)
+                                (Types.Id.to_string cmp.candidate.receipt.id)
+                                cmp.same_scope;
+                            expanded = false;
+                          }
+                        in
+                        Laccolith_store.append_event !ctx_ref.store
+                          ~session_id:!ctx_ref.session_id
+                          ~kind:"verify_comparison" ~payload:badge.label;
+                        {
+                          m with
+                          pending_action = None;
+                          evidence = Some badge;
+                          status_flash = Some ("Compare: " ^ badge.label);
+                        }
+                        |> refresh_drawer
+                    | Error e ->
+                        {
+                          m with
+                          pending_action = None;
+                          status_flash =
+                            Some
+                              ("Verify compare error: "
+                              ^ Laccolith_sys.error_to_string e);
+                        })
+                | None -> (
+                    let digest =
+                      Laccolith_verify.workspace_tree_digest
+                        ~root:!ctx_ref.workspace_root
                     in
-                    let badge : Tui_model.evidence_badge =
-                      {
-                        status;
-                        label =
-                          Printf.sprintf "%s · %s (exit=%d)"
-                            (Evidence.status_to_string res.decision.status)
-                            profile.name res.exit_code;
-                        receipt_detail =
-                          Printf.sprintf
-                            "  engine=%s · cleanup=%b · receipt=%s"
-                            profile.engine res.receipt.cleanup_observed
-                            (Types.Id.to_string res.receipt.id);
-                        expanded = false;
-                      }
-                    in
-                    Laccolith_store.append_event !ctx_ref.store
-                      ~session_id:!ctx_ref.session_id ~kind:"verify_receipt"
-                      ~payload:badge.label;
-                    {
-                      m with
-                      pending_action = None;
-                      evidence = Some badge;
-                      status_flash = Some ("Verify: " ^ badge.label);
-                    }
-                    |> refresh_drawer
-                | Error e ->
-                    {
-                      m with
-                      pending_action = None;
-                      status_flash =
-                        Some ("Verify error: " ^ Laccolith_sys.error_to_string e);
-                    })
+                    match
+                      Laccolith_verify.run_profile ~cwd:!ctx_ref.workspace_root
+                        ~postimage_digest:digest ~profile ()
+                    with
+                    | Ok res ->
+                        let status =
+                          match res.decision.status with
+                          | Satisfied -> `Verified
+                          | Incomplete -> `Incomplete
+                          | Uncertain -> `Uncertain
+                          | _ -> `Stale
+                        in
+                        let badge : Tui_model.evidence_badge =
+                          {
+                            status;
+                            label =
+                              Printf.sprintf "%s · %s (exit=%d)"
+                                (Evidence.status_to_string res.decision.status)
+                                profile.name res.exit_code;
+                            receipt_detail =
+                              Printf.sprintf
+                                "  engine=%s · cleanup=%b · digest=%s · receipt=%s"
+                                profile.engine res.receipt.cleanup_observed
+                                (String.sub (Types.Content_digest.to_hex digest) 0 10)
+                                (Types.Id.to_string res.receipt.id);
+                            expanded = false;
+                          }
+                        in
+                        Laccolith_store.append_event !ctx_ref.store
+                          ~session_id:!ctx_ref.session_id ~kind:"verify_receipt"
+                          ~payload:badge.label;
+                        {
+                          m with
+                          pending_action = None;
+                          evidence = Some badge;
+                          status_flash = Some ("Verify: " ^ badge.label);
+                        }
+                        |> refresh_drawer
+                    | Error e ->
+                        {
+                          m with
+                          pending_action = None;
+                          status_flash =
+                            Some
+                              ("Verify error: " ^ Laccolith_sys.error_to_string e);
+                        }))
           in
           let rec loop m =
             let live_caps = Laccolith_sys.capabilities () in
@@ -1320,8 +1652,23 @@ let () =
           prerr_endline "no prior session found for this workspace";
           exit 1)
   | [ "resume"; sid ] -> run_tui ~resume_session_id:sid caps
-  | "verify" :: "--json" :: rest -> run_verify ~argv_list:rest ~json:true
-  | "verify" :: rest -> run_verify ~argv_list:rest ~json:false
+  | "verify" :: "compare" :: base_dir :: cand_dir :: rest ->
+      let rec parse_flags json sb = function
+        | "--json" :: tl -> parse_flags true sb tl
+        | "--sandbox" :: tl -> parse_flags json true tl
+        | cmd -> (json, sb, cmd)
+      in
+      let json, require_sandbox, cmd = parse_flags false false rest in
+      run_verify_compare ~baseline_cwd:base_dir ~candidate_cwd:cand_dir
+        ~argv_list:cmd ~require_sandbox ~json
+  | "verify" :: rest ->
+      let rec parse_flags json sb = function
+        | "--json" :: tl -> parse_flags true sb tl
+        | "--sandbox" :: tl -> parse_flags json true tl
+        | cmd -> (json, sb, cmd)
+      in
+      let json, require_sandbox, cmd = parse_flags false false rest in
+      run_verify ~argv_list:cmd ~require_sandbox ~json
   | [ "tui" ] -> run_tui caps
   | [ "-p"; prompt ] -> run_headless ~prompt ~json:false
   | [ "-p"; prompt; "--json" ] | [ "--json"; "-p"; prompt ] ->

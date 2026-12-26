@@ -52,6 +52,9 @@ type pending_action =
   | Action_verify
   | Action_rewind
   | Action_fork
+  | Action_worktree
+  | Action_publish
+  | Action_discard
   | Action_shell_escape of string
 
 type approval_decision =
@@ -111,7 +114,9 @@ let slash_commands =
     ("/review", "Inspect current postimages and evidence");
     ("/replay", "Replay recorded journal events without live effects");
     ("/trust", "Inspect or pin workspace trust policy");
-    ("/worktree", "Switch to isolated worktree mutation mode");
+    ("/worktree", "Switch to isolated Git worktree mutation mode");
+    ("/publish", "Review diff and publish isolated worktree back to base repo");
+    ("/discard", "Discard isolated worktree and return to direct-guarded mode");
     ("/provider", "Inspect active BYOK route and capabilities");
     ("/memory", "Inspect governed memory records");
   ]
@@ -356,6 +361,30 @@ let execute_slash_command m cmd =
         pending_action = Some Action_fork;
         status_flash = Some "Forking session from current checkpoint...";
       }
+  | "/worktree" ->
+      {
+        m with
+        palette_open = false;
+        palette_query = "";
+        pending_action = Some Action_worktree;
+        status_flash = Some "Creating isolated Git worktree...";
+      }
+  | "/publish" ->
+      {
+        m with
+        palette_open = false;
+        palette_query = "";
+        pending_action = Some Action_publish;
+        status_flash = Some "Inspecting worktree diff for publication...";
+      }
+  | "/discard" ->
+      {
+        m with
+        palette_open = false;
+        palette_query = "";
+        pending_action = Some Action_discard;
+        status_flash = Some "Discarding isolated worktree...";
+      }
   | other ->
       {
         m with
@@ -536,6 +565,12 @@ let handle_event m (ev : Input_parser.event) =
               execute_slash_command { m with composer = "" } "/rewind"
             else if trimmed = "/fork" then
               execute_slash_command { m with composer = "" } "/fork"
+            else if trimmed = "/worktree" then
+              execute_slash_command { m with composer = "" } "/worktree"
+            else if trimmed = "/publish" then
+              execute_slash_command { m with composer = "" } "/publish"
+            else if trimmed = "/discard" then
+              execute_slash_command { m with composer = "" } "/discard"
             else if String.length trimmed > 1 && trimmed.[0] = '!' then
               let cmd =
                 String.trim (String.sub trimmed 1 (String.length trimmed - 1))

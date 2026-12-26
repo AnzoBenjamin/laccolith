@@ -2,4 +2,4 @@
  (name laccolith_verify)
  (public_name laccolith.verify)
  (modes native)
- (libraries laccolith_core laccolith_sys unix))
+ (libraries laccolith_core laccolith_sys laccolith_index unix))

@@ -819,7 +819,7 @@ let test_request_builders_and_verify () =
     }
   in
   check "verify passing profile satisfies Evidence.reduce"
-    (match Laccolith_verify.run_profile ~cwd:"/tmp" ~postimage_digest:digest ~profile:p_ok with
+    (match Laccolith_verify.run_profile ~cwd:"/tmp" ~postimage_digest:digest ~profile:p_ok () with
     | Ok r -> r.decision.status = Satisfied && r.receipt.cleanup_observed
     | Error _ -> false);
 
@@ -827,7 +827,7 @@ let test_request_builders_and_verify () =
     { p_ok with name = "false-check"; engine = "false"; argv = [| "false" |] }
   in
   check "verify failing profile returns Blocked"
-    (match Laccolith_verify.run_profile ~cwd:"/tmp" ~postimage_digest:digest ~profile:p_fail with
+    (match Laccolith_verify.run_profile ~cwd:"/tmp" ~postimage_digest:digest ~profile:p_fail () with
     | Ok r -> r.decision.status = Blocked
     | Error _ -> false);
 
@@ -842,7 +842,7 @@ let test_request_builders_and_verify () =
   check "verify missing tool returns Unavailable"
     (match
        Laccolith_verify.run_profile ~cwd:"/tmp" ~postimage_digest:digest
-         ~profile:p_missing
+         ~profile:p_missing ()
      with
     | Ok r -> r.decision.status = Unavailable
     | Error _ -> false);
@@ -1299,6 +1299,187 @@ let test_milestone1_closeout () =
     (Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:[| "rm"; "-rf"; tmp_dir |]
        ~timeout_ms:5000 ~max_output_bytes:1024)
 
+(* --- 16. Phase 5: OS Sandbox, Baseline-vs-Candidate Comparison, Worktree Publish --- *)
+let test_phase5_verify_sandbox_worktree () =
+  let open Laccolith_verify in
+  let has_sub hay needle =
+    let hlen = String.length hay in
+    let nlen = String.length needle in
+    let rec loop i =
+      if i + nlen > hlen then false
+      else if String.sub hay i nlen = needle then true
+      else loop (i + 1)
+    in
+    loop 0
+  in
+
+  (* 1. Sandbox argv wrapping (bwrap, Seatbelt, and fail-closed Unavailable) *)
+  let policy : Sandbox.policy =
+    { workspace_root = "/tmp/ws"; writable = false; allow_network = false }
+  in
+  (match
+     Sandbox.wrap_argv ~backend:(Bwrap "/usr/bin/bwrap") ~policy
+       ~argv:[| "echo"; "ok" |]
+   with
+  | Ok argv ->
+      let joined = String.concat " " (Array.to_list argv) in
+      check "sandbox bwrap ro-bind + unshare-net + die-with-parent"
+        (has_sub joined "--ro-bind /tmp/ws /tmp/ws"
+        && has_sub joined "--unshare-net"
+        && has_sub joined "--die-with-parent")
+  | Error _ -> check "sandbox bwrap wrap" false);
+
+  (match
+     Sandbox.wrap_argv ~backend:(Seatbelt "/usr/bin/sandbox-exec")
+       ~policy:{ policy with writable = true } ~argv:[| "echo"; "ok" |]
+   with
+  | Ok argv ->
+      let joined = String.concat " " (Array.to_list argv) in
+      check "sandbox seatbelt denies network and scopes file-write"
+        (has_sub joined "(deny network*)" && has_sub joined "/tmp/ws")
+  | Error _ -> check "sandbox seatbelt wrap" false);
+
+  check "sandbox unavailable fails closed with explicit reason"
+    (match
+       Sandbox.wrap_argv ~backend:(Unavailable "bwrap_not_installed") ~policy
+         ~argv:[| "echo"; "ok" |]
+     with
+    | Error msg -> has_sub msg "sandbox_unavailable"
+    | Ok _ -> false);
+
+  (* 2. run_profile with require_sandbox=true + Unavailable backend reports Unavailable honestly *)
+  let p_echo : profile =
+    {
+      name = "echo-test";
+      engine = "echo";
+      argv = [| "echo"; "hi" |];
+      timeout_ms = 2000;
+      level = Evidence.Verified;
+    }
+  in
+  let digest = Types.Content_digest.of_string "d0" in
+  check "verify require_sandbox with missing backend yields Unavailable (never Satisfied)"
+    (match
+       run_profile ~sandbox_backend:(Unavailable "no_userns")
+         ~require_sandbox:true ~cwd:"/tmp" ~postimage_digest:digest
+         ~profile:p_echo ()
+     with
+    | Ok r -> r.decision.status = Unavailable
+    | Error _ -> false);
+
+  (* 3. Real workspace tree digest sensitivity + baseline-vs-candidate comparison *)
+  let tmp_root =
+    Printf.sprintf "/tmp/laccolith-p5-%d-%d" (Unix.getpid ())
+      (int_of_float (Unix.gettimeofday () *. 1000.0))
+  in
+  let base_dir = Filename.concat tmp_root "base" in
+  let cand_dir = Filename.concat tmp_root "cand" in
+  Unix.mkdir tmp_root 0o700;
+  Unix.mkdir base_dir 0o700;
+  Unix.mkdir cand_dir 0o700;
+  let write_f path content =
+    let oc = open_out path in
+    output_string oc content;
+    close_out oc
+  in
+  write_f (Filename.concat base_dir "check.sh") "#!/bin/sh\nexit 1\n";
+  Unix.chmod (Filename.concat base_dir "check.sh") 0o755;
+  write_f (Filename.concat cand_dir "check.sh") "#!/bin/sh\nexit 0\n";
+  Unix.chmod (Filename.concat cand_dir "check.sh") 0o755;
+
+  let d_base = workspace_tree_digest ~root:base_dir in
+  let d_cand = workspace_tree_digest ~root:cand_dir in
+  check "workspace_tree_digest distinguishes changed tree contents"
+    (not (Types.Content_digest.equal d_base d_cand));
+
+  let p_check : profile =
+    {
+      name = "sh ./check.sh";
+      engine = "sh";
+      argv = [| "/bin/sh"; "./check.sh" |];
+      timeout_ms = 5000;
+      level = Evidence.Verified;
+    }
+  in
+  check "compare_baseline_candidate detects Improved (base fail -> cand pass)"
+    (match
+       compare_baseline_candidate ~baseline_cwd:base_dir
+         ~candidate_cwd:cand_dir ~profile:p_check ()
+     with
+    | Ok cmp ->
+        cmp.same_scope && cmp.verdict = Improved
+        && cmp.baseline.decision.status = Blocked
+        && cmp.candidate.decision.status = Satisfied
+    | Error _ -> false);
+
+  check "compare_baseline_candidate detects Regressed (base pass -> cand fail)"
+    (match
+       compare_baseline_candidate ~baseline_cwd:cand_dir
+         ~candidate_cwd:base_dir ~profile:p_check ()
+     with
+    | Ok cmp -> cmp.same_scope && cmp.verdict = Regressed
+    | Error _ -> false);
+
+  (* 4. Worktree create -> edit -> publish (and conflict detection) *)
+  let repo_dir = Filename.concat tmp_root "repo" in
+  let wt_dir = Filename.concat tmp_root "wt" in
+  Unix.mkdir repo_dir 0o700;
+  let run_in cwd argv =
+    ignore
+      (Laccolith_sys.Proc.run ~cwd ~argv ~timeout_ms:5000 ~max_output_bytes:65536)
+  in
+  run_in repo_dir [| "git"; "init"; "-q" |];
+  run_in repo_dir [| "git"; "config"; "user.email"; "test@laccolith.local" |];
+  run_in repo_dir [| "git"; "config"; "user.name"; "Laccolith Test" |];
+  write_f (Filename.concat repo_dir "main.ml") "let x = 1\n";
+  run_in repo_dir [| "git"; "add"; "main.ml" |];
+  run_in repo_dir [| "git"; "commit"; "-q"; "-m"; "init" |];
+
+  (match Worktree.create ~repo_root:repo_dir ~target_dir:wt_dir with
+  | Error e ->
+      Printf.eprintf "p5 wt create err: %s\n" e;
+      check "p5 worktree create" false
+  | Ok lease ->
+      write_f (Filename.concat wt_dir "main.ml") "let x = 42\n";
+      write_f (Filename.concat wt_dir "new_file.ml") "let y = 9\n";
+      check "p5 worktree status lists modified and new files"
+        (match Worktree.status lease with
+        | Ok xs -> List.length xs >= 2
+        | Error _ -> false);
+      check "p5 worktree publish applies diff cleanly to base repo"
+        (match Worktree.publish lease with
+        | Ok pr ->
+            pr.applied && pr.files_changed >= 1
+            && Sys.file_exists (Filename.concat repo_dir "new_file.ml")
+        | Error _ -> false);
+      (* Planted negative: conflicting base repo edit blocks publish preflight *)
+      write_f (Filename.concat repo_dir "main.ml") "let x = 999 (* conflict *)\n";
+      write_f (Filename.concat wt_dir "main.ml") "let x = 777\n";
+      check "p5 worktree publish rejects conflicting base repo preflight"
+        (Result.is_error (Worktree.publish lease));
+      ignore (Worktree.remove lease));
+
+  (* 5. TUI /worktree, /publish, /discard actions *)
+  let open Laccolith_tui in
+  let m0 =
+    Tui_model.create ~cols:80 ~rows:20 ~workspace_label:"laccolith"
+      ~model_label:"claude-sonnet-5-6"
+  in
+  check "tui /worktree triggers Action_worktree"
+    ((Tui_model.handle_event { m0 with composer = "/worktree" } Key_enter)
+       .pending_action
+    = Some Action_worktree);
+  check "tui /publish triggers Action_publish"
+    ((Tui_model.handle_event { m0 with composer = "/publish" } Key_enter)
+       .pending_action
+    = Some Action_publish);
+  check "tui /discard triggers Action_discard"
+    ((Tui_model.handle_event { m0 with composer = "/discard" } Key_enter)
+       .pending_action
+    = Some Action_discard);
+
+  run_in "/tmp" [| "rm"; "-rf"; tmp_root |]
+
 let () =
   test_rel_path ();
   test_shell_policy ();
@@ -1315,5 +1496,6 @@ let () =
   test_request_builders_and_verify ();
   test_index_tools_and_tui_polish ();
   test_milestone1_closeout ();
+  test_phase5_verify_sandbox_worktree ();
   Printf.printf "laccolith test suite: %d passed, %d failed\n%!" !passed !failed;
   if !failed > 0 then exit 1

@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
-cli="$(pwd)/$1"
+case $1 in
+  /*) cli=$1 ;;
+  *) cli="$(pwd)/$1" ;;
+esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/workspace"

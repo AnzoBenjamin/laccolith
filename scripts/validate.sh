@@ -161,7 +161,39 @@ C
     [[ $missing_status != 0 ]]
     run grep -E 'undefined symbol|symbol not found|version .* not found' "$root/evidence/$profile.missing-lib.log"
   fi
-  run dune runtest "${flags[@]}" --force -j 1 --display=short
+run_bounded() {
+  label=$1
+  limit=$2
+  shift 2
+  log "+ $label (timeout=${limit}s)"
+  python3 -c '
+import os, signal, subprocess, sys
+limit = float(sys.argv[1])
+argv = sys.argv[2:]
+proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        start_new_session=True)
+try:
+    output, _ = proc.communicate(timeout=limit)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    output, _ = proc.communicate()
+    sys.stdout.buffer.write(output)
+    print(f"fixture timeout after {limit:g}s: {argv[0]}", file=sys.stderr)
+    raise SystemExit(124)
+sys.stdout.buffer.write(output)
+raise SystemExit(proc.returncode)
+' "$limit" "$@" 2>&1 | tee -a "$report"
+}
+
+for name in test_laccolith core_properties tui_regressions disclosure_regressions \
+            publication_regressions registry_regressions projection_regressions \
+            runtime_regressions mutation_regressions verification_regressions; do
+  run_bounded "fixture $name" 300 "$build/default/test/$name.exe"
+done
+run_bounded 'fixture CLI smoke' 120 sh test/cli_smoke.sh "$cli"
+run_bounded 'fixture verification evidence' 120 python3 test/evidence_fixture.py "$cli"
+run_bounded 'fixture session PTY' 180 python3 test/session_fixture.py "$cli"
+run_bounded 'fixture provider loopback' 180 python3 test/provider_fixture.py "$cli"
   run python3 - "$manifest" <<'PY'
 import hashlib
 import json

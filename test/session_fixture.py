@@ -14,6 +14,10 @@ import threading
 import termios
 import time
 
+
+def progress(label):
+    print(f"session fixture: {label}", file=sys.stderr, flush=True)
+
 cli = Path(sys.argv[1]).resolve()
 requests = []
 started = threading.Event()
@@ -268,6 +272,7 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
     headless_effects = [json.loads(row["payload"]) for row in headless_entries
                         if row.get("kind") == "effect_admitted.v1"]
     assert len(headless_effects) == 1
+    progress("headless parity completed")
     parity_sid = rows("-p", "begin-parity", "--json")[0]["session_id"]
     parity_tui = Terminal(opts, "resume", parity_sid, size=(40, 12))
     try:
@@ -277,6 +282,7 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
         parity_tui.wait(b"completed")
     finally:
         parity_tui.close()
+    progress("TUI parity completed")
     tui_entries = rows("replay", parity_sid, "--json")
     tui_kinds = [row["kind"] for row in tui_entries if row["event"] == "replay_entry"]
     [tui_state] = rows("inspect", parity_sid)
@@ -288,12 +294,14 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
     assert tui_state["phase"] == "completed" and tui_state["pending_effects"] == 0
     assert len(tui_effects) == len(exchanges) == 1
     assert exchanges[0]["tool"] == "read_file" and "old-tool-result" in exchanges[0]["result"]
+    progress("parity receipts completed")
     replay_before = len(requests)
     rows("replay", parity_sid, "--json")
     assert len(requests) == replay_before
 
     # A provider-reported cache hit updates the TUI HUD and durable usage row.
     usage_sid = rows("-p", "usage-seed", "--json")[0]["session_id"]
+    progress("usage session seeded")
     usage_tui = Terminal(opts, "resume", usage_sid, size=(40, 12))
     try:
         usage_tui.wait(b"Resumed session")
@@ -301,10 +309,12 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
         usage_tui.wait(b"ctx 25/32k (71% cached)")
     finally:
         usage_tui.close()
+    progress("usage HUD terminal closed")
     usage_receipts = [json.loads(e["payload"]) for e in rows("replay", usage_sid, "--json")
                       if e.get("kind") == "usage.v1"]
     assert usage_receipts[-1]["input"] == 21 and usage_receipts[-1]["output"] == 4
     assert usage_receipts[-1]["cache_read"] == 15
+    progress("usage journal replayed")
 
     # Narrow and wide PTYs both complete and retain the same selected context.
     for width, height in ((40, 12), (160, 48)):
@@ -317,6 +327,7 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
             ui.wait(b"completed")
         finally:
             ui.close()
+        progress(f"geometry {width}x{height} completed")
 
     # Real TUI: review full proposal, approve once per command, then revoke.
     # Use a previously opened session so journal events can be asserted by ID.

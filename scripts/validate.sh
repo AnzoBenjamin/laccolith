@@ -161,7 +161,7 @@ C
     [[ $missing_status != 0 ]]
     run grep -E 'undefined symbol|symbol not found|version .* not found' "$root/evidence/$profile.missing-lib.log"
   fi
-  run dune runtest "${flags[@]}" --force --display=short
+  run dune runtest "${flags[@]}" --force -j 1 --display=short
   run python3 - "$manifest" <<'PY'
 import hashlib
 import json

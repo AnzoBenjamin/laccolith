@@ -26,6 +26,8 @@ expect_status 2 provider add ambiguous --base-url http://localhost:8080/v1 --bas
 test -z "$(run provider list)"
 run init --provider ollama >/dev/null
 test "$(run provider list)" = ollama
+run provider presets | grep 'Unavailable adapters: Bedrock SigV4/EventStream, Vertex identity/token, LM Studio native, supervised provider CLI bridges' >/dev/null
+run provider presets | grep 'Shared dialect profiles: Azure OpenAI, OpenRouter, Anthropic compatibility' >/dev/null
 run doctor provider ollama | grep 'Local configuration ready' >/dev/null
 run doctor | grep 'workspace trust: not granted (tools and project instructions withheld)' >/dev/null
 run provider capabilities ollama | grep 'requires_auth=false' >/dev/null

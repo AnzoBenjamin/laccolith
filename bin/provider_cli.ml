@@ -57,7 +57,10 @@ let run_provider_presets () =
     (fun (p : Laccolith_provider.Request_builder.provider_preset) ->
       Printf.printf "  · %-16s dialect=%-24s cred=%-22s %s\n" p.preset_name
         p.dialect p.credential_ref p.description)
-    Laccolith_provider.Request_builder.all_presets
+    Laccolith_provider.Request_builder.all_presets;
+  print_endline "  Implemented dialects: openai_responses, openai_chat_completions, anthropic_messages, google_gemini";
+  print_endline "  Shared dialect profiles: Azure OpenAI, OpenRouter, Anthropic compatibility, Ollama/vLLM/LM Studio compatibility, custom endpoints";
+  print_endline "  Unavailable adapters: Bedrock SigV4/EventStream, Vertex identity/token, LM Studio native, supervised provider CLI bridges"
 
 let run_provider_probe ?name ~allow_billable () =
   let open Laccolith_provider in

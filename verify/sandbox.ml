@@ -43,7 +43,8 @@ let probe_bwrap bin =
    or PATH. A command returning zero is not proof of sandbox enforcement. *)
 let detect () =
   if Sys.file_exists "/usr/bin/bwrap" then probe_bwrap "/usr/bin/bwrap"
-  else if Sys.file_exists "/usr/bin/sandbox-exec" then Seatbelt "/usr/bin/sandbox-exec"
+  else if Sys.file_exists "/usr/bin/sandbox-exec" then
+    Unavailable "macOS Seatbelt probe has not established allowed and denied operations"
   else Unavailable "system_sandbox_not_found"
 
 let qualified = function

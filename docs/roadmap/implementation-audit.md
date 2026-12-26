@@ -15,12 +15,12 @@ is unassigned. Later features remain out of scope.
 
 | Gate | Exercised in the current Linux tree | Still unqualified |
 |---|---|---|
-| M1.0 · Native foundation | Fresh `dev` and `release` builds and forced tests; native link inspection; a deliberately shadowed `libcurl.so.4` fails closed at loader time; the executable and capability C stubs reject a Zig/C ABI version mismatch; validation artifacts record and compare the pre/post source-tree digest; descriptor-relative filesystem, process, PTY/pipe, curl and SQLite fixtures. GitHub Ubuntu 24.04 dev and release jobs passed in run 52006003059. | GitHub macOS 15 jobs in run 52006003059 were cancelled after waiting without a runner assignment. No macOS runtime evidence. WSL2, clean-machine provisioning, full OS-specific failure matrix, terminal cell-width behavior and exhaustive descendant cleanup remain unqualified. |
+| M1.0 · Native foundation | Fresh local dev/release and GitHub Ubuntu 24.04 dev/release passed. macOS 15 dev/release compiled and linked system curl/SQLite and ran binaries. Their fixtures exposed `waitpid(EINTR)`, Seatbelt being marked available without probes, and TUI PTY output drainage; fixes now pass locally. | These fixes await another macOS matrix run. WSL2, clean-machine provisioning, full OS-specific failure matrix, terminal cell-width behavior and exhaustive descendant cleanup remain unqualified. |
 | M1.1 · Pure core | 8,010 property checks: evidence decisions, invalid transitions, replay/codec truncation, shell eligibility, patch equivalence and typed tool-registry decoding including transaction arrays. | Exhaustive correlation for every future attempt, claim and receipt; cryptographic authenticity of local journal data. Some host and persistence boundary fields remain strings. |
 | M1.2 · Host and store | Mutation and runtime fixtures cover no-clobber, ambiguous create, mode preservation, stale bases, lock contention, interrupted edits, rollback, process admissions/results, transaction kill boundaries and restart recovery. Model-facing multi-file edits use one reviewed, ordered transaction manifest and private per-path recovery images. | Full-disk, storage corruption and every native syscall failure combination; secure erasure of old DB pages/backups; exhaustive descendant and platform cleanup behavior. Mixed publication/transaction images remain pending for inspection. |
-| M1.3 · Agent and UI | A same-script read-tool fixture compares ordered journal kinds and tool outcomes through headless JSON and a real narrow PTY; separate narrow and wide PTYs run prompts. A fixture provider-reported cache hit is shown in the TUI HUD and persisted in the usage journal; replay emits no provider requests. | macOS/Windows terminal behavior, display-cell width/accessibility and a live-provider cache hit. Fixture counters are not live-service qualification. |
-| M2.1 · Verification | Verification manifests bind admitted file content/modes, test selection, declared implementation paths, checker identity, controlled environment and sandbox invocation; stale mutations, removed cases, unavailable backend and denied source writes have negative fixtures. Linux Dune read-only/source and scratch probes passed locally. | Full transitive host-library/toolchain identity, macOS Seatbelt runtime probes, complete case coverage and cryptographic provenance. Arbitrary commands remain observations, not verified claims. |
-| M2.2 · BYOK and transactions | Four native stream dialects have loopback tests for request/response, model limits, usage, redaction, malformed/disconnected streams and conservative no-retry behavior. Azure auth and OpenRouter retention semantics have unit coverage; preset, doctor and custom-route setup paths are exercised. Model-facing multi-file tool preflight, review, commit, rollback, interruption after commit and reconciliation, and direct transaction crash recovery are exercised. | Bedrock signing, Vertex identity, native LM Studio, supervised CLI bridges and the complete Azure/OpenRouter/compatibility route qualification matrix remain open. No live provider calls. macOS jobs were cancelled without runner assignment. |
+| M1.3 · Agent and UI | A same-script read-tool fixture compares ordered journal kinds and tool outcomes through headless JSON and a real narrow PTY; separate narrow and wide PTYs run prompts. A fixture provider-reported cache hit is shown in the TUI HUD and persisted in the usage journal; replay emits no provider requests. macOS exposed and drove a PTY-drain shutdown fix that passes locally. | The fix awaits macOS CI rerun. macOS/Windows terminal behavior, display-cell width/accessibility and a live-provider cache hit remain unqualified. Fixture counters are not live-service qualification. |
+| M2.1 · Verification | Verification manifests bind admitted file content/modes, test selection, declared implementation paths, checker identity, controlled environment and sandbox invocation; stale mutations, removed cases, unavailable backend and denied source writes have negative fixtures. Linux Dune read-only/source and scratch probes passed locally. macOS Seatbelt is now reported unavailable until its allowed/denied probes pass. | Full transitive host-library/toolchain identity, a qualified macOS Seatbelt backend, complete case coverage and cryptographic provenance. Arbitrary commands remain observations, not verified claims. |
+| M2.2 · BYOK and transactions | Four native stream dialects have loopback tests for request/response, model limits, usage, redaction, malformed/disconnected streams and conservative no-retry behavior. Azure auth and OpenRouter retention semantics have unit coverage; preset, doctor and custom-route setup paths are exercised. Model-facing multi-file tool preflight, review, commit, rollback, interruption after commit and reconciliation, and direct transaction crash recovery are exercised. | Bedrock signing, Vertex identity, native LM Studio, supervised CLI bridges and the complete Azure/OpenRouter/compatibility route qualification matrix remain open. No live provider calls. |
 
 ## Verified simplifications and authority boundaries
 
@@ -75,14 +75,15 @@ readiness. The following gaps remain before broader claims or Phase 7 scope.
 
 ### P1 · Before broader platform or evidence claims
 
-1. **Qualify native platforms and the CI matrix.** Fresh local Linux `dev`
-   and `release` profiles and GitHub Ubuntu 24.04 dev/release jobs passed in
-   run 52006003059. Its macOS 15 jobs were cancelled after waiting without a
-   runner assignment. WSL2 and clean-machine user setup remain untested. The
-   script records full platform package resolution and pre/post source-tree
-   digest; the Linux missing-lib loader probe fails closed. CI warns that
-   current actions are being forced from Node 20 to Node 24. Acceptance:
-   successful macOS runtime artifacts and qualification for each claimed OS.
+1. **Qualify native platforms and the CI matrix.** Fresh local Linux dev/release
+   and GitHub Ubuntu dev/release passed. GitHub macOS 15 compiled and linked the
+   native binary but fixture runs failed on `waitpid(EINTR)`, unqualified
+   Seatbelt behavior and PTY output drainage. Fixes are present locally and
+   await a rerun. WSL2 and clean-machine user setup remain untested. The script
+   records platform package resolution and pre/post source-tree digest; its
+   Linux missing-lib probe fails closed. GitHub also warns that current
+   workflow actions target Node 20 and are forced to Node 24. Acceptance:
+   successful macOS dev/release fixtures and qualification for each claimed OS.
 2. **Bound the verification claim to captured inputs.** The built-in Linux
    Dune path has read-only source and scratch output checks. Arbitrary commands
    stay at observation level. Dynamic dependency closure, all environmental
@@ -174,8 +175,8 @@ git diff --check
 ```
 
 On **2026-12-26**, fresh out-of-checkout Linux x86-64 validation directories
-`/tmp/laccolith-phase6-final-dev.eXfSFm9s` and
-`/tmp/laccolith-phase6-final-release.6QP4ivU2` completed with the toolchain checks in
+`/tmp/laccolith-finalfix-dev.Pcp5PamY` and
+`/tmp/laccolith-finalfix-release.iMINF6zi` completed with the toolchain checks in
 the script (OCaml 5.5.2, Dune 3.25.0, Zig 0.17.1). Each profile ran `dune
 build @all` and forced the full test suite. The main Laccolith unit suite
 reported 257 passed and 0 failed; separate fixtures reported 8,010 core
@@ -187,8 +188,8 @@ identified itself as `0.1.0-dev` (sys ABI 3). `git diff --check`, local
 Markdown-target checks, shell syntax and Python fixture syntax also passed
 after the final documentation/test edits.
 
-The source-tree manifest recorded 140 files and 1,118,542 bytes; both profiles
-reported digest `4e96fed3079cbf9685e6ae609db831df4ed51a9295992354277e1a498c087e00`
+The source-tree manifest recorded 140 files and 1,119,630 bytes; both profiles
+reported digest `eb34183c6950746fd5b2cfd2208dff6c89a18ffd79ecd93d35cd976e37021397`
 and confirmed the tree stayed unchanged. The missing-lib probe failed with
 an unresolved `curl_easy_cleanup` symbol as expected. Both profiles disabled Dune's cache but used the installed local
 opam/system toolchain; they are not clean-machine builds. The Ubuntu remote

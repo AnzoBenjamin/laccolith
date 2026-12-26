@@ -223,10 +223,14 @@ let child root target =
         ~on_boundary ?inject_fail_at_index ctx (edits ctx))));
   failwith ("missed kill point: " ^ target)
 
+let rec waitpid_retry pid =
+  try Unix.waitpid [] pid
+  with Unix.Unix_error (Unix.EINTR, _, _) -> waitpid_retry pid
+
 let interrupt root target =
   let exe = Sys.executable_name in
   let pid = Unix.create_process exe [|exe; "--child"; root; target|] Unix.stdin Unix.stdout Unix.stderr in
-  match snd (Unix.waitpid [] pid) with
+  match snd (waitpid_retry pid) with
   | Unix.WSIGNALED signal when signal = Sys.sigkill -> ()
   | _ -> failwith ("expected SIGKILL at " ^ target)
 
@@ -429,7 +433,7 @@ let full_disk root =
   let cmd = {|trap '' XFSZ; ulimit -f 512 || exit 1; exec "$@"|} in
   let pid = Unix.create_process "/bin/sh" [|"sh"; "-c";cmd;"--";Sys.executable_name;"--limited";root|]
       Unix.stdin Unix.stdout Unix.stderr in
-  check "limited SQLite writer did not refuse" (snd (Unix.waitpid [] pid) = Unix.WEXITED 0);
+  check "limited SQLite writer did not refuse" (snd (waitpid_retry pid) = Unix.WEXITED 0);
   session root (fun ctx ->
     check "failed storage admitted delete" (entries ctx = [] && read root "large" = bytes));
   check "partial private write" (private_count root = 0)

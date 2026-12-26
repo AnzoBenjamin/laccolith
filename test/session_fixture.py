@@ -129,8 +129,18 @@ class Terminal:
 
     def close(self):
         try:
-            self.send(b"\x03")
-            assert self.process.wait(timeout=5) == 0
+            if self.process.poll() is None:
+                self.send(b"\x03")
+            deadline = time.monotonic() + 10
+            while self.process.poll() is None:
+                if time.monotonic() >= deadline:
+                    raise AssertionError(self.buf[-1500:])
+                if select.select([self.master], [], [], 0.05)[0]:
+                    try:
+                        self.buf += os.read(self.master, 65536)
+                    except OSError:
+                        break
+            assert self.process.wait(timeout=1) == 0
         finally:
             if self.process.poll() is None:
                 self.process.kill()

@@ -121,12 +121,13 @@ WSL2). Every core safety, recovery, and BYOK economic invariant is proven here.
 **Gate M1.0:** Clean checkout builds a single binary on Linux and macOS; all
 five `laccolith-sys` probes pass with cancellation and fault cases.
 
-**Current status (2026-12-26):** fresh local Linux dev/release builds and
-GitHub Ubuntu 24.04 dev/release jobs passed. Native curl/SQLite linkage,
-an intentionally missing-lib loader refusal, ABI mismatch rejection and
-pre/post working-tree SHA-256 evidence are exercised. GitHub macOS 15 jobs in
-run 52006003059 were cancelled after waiting without a runner assignment; no
-macOS runtime evidence was produced, so M1.0 remains open.
+**Current status (2026-12-26):** fresh local Linux dev/release and GitHub Ubuntu
+dev/release pass. GitHub macOS 15 built and linked the native binary, but its
+fixtures exposed `waitpid(EINTR)`, unqualified Seatbelt behavior and PTY drain
+issues. Fixes now pass Linux locally and await the final macOS rerun. The
+source tree is locked to SHA-256 evidence by the validation script; the
+platform package and loader checks are recorded in CI artifacts. M1.0 remains
+open until macOS fixtures pass.
 
 ### Phase 1 — Pure core, state machine & evidence reducer
 

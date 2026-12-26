@@ -152,10 +152,14 @@ let interrupt_process root boundary = session root (fun ctx ->
       check "outer settlement independent" (Recovery.pending rows = [operation]));
     Unix.kill (Unix.getpid ()) Sys.sigkill)
 
+let rec waitpid_retry pid =
+  try Unix.waitpid [] pid
+  with Unix.Unix_error (Unix.EINTR, _, _) -> waitpid_retry pid
+
 let process boundary root =
   let exe = Sys.executable_name in
   let pid = Unix.create_process exe [|exe;"--interrupt";root;boundary|] Unix.stdin Unix.stdout Unix.stderr in
-  check "host killed at process boundary" (snd (Unix.waitpid [] pid) = Unix.WSIGNALED Sys.sigkill);
+  check "host killed at process boundary" (snd (waitpid_retry pid) = Unix.WSIGNALED Sys.sigkill);
   session root (fun ctx ->
     let state, rows = ok (Recovery.recover ctx) in
     check "process reconciliation is idempotent" (ok (Recovery.recover ctx)=(state,rows));

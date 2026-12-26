@@ -148,10 +148,14 @@ exec %s "$@"
   ignore (ok (Publication.publish ctx lease ~approved_patch));
   failwith "missed interruption"
 
+let rec waitpid_retry pid =
+  try Unix.waitpid [] pid
+  with Unix.Unix_error (Unix.EINTR, _, _) -> waitpid_retry pid
+
 let crash boundary dir =
   let exe = Sys.executable_name in
   let pid = Unix.create_process exe [|exe; "--interrupt"; dir; boundary|] Unix.stdin Unix.stdout Unix.stderr in
-  check ("SIGKILL: " ^ boundary) (snd (Unix.waitpid [] pid) = Unix.WSIGNALED Sys.sigkill);
+  check ("SIGKILL: " ^ boundary) (snd (waitpid_retry pid) = Unix.WSIGNALED Sys.sigkill);
   session dir (fun ctx ->
     check "admission committed before installation" (List.length (pending ctx) = 1);
     inspect_admission (List.hd (entries ctx)) (read (dir / "digest")))

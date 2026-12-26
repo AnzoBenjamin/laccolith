@@ -3,7 +3,8 @@
  (deps laccolith_sys.zig laccolith_sys.h)
  ; Keep both caches inside this build context (or its Dune sandbox).
  (action
-  (run
+  (setenv MACOSX_DEPLOYMENT_TARGET "15.0"
+   (run
    zig
    build-lib
    --global-cache-dir .zig-global-cache
@@ -13,7 +14,7 @@
    -fcompiler-rt
    -lc
    -femit-bin=liblaccolith_sys.a
-   laccolith_sys.zig)))
+   laccolith_sys.zig))))
 
 (library
  (name laccolith_sys)

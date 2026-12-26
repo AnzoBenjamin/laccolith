@@ -61,11 +61,38 @@ val move_file :
   dst_rel:string ->
   (Content_digest.t, tool_error) result
 
+type tx_edit = {
+  lease : Capability.edit_lease;
+  patch : Edit_patch.patch;
+}
+
+type tx_result = {
+  tx_id : string;
+  receipts : edit_result list;
+}
+
+type tx_error =
+  | Empty_transaction
+  | Duplicate_target_path of string
+  | Preflight_failed of { rel_path : string; error : tool_error }
+  | Commit_failed_rolled_back of {
+      failed_path : string;
+      error : tool_error;
+      rolled_back : int;
+    }
+  | Rollback_conflict of { failed_path : string; rollback_errors : string list }
+
 val edit_file :
   host_ctx ->
   lease:Capability.edit_lease ->
   patch:Edit_patch.patch ->
   (edit_result, tool_error) result
+
+val edit_files_transaction :
+  ?inject_fail_at_index:int ->
+  host_ctx ->
+  tx_edit list ->
+  (tx_result, tx_error) result
 
 val undo_last_edit :
   host_ctx -> rel_path:string -> (Content_digest.t, tool_error) result

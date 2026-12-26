@@ -159,6 +159,42 @@ let load_user_route_file ?path () =
         | Ok r -> Ok (Some r)
         | Error e -> Error e)
 
+let rec mkdir_p dir =
+  if dir = "" || dir = "/" || dir = "." || Sys.file_exists dir then ()
+  else (
+    mkdir_p (Filename.dirname dir);
+    try Unix.mkdir dir 0o700 with _ -> ())
+
+let save_user_route_file ?path text =
+  match parse_user_route text with
+  | Error e -> Error e
+  | Ok _ ->
+      let p =
+        match path with Some s -> s | None -> default_user_config_path ()
+      in
+      mkdir_p (Filename.dirname p);
+      let tmp = Printf.sprintf "%s.tmp.%d" p (Unix.getpid ()) in
+      (try
+         let oc = open_out_bin tmp in
+         Fun.protect
+           ~finally:(fun () -> close_out_noerr oc)
+           (fun () -> output_string oc text);
+         Unix.chmod tmp 0o600;
+         Unix.rename tmp p;
+         Ok p
+       with exn ->
+         if Sys.file_exists tmp then (try Unix.unlink tmp with _ -> ());
+         Error (Parse_error ("write failed: " ^ Printexc.to_string exn)))
+
+let remove_user_route_file ?path () =
+  let p = match path with Some s -> s | None -> default_user_config_path () in
+  if not (Sys.file_exists p) then Ok false
+  else
+    try
+      Unix.unlink p;
+      Ok true
+    with exn -> Error (Printexc.to_string exn)
+
 let load_project_config_file ~workspace_root ~pinned_trusted_digests =
   let p = Filename.concat workspace_root "laccolith.toml" in
   if not (Sys.file_exists p) then Ok None

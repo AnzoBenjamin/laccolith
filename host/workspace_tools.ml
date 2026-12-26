@@ -43,6 +43,27 @@ type cmd_result = {
   spilled_cas : Content_digest.t option;
 }
 
+type tx_edit = {
+  lease : Capability.edit_lease;
+  patch : Edit_patch.patch;
+}
+
+type tx_result = {
+  tx_id : string;
+  receipts : edit_result list;
+}
+
+type tx_error =
+  | Empty_transaction
+  | Duplicate_target_path of string
+  | Preflight_failed of { rel_path : string; error : tool_error }
+  | Commit_failed_rolled_back of {
+      failed_path : string;
+      error : tool_error;
+      rolled_back : int;
+    }
+  | Rollback_conflict of { failed_path : string; rollback_errors : string list }
+
 let receipt_seq = Atomic.make 1
 
 let ensure_parent_dirs ~workspace_root rel_str =
@@ -256,6 +277,160 @@ let edit_file ctx ~lease ~patch =
                       lines_added = resolved.lines_added;
                       lines_removed = resolved.lines_removed;
                     }))
+
+type prepared_tx_item = {
+  path : Rel_path.t;
+  rel_str : string;
+  preimage_bytes : string;
+  resolved : Edit_patch.resolved_edit;
+}
+
+let tx_seq = Atomic.make 1
+
+let edit_files_transaction ?inject_fail_at_index ctx edits =
+  if edits = [] then Error Empty_transaction
+  else
+    (* Phase 1: Preflight all leases, uniqueness, digests, patches, and CAS staging *)
+    let seen = Hashtbl.create (List.length edits) in
+    let rec preflight acc = function
+      | [] -> Ok (List.rev acc)
+      | { lease; patch } :: rest ->
+          let path = Capability.lease_path lease in
+          let rel_str = Rel_path.to_string path in
+          if Hashtbl.mem seen rel_str then Error (Duplicate_target_path rel_str)
+          else (
+            Hashtbl.add seen rel_str ();
+            if Capability.lease_is_revoked lease then
+              Error (Preflight_failed { rel_path = rel_str; error = Revoked_lease })
+            else
+              match
+                Laccolith_sys.read_file_nofollow ctx.ws_handle ~rel_path:rel_str
+                  ~max_bytes:(16 * 1024 * 1024)
+              with
+              | Error e ->
+                  Error
+                    (Preflight_failed { rel_path = rel_str; error = Sys_error e })
+              | Ok current_bytes ->
+                  let current_digest = Content_digest.of_string current_bytes in
+                  if
+                    not
+                      (Content_digest.equal current_digest
+                         (Capability.lease_basis lease))
+                  then
+                    Error
+                      (Preflight_failed { rel_path = rel_str; error = Stale_basis })
+                  else
+                    match Edit_patch.apply ~snapshot:current_bytes ~patch with
+                    | Error e ->
+                        Error
+                          (Preflight_failed
+                             { rel_path = rel_str; error = Edit_error e })
+                    | Ok resolved ->
+                        let _ =
+                          Laccolith_store.put_cas ctx.store
+                            ~content:current_bytes
+                        in
+                        let _ =
+                          Laccolith_store.put_cas ctx.store
+                            ~content:resolved.postimage
+                        in
+                        preflight
+                          ({
+                             path;
+                             rel_str;
+                             preimage_bytes = current_bytes;
+                             resolved;
+                           }
+                          :: acc)
+                          rest)
+    in
+    match preflight [] edits with
+    | Error e -> Error e
+    | Ok prepared ->
+        let tx_num = Atomic.fetch_and_add tx_seq 1 in
+        let tx_id = Printf.sprintf "tx-%d" tx_num in
+        Laccolith_store.append_event ctx.store ~session_id:ctx.session_id
+          ~kind:"tx_preflight_ok"
+          ~payload:
+            (Printf.sprintf "tx=%s files=%d" tx_id (List.length prepared));
+        (* Phase 2: Commit each file atomically; rollback all prior writes on any fault *)
+        let rollback_applied applied =
+          let errs = ref [] in
+          List.iter
+            (fun (item : prepared_tx_item) ->
+              match
+                Laccolith_sys.write_atomic_nofollow ctx.ws_handle
+                  ~rel_path:item.rel_str ~data:item.preimage_bytes
+              with
+              | Ok () -> ()
+              | Error e ->
+                  errs :=
+                    Printf.sprintf "%s:%s" item.rel_str
+                      (Laccolith_sys.error_to_string e)
+                    :: !errs)
+            applied;
+          List.rev !errs
+        in
+        let rec commit idx applied receipts = function
+          | [] ->
+              ctx.generation <- ctx.generation + 1;
+              let ordered_receipts = List.rev receipts in
+              List.iter2
+                (fun (item : prepared_tx_item) (rc : edit_result) ->
+                  Laccolith_store.record_edit_receipt ctx.store ~id:rc.receipt_id
+                    ~session_id:ctx.session_id ~rel_path:item.path
+                    ~preimage_digest:rc.preimage_digest
+                    ~postimage_digest:rc.postimage_digest)
+                prepared ordered_receipts;
+              Laccolith_store.append_event ctx.store ~session_id:ctx.session_id
+                ~kind:"tx_committed"
+                ~payload:
+                  (Printf.sprintf "tx=%s files=%d" tx_id
+                     (List.length ordered_receipts));
+              Ok { tx_id; receipts = ordered_receipts }
+          | (item : prepared_tx_item) :: rest ->
+              let write_res =
+                match inject_fail_at_index with
+                | Some k when k = idx -> Error Laccolith_sys.Io_error
+                | _ ->
+                    Laccolith_sys.write_atomic_nofollow ctx.ws_handle
+                      ~rel_path:item.rel_str ~data:item.resolved.postimage
+              in
+              (match write_res with
+              | Ok () ->
+                  let seq = Atomic.fetch_and_add receipt_seq 1 in
+                  let receipt : edit_result =
+                    {
+                      receipt_id = Printf.sprintf "%s-edit-%d" tx_id seq;
+                      preimage_digest = item.resolved.preimage_digest;
+                      postimage_digest = item.resolved.postimage_digest;
+                      lines_added = item.resolved.lines_added;
+                      lines_removed = item.resolved.lines_removed;
+                    }
+                  in
+                  commit (idx + 1) (item :: applied) (receipt :: receipts) rest
+              | Error se ->
+                  let rb_errs = rollback_applied applied in
+                  Laccolith_store.append_event ctx.store
+                    ~session_id:ctx.session_id ~kind:"tx_rolled_back"
+                    ~payload:
+                      (Printf.sprintf "tx=%s failed=%s rolled_back=%d errs=%d"
+                         tx_id item.rel_str (List.length applied)
+                         (List.length rb_errs));
+                  if rb_errs = [] then
+                    Error
+                      (Commit_failed_rolled_back
+                         {
+                           failed_path = item.rel_str;
+                           error = Sys_error se;
+                           rolled_back = List.length applied;
+                         })
+                  else
+                    Error
+                      (Rollback_conflict
+                         { failed_path = item.rel_str; rollback_errors = rb_errs }))
+        in
+        commit 0 [] [] prepared
 
 let undo_last_edit ctx ~rel_path =
   match Rel_path.of_string rel_path with

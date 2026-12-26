@@ -776,6 +776,7 @@ let test_request_builders_and_verify () =
       model = "claude-sonnet-4";
       credential_source = "env:ANTHROPIC_API_KEY";
       api_key = Some "sk-ant-super-secret-value";
+      requires_auth = true;
       store_remote = false;
     }
   in
@@ -1480,6 +1481,292 @@ let test_phase5_verify_sandbox_worktree () =
 
   run_in "/tmp" [| "rm"; "-rf"; tmp_root |]
 
+(* --- 17. Phase 6: Gemini/Ollama/Azure BYOK Dialects, Feature-Loss, Config Save & Multi-file Transactions --- *)
+let test_phase6_byok_and_transactions () =
+  let has_sub hay needle =
+    let hlen = String.length hay in
+    let nlen = String.length needle in
+    let rec loop i =
+      if i + nlen > hlen then false
+      else if String.sub hay i nlen = needle then true
+      else loop (i + 1)
+    in
+    loop 0
+  in
+  let open Laccolith_provider in
+  let open Laccolith_agents.Context_compiler in
+
+  (* 1. Google Gemini native SSE decoder + request builder + headers + model catalog *)
+  let compiled =
+    compile
+      ~prefix:
+        {
+          system_prompt = "Be concise";
+          role_name = "implementer";
+          tool_schemas = [];
+          trusted_instructions = [];
+        }
+      ~transcript:[ User_msg "hi"; Assistant_msg "hello"; User_msg "check" ]
+      ~suffix:{ dirty_paths = []; index_freshness = "gen-0"; evidence_note = None }
+      ~token_budget:8000
+  in
+  let gem_body = Request_builder.build_gemini_body ~compiled in
+  check "gemini request body uses systemInstruction and contents/model role"
+    (has_sub gem_body {|"systemInstruction"|}
+    && has_sub gem_body {|"role":"model"|}
+    && has_sub gem_body {|"contents":[|});
+
+  let gem_route =
+    Request_builder.route_of_user_config ~name:"gemini" ~dialect:"google_gemini"
+      ~base_url:"https://generativelanguage.googleapis.com/v1beta"
+      ~model:"gemini-2.5-pro" ~credential_ref:"env:GEMINI_API_KEY"
+  in
+  let gem_headers =
+    Request_builder.build_headers { gem_route with api_key = Some "fake-gem" }
+    |> Array.to_list
+  in
+  check "gemini headers use x-goog-api-key"
+    (List.mem "x-goog-api-key: fake-gem" gem_headers);
+  check "gemini url targets streamGenerateContent?alt=sse"
+    (has_sub gem_route.url "models/gemini-2.5-pro:streamGenerateContent?alt=sse");
+
+  let gdec0 = Providers.create_decoder Google_gemini in
+  let gdec1, gevs =
+    Providers.feed_chunk gdec0
+      ("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello\"}]}}]}\n\n"
+      ^ "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"README.md\"}}}]}}]}\n\n"
+      ^ "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":30,\"cachedContentTokenCount\":80}}\n\n")
+  in
+  let g_tail = Providers.finish_stream gdec1 in
+  let g_calls = Providers.assemble_tool_calls gevs in
+  check "gemini sse decodes text, functionCall, cached usage, and clean STOP"
+    (g_tail = []
+    && List.exists (function Providers.Text_delta "Hello" -> true | _ -> false) gevs
+    && List.exists
+         (function
+           | Providers.Usage { input_tokens = 120; output_tokens = 30; cache_read_tokens = 80; _ } ->
+               true
+           | _ -> false)
+         gevs
+    &&
+    match g_calls with
+    | [ tc ] -> tc.name = "read_file" && has_sub tc.arguments_json "README.md"
+    | _ -> false);
+
+  check "gemini model catalog extracts models/<id>"
+    (Request_builder.extract_model_ids
+       {|{"models":[{"name":"models/gemini-2.5-pro"},{"name":"models/gemini-2.5-flash"}]}|}
+    = [ "gemini-2.5-pro"; "gemini-2.5-flash" ]);
+
+  (* 2. Feature-loss report, keyless local Ollama, Azure api-key header *)
+  let ant_compat =
+    Request_builder.route_of_user_config ~name:"anthropic-compat"
+      ~dialect:"openai_chat_completions"
+      ~base_url:"https://api.anthropic.com/v1" ~model:"claude-sonnet-4"
+      ~credential_ref:"env:ANTHROPIC_API_KEY"
+  in
+  let cap_compat = Request_builder.capabilities_of_route ant_compat in
+  check "anthropic-compat explicitly reports cache_control feature loss"
+    ((not cap_compat.supports_prompt_caching)
+    && List.exists (fun s -> has_sub s "cache_control") cap_compat.feature_losses);
+
+  let ollama_route =
+    Request_builder.route_of_user_config ~name:"ollama"
+      ~dialect:"openai_chat_completions" ~base_url:"http://127.0.0.1:11434/v1"
+      ~model:"qwen2.5-coder:14b" ~credential_ref:"none"
+  in
+  check "ollama local route is ready without api_key"
+    ((not ollama_route.requires_auth) && Request_builder.route_is_ready ollama_route);
+
+  let azure_route =
+    {
+      (Request_builder.route_of_user_config ~name:"azure"
+         ~dialect:"openai_chat_completions"
+         ~base_url:"https://myres.openai.azure.com/openai/v1" ~model:"gpt-4o"
+         ~credential_ref:"env:AZURE_OPENAI_API_KEY")
+      with
+      api_key = Some "az-key";
+    }
+  in
+  check "azure headers use api-key header"
+    (List.mem "api-key: az-key"
+       (Array.to_list (Request_builder.build_headers azure_route)));
+
+  check "provider presets catalog includes commandcode, gemini, ollama"
+    (Option.is_some (Request_builder.find_preset "commandcode")
+    && Option.is_some (Request_builder.find_preset "gemini")
+    && Option.is_some (Request_builder.find_preset "ollama"));
+
+  (* 3. User config save/remove + raw secret refusal *)
+  let tmp_dir =
+    Printf.sprintf "/tmp/laccolith-p6-%d-%d" (Unix.getpid ())
+      (int_of_float (Unix.gettimeofday () *. 1000.0))
+  in
+  Unix.mkdir tmp_dir 0o700;
+  let cfg_path = Filename.concat tmp_dir "config.toml" in
+  let bad_toml =
+    Request_builder.render_user_config_toml ~name:"bad"
+      ~dialect:"openai_responses" ~base_url:"https://api.openai.com/v1"
+      ~model:"gpt-5" ~credential_ref:"sk-proj-RAWSECRET"
+  in
+  check "save_user_route_file refuses raw secret with zero file writes"
+    (Result.is_error
+       (Laccolith_host.Config_trust.save_user_route_file ~path:cfg_path bad_toml)
+    && not (Sys.file_exists cfg_path));
+
+  let good_toml =
+    Request_builder.render_user_config_toml ~name:"gemini"
+      ~dialect:"google_gemini"
+      ~base_url:"https://generativelanguage.googleapis.com/v1beta"
+      ~model:"gemini-2.5-pro" ~credential_ref:"env:GEMINI_API_KEY"
+  in
+  check "save_user_route_file writes valid config and remove deletes it"
+    (Result.is_ok
+       (Laccolith_host.Config_trust.save_user_route_file ~path:cfg_path good_toml)
+    && Sys.file_exists cfg_path
+    && Laccolith_host.Config_trust.remove_user_route_file ~path:cfg_path ()
+       = Ok true
+    && not (Sys.file_exists cfg_path));
+
+  (* 4. Multi-file atomic edit transaction: commit, preflight fail, duplicate reject, mid-commit rollback *)
+  let open Laccolith_host.Workspace_tools in
+  let db_path = Filename.concat tmp_dir "tx.db" in
+  let store = Laccolith_store.open_store ~db_path in
+  Laccolith_store.create_session store ~session_id:"s-tx" ~workspace_root:tmp_dir;
+  let ws_handle = Result.get_ok (Laccolith_sys.open_workspace tmp_dir) in
+  ignore (Laccolith_sys.write_atomic_nofollow ws_handle ~rel_path:"a.ml" ~data:"let a = 1\n");
+  ignore (Laccolith_sys.write_atomic_nofollow ws_handle ~rel_path:"b.ml" ~data:"let b = 1\n");
+  let ctx =
+    {
+      workspace_id = Types.Id.workspace "ws-tx";
+      workspace_root = tmp_dir;
+      ws_handle;
+      store;
+      session_id = "s-tx";
+      generation = 0;
+    }
+  in
+  let mint_lease rel =
+    let r = Result.get_ok (read_file ctx ~rel_path:rel ~max_bytes:4096) in
+    Types.Capability.Host_mint.issue_edit_lease ~workspace:ctx.workspace_id
+      ~path:(Types.Capability.read_path r.cap)
+      ~basis:(Types.Capability.read_digest r.cap)
+      ~run:(Types.Id.run "r-tx") ~generation:ctx.generation
+  in
+
+  (* Positive: 2-file atomic commit *)
+  let la = mint_lease "a.ml" in
+  let lb = mint_lease "b.ml" in
+  let tx_ok =
+    edit_files_transaction ctx
+      [
+        {
+          lease = la;
+          patch =
+            Search_replace
+              { old_text = "a = 1"; new_text = "a = 2"; expected_occurrences = 1 };
+        };
+        {
+          lease = lb;
+          patch =
+            Search_replace
+              { old_text = "b = 1"; new_text = "b = 2"; expected_occurrences = 1 };
+        };
+      ]
+  in
+  check "tx 2-file atomic commit updates both files and records 2 receipts"
+    (match tx_ok with
+    | Ok res ->
+        List.length res.receipts = 2
+        && Laccolith_sys.read_file_nofollow ws_handle ~rel_path:"a.ml" ~max_bytes:1024
+           = Ok "let a = 2\n"
+        && Laccolith_sys.read_file_nofollow ws_handle ~rel_path:"b.ml" ~max_bytes:1024
+           = Ok "let b = 2\n"
+    | Error _ -> false);
+
+  (* Planted negative: 2nd file has stale lease -> 1st file must remain untouched *)
+  let la2 = mint_lease "a.ml" in
+  let tx_preflight =
+    edit_files_transaction ctx
+      [
+        {
+          lease = la2;
+          patch =
+            Search_replace
+              { old_text = "a = 2"; new_text = "a = 99"; expected_occurrences = 1 };
+        };
+        {
+          lease = lb; (* stale! *)
+          patch =
+            Search_replace
+              { old_text = "b = 2"; new_text = "b = 99"; expected_occurrences = 1 };
+        };
+      ]
+  in
+  check "tx preflight stale lease aborts with zero target writes"
+    ((match tx_preflight with
+     | Error (Preflight_failed { rel_path = "b.ml"; error = Stale_basis }) -> true
+     | _ -> false)
+    && Laccolith_sys.read_file_nofollow ws_handle ~rel_path:"a.ml" ~max_bytes:1024
+       = Ok "let a = 2\n");
+
+  (* Planted negative: duplicate target path rejected *)
+  check "tx duplicate target path rejected"
+    (match
+       edit_files_transaction ctx
+         [
+           {
+             lease = la2;
+             patch =
+               Search_replace
+                 { old_text = "a = 2"; new_text = "a = 3"; expected_occurrences = 1 };
+           };
+           {
+             lease = la2;
+             patch =
+               Search_replace
+                 { old_text = "a = 2"; new_text = "a = 4"; expected_occurrences = 1 };
+           };
+         ]
+     with
+    | Error (Duplicate_target_path "a.ml") -> true
+    | _ -> false);
+
+  (* Planted negative: mid-commit fault on file #2 rolls back file #1 to exact CAS preimage *)
+  let la3 = mint_lease "a.ml" in
+  let lb3 = mint_lease "b.ml" in
+  let tx_rb =
+    edit_files_transaction ~inject_fail_at_index:1 ctx
+      [
+        {
+          lease = la3;
+          patch =
+            Search_replace
+              { old_text = "a = 2"; new_text = "a = 555"; expected_occurrences = 1 };
+        };
+        {
+          lease = lb3;
+          patch =
+            Search_replace
+              { old_text = "b = 2"; new_text = "b = 555"; expected_occurrences = 1 };
+        };
+      ]
+  in
+  check "tx mid-commit write fault automatically rolls back prior writes"
+    ((match tx_rb with
+     | Error (Commit_failed_rolled_back { failed_path = "b.ml"; rolled_back = 1; _ }) ->
+         true
+     | _ -> false)
+    && Laccolith_sys.read_file_nofollow ws_handle ~rel_path:"a.ml" ~max_bytes:1024
+       = Ok "let a = 2\n"
+    && Laccolith_sys.read_file_nofollow ws_handle ~rel_path:"b.ml" ~max_bytes:1024
+       = Ok "let b = 2\n");
+
+  Laccolith_store.close_store store;
+  ignore
+    (Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:[| "rm"; "-rf"; tmp_dir |]
+       ~timeout_ms:5000 ~max_output_bytes:1024)
+
 let () =
   test_rel_path ();
   test_shell_policy ();
@@ -1497,5 +1784,6 @@ let () =
   test_index_tools_and_tui_polish ();
   test_milestone1_closeout ();
   test_phase5_verify_sandbox_worktree ();
+  test_phase6_byok_and_transactions ();
   Printf.printf "laccolith test suite: %d passed, %d failed\n%!" !passed !failed;
   if !failed > 0 then exit 1

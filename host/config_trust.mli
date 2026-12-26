@@ -28,7 +28,10 @@ val parse_project_config :
   string ->
   (project_config, config_error) result
 
+val default_user_config_path : unit -> string
 val load_user_route_file : ?path:string -> unit -> (user_route option, config_error) result
+val save_user_route_file : ?path:string -> string -> (string, config_error) result
+val remove_user_route_file : ?path:string -> unit -> (bool, string) result
 val load_project_config_file :
   workspace_root:string ->
   pinned_trusted_digests:Content_digest.t list ->

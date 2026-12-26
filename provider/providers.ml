@@ -2,6 +2,7 @@ type dialect =
   | Openai_responses
   | Openai_chat_completions
   | Anthropic_messages
+  | Google_gemini
 
 type normalized_event =
   | Started of { response_id : string; model : string }
@@ -348,6 +349,83 @@ let assemble_tool_calls events =
                }
          | _ -> None)
 
+let decode_gemini_event dec (ev : Sse_parser.sse_event) =
+  let data = String.trim ev.data in
+  if data = "" then (dec, [])
+  else
+    let out = ref [] in
+    let dec = ref dec in
+    (match extract_json_string "text" data with
+    | Some txt when txt <> "" -> out := Text_delta txt :: !out
+    | _ -> ());
+    (match find_substring {|"functionCall"|} data with
+    | Some pos ->
+        let slice = String.sub data pos (String.length data - pos) in
+        (match extract_json_string "name" slice with
+        | Some name when name <> "" ->
+            let call_id = "gemini_" ^ name in
+            let args =
+              match find_substring {|"args"|} slice with
+              | Some apos ->
+                  let rest = String.sub slice apos (String.length slice - apos) in
+                  (match String.index_opt rest '{' with
+                  | Some brace_start ->
+                      let len = String.length rest in
+                      let rec find_close i depth =
+                        if i >= len then None
+                        else
+                          match rest.[i] with
+                          | '{' -> find_close (i + 1) (depth + 1)
+                          | '}' ->
+                              if depth = 1 then Some i
+                              else find_close (i + 1) (depth - 1)
+                          | _ -> find_close (i + 1) depth
+                      in
+                      (match find_close brace_start 0 with
+                      | Some brace_end ->
+                          String.sub rest brace_start (brace_end - brace_start + 1)
+                      | None -> "{}")
+                  | None -> "{}")
+              | None -> "{}"
+            in
+            dec := { !dec with last_call_id = call_id };
+            out :=
+              Tool_call_delta { call_id; name = Some name; args_delta = args }
+              :: !out
+        | _ -> ())
+    | None -> ());
+    (match extract_json_int "promptTokenCount" data with
+    | Some input_tokens ->
+        let output_tokens =
+          Option.value ~default:0 (extract_json_int "candidatesTokenCount" data)
+        in
+        let cache_read_tokens =
+          Option.value ~default:0
+            (extract_json_int "cachedContentTokenCount" data)
+        in
+        out :=
+          Usage
+            {
+              input_tokens;
+              output_tokens;
+              cache_read_tokens;
+              cache_write_tokens = 0;
+            }
+          :: !out
+    | None -> ());
+    (match extract_json_string "finishReason" data with
+    | Some r when r <> "" && r <> "null" ->
+        dec := { !dec with saw_terminal = true };
+        out := Completed { stop_reason = r } :: !out
+    | _ -> ());
+    (if !out = [] then
+       match extract_json_string "message" data with
+       | Some msg when String.length data < 500 ->
+           dec := { !dec with saw_terminal = true };
+           out := [ Provider_error msg ]
+       | _ -> ());
+    (!dec, List.rev !out)
+
 let feed_chunk dec chunk =
   let sse', raw_events = Sse_parser.feed dec.sse chunk in
   let dec0 = { dec with sse = sse' } in
@@ -356,6 +434,7 @@ let feed_chunk dec chunk =
     | Openai_responses -> decode_openai_event
     | Openai_chat_completions -> decode_openai_chat_event
     | Anthropic_messages -> decode_anthropic_event
+    | Google_gemini -> decode_gemini_event
   in
   let final_dec, rev_evs =
     List.fold_left
@@ -373,6 +452,7 @@ let finish_stream dec =
     | Openai_responses -> decode_openai_event
     | Openai_chat_completions -> decode_openai_chat_event
     | Anthropic_messages -> decode_anthropic_event
+    | Google_gemini -> decode_gemini_event
   in
   let dec, flushed_rev =
     List.fold_left

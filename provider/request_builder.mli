@@ -8,10 +8,39 @@ type resolved_route = {
   model : string;
   credential_source : string;
   api_key : string option;
+  requires_auth : bool;
   store_remote : bool;
 }
 
+type provider_preset = {
+  preset_name : string;
+  dialect : string;
+  base_url : string;
+  default_model : string;
+  credential_ref : string;
+  description : string;
+}
+
+type capability_report = {
+  supports_prompt_caching : bool;
+  supports_tool_calling : bool;
+  supports_remote_store_off : bool;
+  requires_auth : bool;
+  feature_losses : string list;
+}
+
 val json_escape : string -> string
+
+val all_presets : provider_preset list
+val find_preset : string -> provider_preset option
+
+val render_user_config_toml :
+  name:string ->
+  dialect:string ->
+  base_url:string ->
+  model:string ->
+  credential_ref:string ->
+  string
 
 val resolve_default_route : unit -> resolved_route
 
@@ -22,6 +51,9 @@ val route_of_user_config :
   model:string ->
   credential_ref:string ->
   resolved_route
+
+val capabilities_of_route : resolved_route -> capability_report
+val route_is_ready : resolved_route -> bool
 val redacted_summary : resolved_route -> string
 val extract_model_ids : string -> string list
 val fetch_models : resolved_route -> (string list, string) result
@@ -45,9 +77,14 @@ val build_anthropic_messages_body :
   compiled:compiled_prompt ->
   string
 
+val build_gemini_body :
+  compiled:compiled_prompt ->
+  string
+
 val build_request_body :
   ?include_tools:bool ->
   resolved_route ->
   compiled:compiled_prompt ->
   string
+
 val build_headers : resolved_route -> string array

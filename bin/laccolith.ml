@@ -83,10 +83,196 @@ let print_doctor (c : Laccolith_sys.capabilities) =
        (Laccolith_verify.Sandbox.detect ()));
   Printf.printf "  · workspace: %s\n" cwd
 
+let print_capability_report (route : Laccolith_provider.Request_builder.resolved_route) =
+  let cap = Laccolith_provider.Request_builder.capabilities_of_route route in
+  Printf.printf
+    "  · capabilities: prompt_caching=%b tool_calling=%b remote_store_off=%b requires_auth=%b\n"
+    cap.supports_prompt_caching cap.supports_tool_calling
+    cap.supports_remote_store_off cap.requires_auth;
+  List.iter
+    (fun loss -> Printf.printf "  ! feature loss: %s\n" loss)
+    cap.feature_losses
+
 let run_provider_show () =
   let route, _ = resolve_route_with_config ~workspace_root:(Sys.getcwd ()) in
   Printf.printf "◆ effective BYOK provider configuration (redacted)\n  %s\n"
-    (Laccolith_provider.Request_builder.redacted_summary route)
+    (Laccolith_provider.Request_builder.redacted_summary route);
+  print_capability_report route
+
+let run_provider_presets () =
+  Printf.printf "◆ available BYOK provider presets (%d):\n"
+    (List.length Laccolith_provider.Request_builder.all_presets);
+  List.iter
+    (fun (p : Laccolith_provider.Request_builder.provider_preset) ->
+      Printf.printf "  · %-16s dialect=%-24s cred=%-22s %s\n" p.preset_name
+        p.dialect p.credential_ref p.description)
+    Laccolith_provider.Request_builder.all_presets
+
+let run_provider_probe ~allow_billable =
+  let open Laccolith_provider in
+  let route, _ = resolve_route_with_config ~workspace_root:(Sys.getcwd ()) in
+  Printf.printf "◆ probing provider %s (%s)\n" route.name route.base_url;
+  print_capability_report route;
+  match Request_builder.fetch_models route with
+  | Error msg ->
+      Printf.eprintf "  ✗ metadata probe (GET /models) failed: %s\n" msg;
+      exit 1
+  | Ok ids ->
+      Printf.printf "  ✓ metadata probe (non-billable): %d model(s) discovered\n"
+        (List.length ids);
+      if not allow_billable then
+        Printf.printf
+          "  · billable probe skipped (pass --allow-billable to send a minimal live completion)\n"
+      else
+        let eff_route =
+          match (route.model, ids) with
+          | "auto", first :: _ -> { route with model = first }
+          | _ -> route
+        in
+        let compiled =
+          Laccolith_agents.Context_compiler.compile
+            ~prefix:
+              {
+                system_prompt = "Reply with OK.";
+                role_name = "probe";
+                tool_schemas = [];
+                trusted_instructions = [];
+              }
+            ~transcript:[ User_msg "ping" ]
+            ~suffix:
+              {
+                dirty_paths = [];
+                index_freshness = "probe";
+                evidence_note = None;
+              }
+            ~token_budget:4096
+        in
+        let body =
+          Request_builder.build_request_body ~include_tools:false eff_route
+            ~compiled
+        in
+        let headers = Request_builder.build_headers eff_route in
+        let got_text = ref false in
+        let err = ref None in
+        let res =
+          Providers.stream_live ~dialect:eff_route.dialect ~url:eff_route.url
+            ~headers ~body ~timeout_ms:20000 ~on_event:(fun ev ->
+              (match ev with
+              | Text_delta s when s <> "" -> got_text := true
+              | Provider_error m -> err := Some m
+              | Uncertain_disconnect m -> err := Some ("uncertain: " ^ m)
+              | _ -> ());
+              true)
+        in
+        (match !err with
+        | Some m ->
+            Printf.eprintf "  ✗ billable probe failed: %s\n" m;
+            exit 1
+        | None when res.curl_code <> 0 || res.http_status >= 400 ->
+            Printf.eprintf "  ✗ billable probe HTTP %d (curl=%d)\n"
+              res.http_status res.curl_code;
+            exit 1
+        | None ->
+            Printf.printf "  ✓ billable probe succeeded (model=%s, text=%b)\n"
+              eff_route.model !got_text)
+
+let run_init args =
+  let open Laccolith_provider in
+  let open Laccolith_host in
+  let rec parse preset model output = function
+    | "--provider" :: p :: rest -> parse (Some p) model output rest
+    | "--model" :: m :: rest -> parse preset (Some m) output rest
+    | "--output" :: o :: rest -> parse preset model (Some o) rest
+    | [] -> (preset, model, output)
+    | bad :: _ ->
+        Printf.eprintf "unknown init flag: %s\n" bad;
+        exit 2
+  in
+  let preset_opt, model_opt, output_opt = parse None None None args in
+  let chosen_name =
+    match preset_opt with
+    | Some p -> p
+    | None ->
+        if Option.is_some (Sys.getenv_opt "COMMANDCODE_API_KEY") then "commandcode"
+        else if Option.is_some (Sys.getenv_opt "ANTHROPIC_API_KEY") then "anthropic"
+        else if Option.is_some (Sys.getenv_opt "OPENAI_API_KEY") then "openai"
+        else if Option.is_some (Sys.getenv_opt "GEMINI_API_KEY") then "gemini"
+        else if Option.is_some (Sys.getenv_opt "OPENROUTER_API_KEY") then "openrouter"
+        else "commandcode"
+  in
+  match Request_builder.find_preset chosen_name with
+  | None ->
+      Printf.eprintf "unknown provider preset: %s (run `laccolith provider presets`)\n"
+        chosen_name;
+      exit 2
+  | Some preset -> (
+      let model = Option.value ~default:preset.default_model model_opt in
+      let toml =
+        Request_builder.render_user_config_toml ~name:preset.preset_name
+          ~dialect:preset.dialect ~base_url:preset.base_url ~model
+          ~credential_ref:preset.credential_ref
+      in
+      match Config_trust.save_user_route_file ?path:output_opt toml with
+      | Error e ->
+          Printf.eprintf "✗ init refused: %s\n" (Config_trust.error_to_string e);
+          exit 1
+      | Ok written_path ->
+          let route =
+            Request_builder.route_of_user_config ~name:preset.preset_name
+              ~dialect:preset.dialect ~base_url:preset.base_url ~model
+              ~credential_ref:preset.credential_ref
+          in
+          Printf.printf "◆ wrote user-global BYOK config (0600, no raw secrets): %s\n"
+            written_path;
+          Printf.printf "  %s\n" (Request_builder.redacted_summary route);
+          print_capability_report route)
+
+let run_provider_add name args =
+  let open Laccolith_provider in
+  let open Laccolith_host in
+  let rec parse dialect base_url model cred output = function
+    | "--dialect" :: d :: rest -> parse d base_url model cred output rest
+    | "--base-url" :: u :: rest -> parse dialect u model cred output rest
+    | "--model" :: m :: rest -> parse dialect base_url m cred output rest
+    | "--credential-ref" :: c :: rest -> parse dialect base_url model c output rest
+    | "--output" :: o :: rest -> parse dialect base_url model cred (Some o) rest
+    | [] -> (dialect, base_url, model, cred, output)
+    | bad :: _ ->
+        Printf.eprintf "unknown provider add flag: %s\n" bad;
+        exit 2
+  in
+  let dialect, base_url, model, cred, output_opt =
+    parse "openai_chat_completions" "https://api.openai.com/v1" "auto"
+      "env:OPENAI_API_KEY" None args
+  in
+  let toml =
+    Request_builder.render_user_config_toml ~name ~dialect ~base_url ~model
+      ~credential_ref:cred
+  in
+  match Config_trust.save_user_route_file ?path:output_opt toml with
+  | Error e ->
+      Printf.eprintf "✗ provider add rejected: %s\n"
+        (Config_trust.error_to_string e);
+      exit 1
+  | Ok written_path ->
+      let route =
+        Request_builder.route_of_user_config ~name ~dialect ~base_url ~model
+          ~credential_ref:cred
+      in
+      Printf.printf "◆ saved BYOK route %s → %s\n  %s\n" name written_path
+        (Request_builder.redacted_summary route);
+      print_capability_report route
+
+let run_provider_remove args =
+  let output_opt =
+    match args with [ "--output"; p ] -> Some p | _ -> None
+  in
+  match Laccolith_host.Config_trust.remove_user_route_file ?path:output_opt () with
+  | Ok true -> Printf.printf "◆ removed user BYOK config\n"
+  | Ok false -> Printf.printf "◆ no user BYOK config file present\n"
+  | Error msg ->
+      Printf.eprintf "✗ remove failed: %s\n" msg;
+      exit 1
 
 let run_provider_models () =
   let route, _ = resolve_route_with_config ~workspace_root:(Sys.getcwd ()) in
@@ -463,20 +649,19 @@ let run_headless ~prompt ~json =
           initial_compiled.estimated_tokens (List.length cmds);
         print_newline ());
 
-      match route.api_key with
-      | None ->
-          if json then (
-            Printf.printf
-              {|{"schema_version":1,"event":"turn_completed","status":"unconfigured","evidence_level":"unverified","exit_code":0}|};
-            print_newline ())
-          else
-            Printf.printf
-              "◆ laccolith headless · prefix=%s · est_tokens=%d · route=unconfigured\n  hint: set COMMANDCODE_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY\n  queued prompt: %s\n"
-              (String.sub
-                 (Types.Content_digest.to_hex initial_compiled.prefix_digest)
-                 0 12)
-              initial_compiled.estimated_tokens prompt
-      | Some _ ->
+      if not (Request_builder.route_is_ready route) then (
+        if json then (
+          Printf.printf
+            {|{"schema_version":1,"event":"turn_completed","status":"unconfigured","evidence_level":"unverified","exit_code":0}|};
+          print_newline ())
+        else
+          Printf.printf
+            "◆ laccolith headless · prefix=%s · est_tokens=%d · route=unconfigured\n  hint: run `laccolith init` or set COMMANDCODE_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OLLAMA_HOST\n  queued prompt: %s\n"
+            (String.sub
+               (Types.Content_digest.to_hex initial_compiled.prefix_digest)
+               0 12)
+            initial_compiled.estimated_tokens prompt)
+      else (
           let uncertain = ref false in
           let failed = ref false in
           let approval_blocked = ref false in
@@ -622,7 +807,7 @@ let run_headless ~prompt ~json =
             Printf.printf
               {|{"schema_version":1,"event":"turn_completed","session_id":"%s","evidence_level":"unverified","exit_code":0}|}
               session_id;
-            print_newline ()))
+            print_newline ())))
 
 let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
   match Laccolith_sys.Term.enter_raw () with
@@ -778,17 +963,16 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
           in
           let run_agent_turn (m : Tui_model.model) prompt =
             let route = { base_route with model = m.model_label } in
-            match route.api_key with
-            | None ->
-                {
-                  m with
-                  pending_prompt = None;
-                  streaming_reply = None;
-                  status_flash =
-                    Some
-                      "No API key configured (set COMMANDCODE_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY)";
-                }
-            | Some _ ->
+            if not (Request_builder.route_is_ready route) then
+              {
+                m with
+                pending_prompt = None;
+                streaming_reply = None;
+                status_flash =
+                  Some
+                    "Route unconfigured (run `laccolith init` or set provider API key)";
+              }
+            else (
                 let expanded_prompt, attached_files =
                   expand_at_mentions !ctx_ref prompt
                 in
@@ -1142,7 +1326,7 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
                         in
                         step_loop m_after_tools (step_n + 1)
                 in
-                step_loop m 0
+                step_loop m 0)
           in
           let handle_pending_action (m : Tui_model.model) = function
             | Tui_model.Action_open_models -> (
@@ -1637,8 +1821,15 @@ let () =
   | [ "--capabilities"; "--json" ] | [ "--json"; "--capabilities" ] ->
       print_capabilities_json caps
   | [ "--capabilities" ] | [ "doctor" ] | [] -> print_doctor caps
+  | "init" :: rest -> run_init rest
   | [ "provider"; "show" ] -> run_provider_show ()
+  | [ "provider"; "presets" ] -> run_provider_presets ()
   | [ "provider"; "models" ] -> run_provider_models ()
+  | [ "provider"; "probe" ] -> run_provider_probe ~allow_billable:false
+  | [ "provider"; "probe"; "--allow-billable" ] ->
+      run_provider_probe ~allow_billable:true
+  | "provider" :: "add" :: name :: rest -> run_provider_add name rest
+  | "provider" :: "remove" :: rest -> run_provider_remove rest
   | [ "sessions" ] -> run_sessions ()
   | [ "replay" ] -> run_replay ~session_id_opt:None ~json:false
   | [ "replay"; "--json" ] -> run_replay ~session_id_opt:None ~json:true
@@ -1675,5 +1866,5 @@ let () =
       run_headless ~prompt ~json:true
   | _ ->
       prerr_endline
-        "usage: laccolith [tui | resume [id] | sessions | replay [id] [--json] | doctor | provider show | provider models | verify [--json] [cmd...] | -p <prompt|-> [--json] | --version | --capabilities [--json]]";
+        "usage: laccolith [tui | init [--provider P] [--model M] [--output F] | resume [id] | sessions | replay [id] [--json] | doctor | provider <show|presets|models|probe [--allow-billable]|add|remove> | verify [compare BASE CAND] [--sandbox] [--json] [cmd...] | -p <prompt|-> [--json] | --version | --capabilities [--json]]";
       exit 2

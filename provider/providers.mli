@@ -2,6 +2,7 @@ type dialect =
   | Openai_responses
   | Openai_chat_completions
   | Anthropic_messages
+  | Google_gemini
 
 type normalized_event =
   | Started of { response_id : string; model : string }

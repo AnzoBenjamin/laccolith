@@ -175,8 +175,8 @@ git diff --check
 ```
 
 On **2026-12-26**, fresh out-of-checkout Linux x86-64 validation directories
-`/tmp/laccolith-postfix-dev.0LHgpLLB` and
-`/tmp/laccolith-postfix-release.qsIrMF0J` completed with the toolchain checks in
+`/tmp/laccolith-macfix-dev.HR1Dlf5J` and
+`/tmp/laccolith-macfix-release.ALWgKXH7` completed with the toolchain checks in
 the script (OCaml 5.5.2, Dune 3.25.0, Zig 0.17.1). Each profile ran `dune
 build @all` and forced the full test suite. The main Laccolith unit suite
 reported 257 passed and 0 failed; separate fixtures reported 8,010 core
@@ -188,12 +188,12 @@ identified itself as `0.1.0-dev` (sys ABI 3). `git diff --check`, local
 Markdown-target checks, shell syntax and Python fixture syntax also passed
 after the final documentation/test edits.
 
-The source-tree manifest recorded 140 files and 1,119,609 bytes; both profiles
-reported digest `f659c1dfc2cf77c3f1761be341d151046ddc8f88c7a3bfa442b9398f2961dc80`
+The source-tree manifest recorded 140 files and 1,119,787 bytes; both profiles
+reported digest `b4dc8ccee62bd8b380d7209380b26afcd4ef7cb9cff196d966802b12dc523874`
 and confirmed the tree stayed unchanged. The missing-lib probe failed with
 an unresolved `curl_easy_cleanup` symbol as expected. Both profiles disabled Dune's cache but used the installed local
-opam/system toolchain; they are not clean-machine builds. The Ubuntu remote artifacts are available from run 52009190173. Its first
-macOS attempt failed on the `EINTR`, Seatbelt, and PTY issues above; the fixes
-are pushed in `221f75d` and the replacement macOS jobs remain queued. No final
-macOS runtime qualification is claimed. The Apple Silicon Zig-library
-cross-compile is not a substitute.
+opam/system toolchain; they are not clean-machine builds. The Ubuntu remote artifacts are available from run 52013613581. Its macOS jobs
+remain queued for runners; a preceding macOS run failed on the `EINTR`,
+Seatbelt and PTY issues above. Fixes are pushed in `221f75d`; no final macOS
+runtime qualification is claimed. The Apple Silicon Zig-library cross-compile
+is not a substitute.

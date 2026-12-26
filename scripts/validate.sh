@@ -167,21 +167,30 @@ run_bounded() {
   shift 2
   log "+ $label (timeout=${limit}s)"
   python3 -c '
-import os, signal, subprocess, sys
+import os, signal, subprocess, sys, tempfile
 limit = float(sys.argv[1])
 argv = sys.argv[2:]
-proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                        start_new_session=True)
-try:
-    output, _ = proc.communicate(timeout=limit)
-except subprocess.TimeoutExpired:
-    os.killpg(proc.pid, signal.SIGKILL)
-    output, _ = proc.communicate()
-    sys.stdout.buffer.write(output)
+with tempfile.TemporaryFile() as output:
+    proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    try:
+        status = proc.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        status = 124
+    output.seek(0)
+    sys.stdout.buffer.write(output.read())
+if status == 124:
     print(f"fixture timeout after {limit:g}s: {argv[0]}", file=sys.stderr)
-    raise SystemExit(124)
-sys.stdout.buffer.write(output)
-raise SystemExit(proc.returncode)
+raise SystemExit(status)
 ' "$limit" "$@" 2>&1 | tee -a "$report"
 }
 

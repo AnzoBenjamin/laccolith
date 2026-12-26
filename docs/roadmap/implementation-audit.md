@@ -175,8 +175,8 @@ git diff --check
 ```
 
 On **2026-12-26**, fresh out-of-checkout Linux x86-64 validation directories
-`/tmp/laccolith-bounded-dev2.MKJu7zpp` and
-`/tmp/laccolith-bounded-release.qyxKgLSA` completed with the toolchain checks in
+`/tmp/laccolith-filebounded-dev.DGN1i0YP` and
+`/tmp/laccolith-filebounded-release.wwPr1D3q` completed with the toolchain checks in
 the script (OCaml 5.5.2, Dune 3.25.0, Zig 0.17.1). Each profile ran `dune
 build @all` and forced the full test suite. The main Laccolith unit suite
 reported 257 passed and 0 failed; separate fixtures reported 8,010 core
@@ -188,11 +188,11 @@ identified itself as `0.1.0-dev` (sys ABI 3). `git diff --check`, local
 Markdown-target checks, shell syntax and Python fixture syntax also passed
 after the final documentation/test edits.
 
-The source-tree manifest recorded 140 files and 1,121,801 bytes; both profiles
-reported digest `4e9fd13df58492546a5c54efbf29891fd340d7a44fce9f8d694d139704ff3438`
+The source-tree manifest recorded 140 files and 1,122,213 bytes; both profiles
+reported digest `9024804dd37cff18588944299b75d02d59c07918fb0591bf74aea9e310d2b57b`
 and confirmed the tree stayed unchanged. The validation script runs native
-regressions and loopback fixtures serially with per-fixture timeouts and
-process-group cleanup, so a stalled platform case reports its name and bound.
+regressions and loopback fixtures serially with per-fixture timeouts, named start markers and process-group cleanup, so a
+stalled platform case reports its identity and bound.
 The missing-lib probe failed with an unresolved `curl_easy_cleanup` symbol as
 expected. Both profiles disabled Dune's cache but used the installed local
 opam/system toolchain; they are not clean-machine builds. The Ubuntu remote artifacts are available from run 52013613581. Its macOS jobs

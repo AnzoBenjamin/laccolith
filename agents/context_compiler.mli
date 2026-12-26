@@ -10,6 +10,7 @@ type session_prefix = {
 type transcript_item =
   | User_msg of string
   | Assistant_msg of string
+  | Step_boundary
   | Tool_exchange of {
       call_id : Id.call Id.t;
       tool_name : string;
@@ -33,11 +34,14 @@ type compiled_prompt = {
 }
 
 val estimate_tokens : string -> int
-val prefix_digest : session_prefix -> Content_digest.t
 
-val compile :
+val compile_with_budget :
+  token_budget:int option ->
   prefix:session_prefix ->
   transcript:transcript_item list ->
   suffix:volatile_suffix ->
-  token_budget:int ->
   compiled_prompt
+
+val compile :
+  prefix:session_prefix -> transcript:transcript_item list -> suffix:volatile_suffix ->
+  token_budget:int -> compiled_prompt

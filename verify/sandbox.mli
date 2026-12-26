@@ -11,6 +11,14 @@ type policy = {
 
 val backend_to_string : backend -> string
 val detect : unit -> backend
+val qualified : backend option -> backend
+
+val dune_environment : string list
+val dune_prefix : bin:string -> source:string -> checker:string -> string list
+val run_dune :
+  bin:string -> source:string -> checker:string -> argv:string list ->
+  timeout_ms:int -> max_output_bytes:int ->
+  (Laccolith_sys.Proc.outcome, [ `Unavailable of string | `Sys of Laccolith_sys.sys_error ]) result
 
 val wrap_argv :
   backend:backend ->

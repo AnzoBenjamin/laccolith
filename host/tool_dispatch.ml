@@ -1,10 +1,6 @@
 open Laccolith_core
 open Laccolith_core.Types
-
-type risk_class =
-  | Read_only
-  | Write_workspace
-  | Process_exec
+module Tools = Workspace_tools
 
 type dispatch_outcome = {
   ok : bool;
@@ -15,71 +11,35 @@ type dispatch_outcome = {
   target_rel_path : string option;
 }
 
-let classify_risk = function
-  | "read_file" | "list_dir" | "glob" | "grep" | "outline" -> Read_only
-  | "edit_file" | "create_file" | "delete_file" | "move_file" -> Write_workspace
-  | "run_command" -> Process_exec
-  | _ -> Process_exec
+let classify_risk = Tool_registry.classify_risk
 
+let ( let* ) = Result.bind
+let object_fields json =
+  try match Yojson.Basic.from_string json with
+    | `Assoc fields -> Ok fields
+    | _ -> Error "expected an object"
+  with Yojson.Json_error _ -> Error "malformed arguments"
+
+(* Journal records are not tool arguments and can contain mixed JSON types. *)
 let extract_json_string key json =
-  let pat = Printf.sprintf {|"%s"|} key in
-  let plen = String.length pat in
-  let jlen = String.length json in
-  let rec find i =
-    if i + plen > jlen then None
-    else if String.sub json i plen = pat then
-      let rec skip_ws j =
-        if
-          j < jlen
-          && (json.[j] = ' ' || json.[j] = '\t' || json.[j] = '\n'
-            || json.[j] = '\r' || json.[j] = ':')
-        then skip_ws (j + 1)
-        else j
-      in
-      let start = skip_ws (i + plen) in
-      if start < jlen && json.[start] = '"' then
-        let buf = Buffer.create 64 in
-        let rec read j =
-          if j >= jlen then None
-          else
-            match json.[j] with
-            | '"' -> Some (Buffer.contents buf)
-            | '\\' when j + 1 < jlen -> (
-                match json.[j + 1] with
-                | 'n' ->
-                    Buffer.add_char buf '\n';
-                    read (j + 2)
-                | 't' ->
-                    Buffer.add_char buf '\t';
-                    read (j + 2)
-                | 'r' ->
-                    Buffer.add_char buf '\r';
-                    read (j + 2)
-                | '"' ->
-                    Buffer.add_char buf '"';
-                    read (j + 2)
-                | '\\' ->
-                    Buffer.add_char buf '\\';
-                    read (j + 2)
-                | c ->
-                    Buffer.add_char buf c;
-                    read (j + 2))
-            | c ->
-                Buffer.add_char buf c;
-                read (j + 1)
-        in
-        read (start + 1)
-      else find (i + 1)
-    else find (i + 1)
-  in
-  find 0
+  match object_fields json with
+  | Ok fields when List.length fields = List.length (List.sort_uniq String.compare (List.map fst fields)) ->
+      (match List.assoc_opt key fields with Some (`String s) -> Some s | _ -> None)
+  | _ -> None
 
-let truncate_str max_len s =
-  if String.length s <= max_len then s
-  else String.sub s 0 max_len ^ "…"
+let decode ~name arguments_json =
+  let* fields = object_fields arguments_json in
+  let value key = function
+    | `String s -> Tool_registry.Text s
+    | `List _ as json when key = "edits" -> Tool_registry.Structured_json (Yojson.Basic.to_string json)
+    | _ -> Tool_registry.Other in
+  Tool_registry.decode ~name (List.map (fun (k,v) -> k, value k v) fields)
 
-let tool_error_to_string (e : Workspace_tools.tool_error) =
-  match e with
+let truncate_str n s = if String.length s <= n then s else String.sub s 0 n ^ "…"
+let short digest = String.sub (Content_digest.to_hex digest) 0 12
+let numbered text = String.split_on_char '\n' text |> List.mapi (fun i l -> Printf.sprintf "%4d | %s" (i+1) l)
+
+let tool_error_to_string (e : Tools.tool_error) = match e with
   | Sys_error se -> Laccolith_sys.error_to_string se
   | Path_error pe -> Rel_path.error_to_string pe
   | Edit_error ee -> Edit_patch.error_to_string ee
@@ -87,474 +47,285 @@ let tool_error_to_string (e : Workspace_tools.tool_error) =
   | Revoked_lease -> "edit lease was revoked"
   | No_edit_to_undo -> "no edit to undo"
   | External_modification_conflict -> "external modification conflict"
-  | Missing_cas_preimage -> "missing CAS preimage"
-  | Approval_required reason -> "approval required: " ^ reason
+  | Missing_recovery_image -> "missing private recovery image"
 
-let preview_for_approval ~name ~arguments_json =
-  match name with
-  | "edit_file" ->
-      let path = Option.value ~default:"<unknown>" (extract_json_string "path" arguments_json) in
-      let old_text = Option.value ~default:"" (extract_json_string "old_text" arguments_json) in
-      let new_text = Option.value ~default:"" (extract_json_string "new_text" arguments_json) in
-      let old_lines =
-        String.split_on_char '\n' old_text
-        |> List.filteri (fun i _ -> i < 3)
-        |> List.map (fun l -> "- " ^ truncate_str 68 l)
-      in
-      let new_lines =
-        String.split_on_char '\n' new_text
-        |> List.filteri (fun i _ -> i < 3)
-        |> List.map (fun l -> "+ " ^ truncate_str 68 l)
-      in
-      ("edit_file · " ^ path, old_lines @ new_lines)
-  | "create_file" ->
-      let path = Option.value ~default:"<unknown>" (extract_json_string "path" arguments_json) in
-      let content = Option.value ~default:"" (extract_json_string "content" arguments_json) in
-      let lines =
-        String.split_on_char '\n' content
-        |> List.filteri (fun i _ -> i < 4)
-        |> List.map (fun l -> "+ " ^ truncate_str 68 l)
-      in
-      ("create_file · " ^ path, lines)
-  | "delete_file" ->
-      let path = Option.value ~default:"<unknown>" (extract_json_string "path" arguments_json) in
-      ("delete_file · " ^ path, [ "- delete " ^ path ^ " (preimage saved in CAS)" ])
-  | "move_file" ->
-      let src = Option.value ~default:"<unknown>" (extract_json_string "src" arguments_json) in
-      let dst = Option.value ~default:"<unknown>" (extract_json_string "dst" arguments_json) in
-      ("move_file · " ^ src ^ " → " ^ dst, [ "- " ^ src; "+ " ^ dst ])
-  | "run_command" ->
-      let cmd = Option.value ~default:"" (extract_json_string "command" arguments_json) in
-      let policy_note =
-        match Shell_policy.parse cmd with
-        | Simple_argv argv ->
-            Printf.sprintf "AST: simple argv (%s)"
-              (String.concat " " (List.filteri (fun i _ -> i < 3) argv))
-        | Unsafe_shell reason ->
-            "AST: compound/unsafe (" ^ Shell_policy.unsafe_reason_to_string reason ^ ")"
-      in
-      ("run_command", [ "$ " ^ truncate_str 72 cmd; policy_note ])
-  | other ->
-      (other, [ truncate_str 72 arguments_json ])
+let outcome ?path ?(ok=true) card_kind summary detail output_for_model =
+  {ok; summary; detail; output_for_model; card_kind; target_rel_path=path}
 
-let suggested_allow_rule ~name ~arguments_json =
-  if name <> "run_command" then None
+let refused ?path kind message = outcome ?path ~ok:false kind message message message
+let read ctx rel_path max_bytes =
+  Tools.read_file ctx ~rel_path ~max_bytes |> Result.map_error tool_error_to_string
+
+let list_dir (ctx : Tools.host_ctx) dir =
+  let path = Option.fold ~none:"" ~some:Rel_path.to_string dir in
+  if Laccolith_index.protected_path path then Error "Directory unavailable" else
+  let* files = Laccolith_sys.list_nofollow ctx.ws_handle ~rel_path:path
+    |> Result.map_error Laccolith_sys.error_to_string in
+  let entries = List.filter_map (fun (name,kind) ->
+    if Laccolith_index.protected_path name || name = "_build" then None
+    else match kind with
+      | Laccolith_sys.Other -> None
+      | Directory -> Some (name ^ "/")
+      | Regular | Executable -> Some name) files in
+  let label = if path = "" then "." else path in
+  Ok (outcome `Search (Printf.sprintf "list_dir %s (%d entries)" label (List.length entries))
+    ("  directory=" ^ label) (if entries=[] then "(empty directory)" else String.concat "\n" entries))
+
+(* No write/command branch and no approval parameter in the read interface. *)
+let execute_read (ctx : Tools.host_ctx) ~name ~arguments_json =
+  let call = decode ~name arguments_json in
+  let run (op : Tool_registry.call) = match op with
+    | Read (Read_file rel) ->
+        let path = Rel_path.to_string rel in
+        let* r = read ctx path (256 * 1024) in
+        let lines = numbered r.content in
+        let n = List.length lines and bytes = String.length r.content in
+        let body = String.concat "\n" lines in
+        let body = if String.length body <= 16000 then body else
+          String.sub body 0 16000 ^ Printf.sprintf "\n... [truncated; %d total lines, %d bytes]" n bytes in
+        Ok (outcome ~path `Read (Printf.sprintf "read %s (%d lines, %dB)" path n bytes)
+          (Printf.sprintf "  digest=%s · cap minted (gen %d)" (short (Tools.Capability.read_digest r.cap)) ctx.generation) body)
+    | Read (List_dir dir) -> list_dir ctx dir
+    | Read (Glob pattern) ->
+        let files, truncated = Laccolith_index.discover ctx.ws_handle ?pattern ~max_files:200 () in
+        let suffix = if truncated then ", truncated" else "" in
+        let body = if files=[] then "(no matching files)" else String.concat "\n" (List.map fst files) in
+        Ok (outcome `Search (Printf.sprintf "glob %s (%d files%s)" (Option.value ~default:"*" pattern) (List.length files) suffix)
+          "  .gitignore-aware" (body ^ if truncated then "\n... [truncated]" else ""))
+    | Read (Grep query) ->
+        let res = Laccolith_index.grep_handle ctx.ws_handle ~query ~max_matches:80 in
+        let gen = short res.generation_digest in
+        let lines = List.map (fun (m : Laccolith_index.grep_match) ->
+          Printf.sprintf "%s:%d: %s" m.rel_path m.line_no m.line_text) res.matches in
+        let stats = Printf.sprintf "%d matches in %d files%s" (List.length lines) res.files_scanned
+          (if res.truncated then ", truncated" else "") in
+        Ok (outcome `Search (Printf.sprintf "grep %S (%s)" (truncate_str 28 query) stats)
+          ("  gen=" ^ gen ^ " · bounded max=80")
+          (String.concat "\n" (lines @ [Printf.sprintf "[%s; gen=%s]" stats gen])))
+    | Read (Outline rel) ->
+        let path = Rel_path.to_string rel in
+        let* r = read ctx path (256 * 1024) in
+        let out = Laccolith_index.outline ~rel_path:path ~content:r.content in
+        let body = match out.symbols with
+          | [] -> Printf.sprintf "(no structural symbols extracted by %s)" out.producer
+          | symbols -> symbols |> List.map (fun (s : Laccolith_index.symbol) ->
+              Printf.sprintf "%4d | %-10s %s" s.line_no s.kind s.name) |> String.concat "\n" in
+        Ok (outcome ~path `Search (Printf.sprintf "outline %s (%d symbols · %s)" path (List.length out.symbols) out.producer)
+          ("  producer=" ^ out.producer) body)
+    | Write _ | Run_command _ -> Error "Not a read-only tool" in
+  match Result.bind call run with
+  | Ok out -> out
+  | Error msg ->
+      let kind = match call with Ok (Read (Read_file _)) -> `Read | _ -> `Search in
+      refused kind (name ^ " failed: " ^ msg)
+
+type mode = Tool_registry.mode = Pipe | Pty
+type repeat_policy = Further_edits of string | Exact_argv of mode * string list
+                   | Invalidate_paths of string list | Once
+
+type proposal = {
+  digest : string;
+  preimage : string;
+  postimage : string;
+  title : string;
+  lines : string list;
+  repeat : repeat_policy;
+  apply : ?operation_id:string -> unit -> dispatch_outcome;
+}
+
+let run ?operation_id ctx mode command argv =
+  match Tools.run_approved_argv ?operation_id ctx ~pty:(mode=Pty) ~argv ~timeout_ms:30000
+          ~inline_limit_bytes:8192 ~max_output_bytes:65536 with
+  | Error e -> refused `Shell ("Command failed: " ^ tool_error_to_string e)
+  | Ok cr ->
+      let combined = cr.inline_stdout ^ (if cr.inline_stderr = "" then "" else "\n[stderr]\n" ^ cr.inline_stderr) in
+      let spill = match cr.spilled_cas with Some d -> " · cas=" ^ short d | None -> "" in
+      outcome ~ok:(cr.exit_code=0 && not cr.timed_out && cr.cleanup_observed) `Shell
+        (Printf.sprintf "run %s (exit=%d%s)" (truncate_str 36 command) cr.exit_code
+           (if cr.timed_out then ", timed out" else ""))
+        (Printf.sprintf "  cleanup_observed=%b%s" cr.cleanup_observed spill)
+        (Printf.sprintf "exit_code=%d timed_out=%b cleanup_observed=%b\n%s"
+           cr.exit_code cr.timed_out cr.cleanup_observed combined)
+
+let command_plan mode cmd =
+  let* argv, repeat, note = match Shell_policy.parse cmd with
+    | Simple_argv ([] | "" :: _) -> Error "empty executable"
+    | Simple_argv argv ->
+        let repeat = match Shell_policy.repeatable_argv cmd with
+          | Some exact -> Exact_argv (mode,exact) | None -> Once in
+        Ok (argv, repeat, "argv: " ^ String.concat " " (List.map (Printf.sprintf "%S") argv))
+    | Unsafe_shell ((Empty_command | Invalid_control_character | Unclosed_quote) as reason) ->
+        Error (Shell_policy.unsafe_reason_to_string reason)
+    | Unsafe_shell reason ->
+        Ok (["/bin/sh"; "-c"; cmd], Once, "/bin/sh -c · " ^ Shell_policy.unsafe_reason_to_string reason) in
+  Ok (argv, repeat, ["$ " ^ cmd; note])
+
+let edit_outcome path op = function
+  | Error e -> refused ~path `Edit (op ^ " failed: " ^ tool_error_to_string e)
+  | Ok (er : Tools.edit_result) ->
+      let pre = short er.preimage_digest and post = short er.postimage_digest in
+      outcome ~path `Edit
+        (Printf.sprintf "%s %s (+%d/-%d · receipt %s)" op path er.lines_added er.lines_removed er.receipt_id)
+        (Printf.sprintf "  pre=%s → post=%s · /undo ready" pre post)
+        (Printf.sprintf "%s applied to %s (+%d/-%d lines). Receipt: %s. Preimage: %s, Postimage: %s."
+           op path er.lines_added er.lines_removed er.receipt_id pre post)
+
+type transaction_edit = { path : string; old_text : string; new_text : string }
+
+let parse_transaction_edits json =
+  if String.length json > 1024 * 1024 then Error "transaction request exceeds 1 MiB" else
+  try
+    let rec unique = function
+      | `Assoc fields ->
+          let keys = List.map fst fields in
+          List.length keys = List.length (List.sort_uniq String.compare keys)
+          && List.for_all (fun (_,value) -> unique value) fields
+      | `List values -> List.for_all unique values
+      | _ -> true in
+    match Yojson.Basic.from_string json with
+    | `List edits when List.length edits > 0 && List.length edits <= 16 && unique (`List edits) ->
+        let decode = function
+          | `Assoc fields when List.sort compare (List.map fst fields) = ["new_text";"old_text";"path"] ->
+              (match List.assoc "path" fields, List.assoc "old_text" fields, List.assoc "new_text" fields with
+               | `String path, `String old_text, `String new_text
+                 when String.is_valid_utf_8 path && String.is_valid_utf_8 old_text && String.is_valid_utf_8 new_text
+                   && not (String.contains path '\000') && String.trim old_text <> "" ->
+                     Ok {path; old_text; new_text}
+               | _ -> Error "transaction fields must be valid strings and old_text must be nonempty")
+          | _ -> Error "each transaction edit must have exactly path, old_text, and new_text" in
+        let rec collect acc = function
+          | [] -> Ok (List.rev acc)
+          | item :: rest -> Result.bind (decode item) (fun edit -> collect (edit::acc) rest) in
+        collect [] edits
+    | `List [] -> Error "transaction must contain at least one edit"
+    | `List _ -> Error "transaction must contain at most 16 unique-key edits"
+    | _ -> Error "edits must be a JSON array"
+  with Yojson.Json_error _ -> Error "malformed transaction JSON"
+
+let transaction_digest_fields edits =
+  String.concat "\\000" (List.concat_map (fun (e : transaction_edit) ->
+    [e.path; e.old_text; e.new_text]) edits)
+
+let transaction_error_to_string = function
+  | Tools.Lock_unavailable -> "workspace lock unavailable"
+  | Empty_transaction -> "empty transaction"
+  | Duplicate_target_path path -> "duplicate transaction target: " ^ path
+  | Preflight_failed {rel_path;error} -> "preflight failed for " ^ rel_path ^ ": " ^ tool_error_to_string error
+  | Commit_failed_rolled_back {failed_path;rolled_back;_} ->
+      Printf.sprintf "commit failed at %s and rolled back %d edits" failed_path rolled_back
+  | Rollback_conflict {failed_path;rollback_errors} ->
+      Printf.sprintf "rollback conflict at %s; inspect %s" failed_path (String.concat ", " rollback_errors)
+
+let prepare_transaction ctx edits =
+  let paths = Hashtbl.create (List.length edits) in
+  let rec loop prepared = function
+    | [] -> Ok (List.rev prepared)
+    | edit :: rest ->
+        (match Rel_path.of_string edit.path with
+         | Error _ -> Error ("invalid or protected path: " ^ edit.path)
+         | Ok _path when Laccolith_index.protected_path edit.path -> Error ("invalid or protected path: " ^ edit.path)
+         | Ok _path when Hashtbl.mem paths edit.path -> Error ("duplicate transaction target: " ^ edit.path)
+         | Ok path ->
+             Hashtbl.add paths edit.path ();
+             match read ctx edit.path (512 * 1024) with
+             | Error error -> Error ("cannot read " ^ edit.path ^ ": " ^ error)
+             | Ok snapshot ->
+                 let patch = Edit_patch.Search_replace {old_text=edit.old_text;new_text=edit.new_text;expected_occurrences=1} in
+                 (match Edit_patch.apply ~snapshot:snapshot.content ~patch with
+                  | Error error -> Error ("cannot resolve " ^ edit.path ^ ": " ^ Edit_patch.error_to_string error)
+                  | Ok resolved ->
+                      let lease = Tools.lease_from_read ctx snapshot.cap in
+                      loop ((edit,path,patch,resolved,lease)::prepared) rest)) in
+  loop [] edits
+
+let transaction_summary prepared =
+  let edits = List.map (fun (edit,_,_,_,_) -> edit) prepared in
+  let fields = transaction_digest_fields edits in
+  let pre = Content_digest.to_hex (Content_digest.of_string ("pre\000" ^ fields))
+  and post = Content_digest.to_hex (Content_digest.of_string ("post\000" ^ fields)) in
+  let lines prefix text = List.map (fun line -> prefix ^ line) (String.split_on_char '\n' text) in
+  let preview = List.concat_map (fun ((edit : transaction_edit),_,_,_,_) ->
+    ["--- " ^ edit.path] @ lines "- " edit.old_text @ ["+++ " ^ edit.path] @ lines "+ " edit.new_text) prepared in
+  if List.fold_left (fun n line -> n + String.length line + 1) 0 preview > 65536 then
+    Error "combined transaction preview exceeds 64 KiB"
   else
-    match extract_json_string "command" arguments_json with
-    | None -> None
-    | Some cmd -> (
-        match Shell_policy.parse cmd with
-        | Simple_argv (exe :: sub :: _) -> Some { Shell_policy.argv_prefix = [ exe; sub ] }
-        | Simple_argv [ exe ] -> Some { Shell_policy.argv_prefix = [ exe ] }
-        | _ -> None)
+    Ok (edits,fields,pre,post,preview)
 
-let execute ?(explicitly_approved = false) (ctx : Workspace_tools.host_ctx)
-    ~allow_rules ~name ~arguments_json =
-  match name with
-  | "read_file" -> (
-      let path = Option.value ~default:"" (extract_json_string "path" arguments_json) in
-      match Workspace_tools.read_file ctx ~rel_path:path ~max_bytes:(256 * 1024) with
-      | Error e ->
-          let msg = tool_error_to_string e in
-          {
-            ok = false;
-            summary = Printf.sprintf "read %s (error)" path;
-            detail = "  " ^ msg;
-            output_for_model = "Error reading file: " ^ msg;
-            card_kind = `Read;
-            target_rel_path = Some path;
-          }
-      | Ok r ->
-          let lines = String.split_on_char '\n' r.content in
-          let n_lines = List.length lines in
-          let bytes = String.length r.content in
-          let hex = String.sub (Content_digest.to_hex (Capability.read_digest r.cap)) 0 12 in
-          let numbered =
-            lines
-            |> List.mapi (fun i l -> Printf.sprintf "%4d | %s" (i + 1) l)
-            |> String.concat "\n"
-          in
-          let bounded =
-            if String.length numbered > 16000 then
-              String.sub numbered 0 16000
-              ^ Printf.sprintf "\n... [truncated; %d total lines, %d bytes]" n_lines bytes
-            else numbered
-          in
-          {
-            ok = true;
-            summary = Printf.sprintf "read %s (%d lines, %dB)" path n_lines bytes;
-            detail = Printf.sprintf "  digest=%s · cap minted (gen %d)" hex ctx.generation;
-            output_for_model = bounded;
-            card_kind = `Read;
-            target_rel_path = Some path;
-          })
-  | "list_dir" -> (
-      let rel = Option.value ~default:"" (extract_json_string "path" arguments_json) in
-      let check_path =
-        if rel = "" || rel = "." then Ok ""
-        else
-          match Rel_path.of_string rel with
-          | Ok p -> Ok (Rel_path.to_string p)
-          | Error e -> Error (Rel_path.error_to_string e)
-      in
-      match check_path with
-      | Error msg ->
-          {
-            ok = false;
-            summary = Printf.sprintf "list_dir %s (error)" rel;
-            detail = "  " ^ msg;
-            output_for_model = "Error listing directory: " ^ msg;
-            card_kind = `Search;
-            target_rel_path = None;
-          }
-      | Ok clean_rel ->
-          let dir =
-            if clean_rel = "" then ctx.workspace_root
-            else Filename.concat ctx.workspace_root clean_rel
-          in
-          let entries =
-            try
-              let arr = Sys.readdir dir in
-              Array.sort String.compare arr;
-              Array.to_list arr
-              |> List.filter (fun n -> n <> ".git" && n <> "_build")
-              |> List.map (fun n ->
-                     let full = Filename.concat dir n in
-                     match (try Some (Unix.lstat full) with _ -> None) with
-                     | Some { st_kind = Unix.S_DIR; _ } -> n ^ "/"
-                     | _ -> n)
-            with _ -> []
-          in
-          let label = if clean_rel = "" then "." else clean_rel in
-          {
-            ok = true;
-            summary =
-              Printf.sprintf "list_dir %s (%d entries)" label
-                (List.length entries);
-            detail = "  root=" ^ dir;
-            output_for_model =
-              if entries = [] then "(empty directory)"
-              else String.concat "\n" entries;
-            card_kind = `Search;
-            target_rel_path = None;
-          })
-  | "create_file" -> (
-      let path = Option.value ~default:"" (extract_json_string "path" arguments_json) in
-      let content = Option.value ~default:"" (extract_json_string "content" arguments_json) in
-      match Workspace_tools.create_file ctx ~rel_path:path ~content with
-      | Error e ->
-          let msg = tool_error_to_string e in
-          {
-            ok = false;
-            summary = Printf.sprintf "create %s (failed)" path;
-            detail = "  " ^ msg;
-            output_for_model = "create_file failed: " ^ msg;
-            card_kind = `Edit;
-            target_rel_path = Some path;
-          }
-      | Ok er ->
-          let post_hex = String.sub (Content_digest.to_hex er.postimage_digest) 0 10 in
-          {
-            ok = true;
-            summary =
-              Printf.sprintf "create %s (+%d lines · receipt %s)" path
-                er.lines_added er.receipt_id;
-            detail = Printf.sprintf "  post=%s · /undo ready" post_hex;
-            output_for_model =
-              Printf.sprintf "Created %s (%d lines, receipt %s, digest %s)."
-                path er.lines_added er.receipt_id post_hex;
-            card_kind = `Edit;
-            target_rel_path = Some path;
-          })
-  | "delete_file" -> (
-      let path = Option.value ~default:"" (extract_json_string "path" arguments_json) in
-      match Workspace_tools.delete_file ctx ~rel_path:path with
-      | Error e ->
-          let msg = tool_error_to_string e in
-          {
-            ok = false;
-            summary = Printf.sprintf "delete %s (failed)" path;
-            detail = "  " ^ msg;
-            output_for_model = "delete_file failed: " ^ msg;
-            card_kind = `Edit;
-            target_rel_path = Some path;
-          }
-      | Ok pre ->
-          let pre_hex = String.sub (Content_digest.to_hex pre) 0 10 in
-          {
-            ok = true;
-            summary = Printf.sprintf "delete %s (cas %s)" path pre_hex;
-            detail = "  preimage archived in CAS";
-            output_for_model =
-              Printf.sprintf "Deleted %s (preimage CAS digest %s)." path pre_hex;
-            card_kind = `Edit;
-            target_rel_path = Some path;
-          })
-  | "move_file" -> (
-      let src = Option.value ~default:"" (extract_json_string "src" arguments_json) in
-      let dst = Option.value ~default:"" (extract_json_string "dst" arguments_json) in
-      match Workspace_tools.move_file ctx ~src_rel:src ~dst_rel:dst with
-      | Error e ->
-          let msg = tool_error_to_string e in
-          {
-            ok = false;
-            summary = Printf.sprintf "move %s → %s (failed)" src dst;
-            detail = "  " ^ msg;
-            output_for_model = "move_file failed: " ^ msg;
-            card_kind = `Edit;
-            target_rel_path = Some dst;
-          }
-      | Ok digest ->
-          let hex = String.sub (Content_digest.to_hex digest) 0 10 in
-          {
-            ok = true;
-            summary = Printf.sprintf "move %s → %s (%s)" src dst hex;
-            detail = "  atomic write + unlink · CAS archived";
-            output_for_model =
-              Printf.sprintf "Moved %s to %s (digest %s)." src dst hex;
-            card_kind = `Edit;
-            target_rel_path = Some dst;
-          })
-  | "glob" ->
-      let pattern = extract_json_string "pattern" arguments_json in
-      let files, truncated =
-        Laccolith_index.list_files ~root:ctx.workspace_root ?pattern ~max_files:200 ()
-      in
-      let count = List.length files in
-      let pat_label = Option.value ~default:"*" pattern in
-      let body =
-        if files = [] then "(no matching files)"
-        else
-          String.concat "\n" files
-          ^ if truncated then "\n... [truncated at 200 files]" else ""
-      in
-      {
-        ok = true;
-        summary =
-          Printf.sprintf "glob %s (%d files%s)" pat_label count
-            (if truncated then ", truncated" else "");
-        detail = Printf.sprintf "  .gitignore-aware · root=%s" ctx.workspace_root;
-        output_for_model = body;
-        card_kind = `Search;
-        target_rel_path = None;
-      }
-  | "grep" ->
-      let query = Option.value ~default:"" (extract_json_string "query" arguments_json) in
-      let res =
-        Laccolith_index.grep ~root:ctx.workspace_root ~query ~max_matches:80
-      in
-      let n = List.length res.matches in
-      let gen_hex = String.sub (Content_digest.to_hex res.generation_digest) 0 12 in
-      let lines =
-        List.map
-          (fun (m : Laccolith_index.grep_match) ->
-            Printf.sprintf "%s:%d: %s" m.rel_path m.line_no m.line_text)
-          res.matches
-      in
-      let body =
-        if lines = [] then
-          Printf.sprintf "(0 matches across %d files; gen=%s)" res.files_scanned gen_hex
-        else
-          String.concat "\n" lines
-          ^
-          if res.truncated then
-            Printf.sprintf "\n... [truncated at %d matches; scanned %d files; gen=%s]"
-              n res.files_scanned gen_hex
-          else
-            Printf.sprintf "\n[%d matches across %d files; gen=%s]" n res.files_scanned gen_hex
-      in
-      {
-        ok = true;
-        summary =
-          Printf.sprintf "grep %S (%d matches in %d files%s)"
-            (truncate_str 28 query) n res.files_scanned
-            (if res.truncated then ", truncated" else "");
-        detail = Printf.sprintf "  gen=%s · bounded max=80" gen_hex;
-        output_for_model = body;
-        card_kind = `Search;
-        target_rel_path = None;
-      }
-  | "outline" -> (
-      let path = Option.value ~default:"" (extract_json_string "path" arguments_json) in
-      match Workspace_tools.read_file ctx ~rel_path:path ~max_bytes:(256 * 1024) with
-      | Error e ->
-          let msg = tool_error_to_string e in
-          {
-            ok = false;
-            summary = Printf.sprintf "outline %s (error)" path;
-            detail = "  " ^ msg;
-            output_for_model = "Error reading file for outline: " ^ msg;
-            card_kind = `Search;
-            target_rel_path = Some path;
-          }
-      | Ok r ->
-          let out = Laccolith_index.outline ~rel_path:path ~content:r.content in
-          let n = List.length out.symbols in
-          let body =
-            if n = 0 then
-              Printf.sprintf "(no structural symbols extracted by %s)" out.producer
-            else
-              out.symbols
-              |> List.map (fun (s : Laccolith_index.symbol) ->
-                     Printf.sprintf "%4d | %-10s %s" s.line_no s.kind s.name)
-              |> String.concat "\n"
-          in
-          {
-            ok = true;
-            summary = Printf.sprintf "outline %s (%d symbols · %s)" path n out.producer;
-            detail = Printf.sprintf "  producer=%s" out.producer;
-            output_for_model = body;
-            card_kind = `Search;
-            target_rel_path = Some path;
-          })
-  | "edit_file" -> (
-      let path = Option.value ~default:"" (extract_json_string "path" arguments_json) in
-      let old_text = Option.value ~default:"" (extract_json_string "old_text" arguments_json) in
-      let new_text = Option.value ~default:"" (extract_json_string "new_text" arguments_json) in
-      match Workspace_tools.read_file ctx ~rel_path:path ~max_bytes:(512 * 1024) with
-      | Error e ->
-          let msg = tool_error_to_string e in
-          {
-            ok = false;
-            summary = Printf.sprintf "edit %s (read failed)" path;
-            detail = "  " ^ msg;
-            output_for_model = "Error before edit: " ^ msg;
-            card_kind = `Edit;
-            target_rel_path = Some path;
-          }
-      | Ok r -> (
-          let lease =
-            Capability.Host_mint.issue_edit_lease
-              ~workspace:(Capability.read_workspace r.cap)
-              ~path:(Capability.read_path r.cap)
-              ~basis:(Capability.read_digest r.cap)
-              ~run:(Id.run ctx.session_id)
-              ~generation:(Capability.read_generation r.cap)
-          in
-          let patch =
-            Edit_patch.Search_replace
-              { old_text; new_text; expected_occurrences = 1 }
-          in
-          match Workspace_tools.edit_file ctx ~lease ~patch with
-          | Error e ->
-              let msg = tool_error_to_string e in
-              {
-                ok = false;
-                summary = Printf.sprintf "edit %s (failed)" path;
-                detail = "  " ^ msg;
-                output_for_model = "Edit failed: " ^ msg;
-                card_kind = `Edit;
-                target_rel_path = Some path;
-              }
-          | Ok er ->
-              let pre_hex = String.sub (Content_digest.to_hex er.preimage_digest) 0 10 in
-              let post_hex = String.sub (Content_digest.to_hex er.postimage_digest) 0 10 in
-              {
-                ok = true;
-                summary =
-                  Printf.sprintf "edit %s (+%d/-%d · receipt %s)" path
-                    er.lines_added er.lines_removed er.receipt_id;
-                detail =
-                  Printf.sprintf "  pre=%s → post=%s · /undo ready" pre_hex post_hex;
-                output_for_model =
-                  Printf.sprintf
-                    "Edit applied to %s (+%d/-%d lines). Receipt: %s. Preimage: %s, Postimage: %s."
-                    path er.lines_added er.lines_removed er.receipt_id pre_hex post_hex;
-                card_kind = `Edit;
-                target_rel_path = Some path;
-              }))
-  | "run_command" -> (
-      let cmd = Option.value ~default:"" (extract_json_string "command" arguments_json) in
-      let effective_rules =
-        if explicitly_approved then
-          match Shell_policy.parse cmd with
-          | Simple_argv argv -> { Shell_policy.argv_prefix = argv } :: allow_rules
-          | Unsafe_shell _ -> allow_rules
-        else allow_rules
-      in
-      match
-        Workspace_tools.run_command ctx ~allow_rules:effective_rules ~command:cmd
-          ~timeout_ms:30000 ~inline_limit_bytes:8192 ~max_output_bytes:65536
-      with
-      | Ok cr ->
-          let combined =
-            (if cr.inline_stdout <> "" then cr.inline_stdout else "")
-            ^ (if cr.inline_stderr <> "" then "\n[stderr]\n" ^ cr.inline_stderr else "")
-          in
-          let spill_note =
-            match cr.spilled_cas with
-            | Some d ->
-                Printf.sprintf " · cas=%s"
-                  (String.sub (Content_digest.to_hex d) 0 10)
-            | None -> ""
-          in
-          {
-            ok = cr.exit_code = 0 && not cr.timed_out;
-            summary =
-              Printf.sprintf "run %s (exit=%d%s)" (truncate_str 36 cmd) cr.exit_code
-                (if cr.timed_out then ", timed out" else "");
-            detail =
-              Printf.sprintf "  cleanup_observed=%b%s" cr.cleanup_observed spill_note;
-            output_for_model =
-              Printf.sprintf "exit_code=%d timed_out=%b cleanup_observed=%b\n%s"
-                cr.exit_code cr.timed_out cr.cleanup_observed combined;
-            card_kind = `Shell;
-            target_rel_path = None;
-          }
-      | Error (Approval_required _ as e) when explicitly_approved -> (
-          (* User explicitly approved a compound shell command once *)
-          match
-            Laccolith_sys.Proc.run ~cwd:ctx.workspace_root
-              ~argv:[| "/bin/sh"; "-c"; cmd |]
-              ~timeout_ms:30000 ~max_output_bytes:65536
-          with
-          | Ok pr ->
-              let out_clean = Laccolith_store.redact_secrets pr.stdout in
-              let err_clean = Laccolith_store.redact_secrets pr.stderr in
-              let combined =
-                (if out_clean <> "" then out_clean else "")
-                ^ (if err_clean <> "" then "\n[stderr]\n" ^ err_clean else "")
-              in
-              {
-                ok = pr.exit_code = 0 && not pr.timed_out;
-                summary =
-                  Printf.sprintf "run %s (exit=%d, shell)" (truncate_str 32 cmd)
-                    pr.exit_code;
-                detail = Printf.sprintf "  cleanup_observed=%b" pr.cleanup_observed;
-                output_for_model =
-                  Printf.sprintf "exit_code=%d timed_out=%b cleanup_observed=%b\n%s"
-                    pr.exit_code pr.timed_out pr.cleanup_observed
-                    (truncate_str 8192 combined);
-                card_kind = `Shell;
-                target_rel_path = None;
-              }
-          | Error se ->
-              let msg = Laccolith_sys.error_to_string se in
-              {
-                ok = false;
-                summary = Printf.sprintf "run %s (error)" (truncate_str 36 cmd);
-                detail = "  " ^ msg;
-                output_for_model =
-                  Printf.sprintf "Command failed (%s): %s" (tool_error_to_string e) msg;
-                card_kind = `Shell;
-                target_rel_path = None;
-              })
-      | Error e ->
-          let msg = tool_error_to_string e in
-          {
-            ok = false;
-            summary = Printf.sprintf "run %s (blocked)" (truncate_str 36 cmd);
-            detail = "  " ^ msg;
-            output_for_model = "Command blocked: " ^ msg;
-            card_kind = `Shell;
-            target_rel_path = None;
-          })
-  | other ->
-      {
-        ok = false;
-        summary = "unknown tool: " ^ other;
-        detail = "  not registered in host tool dispatch";
-        output_for_model = "Unknown tool: " ^ other;
-        card_kind = `Shell;
-        target_rel_path = None;
-      }
+let prepare (ctx : Tools.host_ctx) ~name ~arguments_json =
+  let* call = decode ~name arguments_json in
+  let checked_path path =
+    let rel = Rel_path.to_string path in
+    if Laccolith_index.protected_path rel then Error "invalid or protected path" else Ok rel in
+  let hex s = Content_digest.to_hex (Content_digest.of_string s) in
+  let lines prefix text = List.map (fun line -> prefix ^ line) (String.split_on_char '\n' text) in
+  let plan ~title ~preview ~preimage ~postimage ~repeat install =
+    let generation = ctx.generation and issued = Unix.gettimeofday () and used = ref false in
+    let digest = hex (String.concat "\000" ["approval-v1"; Id.to_string ctx.workspace_id;
+      ctx.session_id; name; arguments_json; preimage; postimage; string_of_int generation;
+      Laccolith_store.fresh_id ctx.store ~prefix:"grant"]) in
+    let apply ?operation_id () =
+      let now = Unix.gettimeofday () in
+      if !used || now < issued || now -. issued > 300. || ctx.generation <> generation then
+        refused `Edit "approval expired or already consumed"
+      else (used := true; install operation_id) in
+    let lines = title :: preview @ ["basis " ^ preimage; "result " ^ postimage] in
+    Ok {digest; preimage; postimage; title; lines; repeat; apply} in
+  match call with
+  | Write (Edit_file {path; old_text; new_text}) ->
+      let* path = checked_path path in
+      let* r = read ctx path (512 * 1024) in
+      let patch = Edit_patch.Search_replace {old_text;new_text;expected_occurrences=1} in
+      let* resolved = Edit_patch.apply ~snapshot:r.content ~patch |> Result.map_error Edit_patch.error_to_string in
+      let lease = Tools.lease_from_read ctx r.cap in
+      plan ~title:(name ^ " · " ^ path) ~preview:(lines "- " old_text @ lines "+ " new_text)
+        ~preimage:(Content_digest.to_hex resolved.preimage_digest)
+        ~postimage:(Content_digest.to_hex resolved.postimage_digest) ~repeat:(Further_edits path)
+        (fun operation_id -> Tools.edit_file ?operation_id ctx ~lease ~patch |> edit_outcome path "edit")
+  | Write (Create_file {path; content}) ->
+      let* path = checked_path path in
+      plan ~title:(name ^ " · " ^ path) ~preview:(lines "+ " content)
+        ~preimage:"none" ~postimage:(hex content) ~repeat:(Further_edits path)
+        (fun operation_id -> Tools.create_file ?operation_id ctx ~rel_path:path ~content |> edit_outcome path "create")
+  | Write (Delete_file rel) ->
+      let* path = checked_path rel in
+      let* r = read ctx path (512 * 1024) in
+      plan ~title:(name ^ " · " ^ path) ~preview:(lines "- " r.content)
+        ~preimage:(hex r.content) ~postimage:"absent" ~repeat:(Invalidate_paths [path])
+        (fun operation_id -> match Tools.delete_file ?operation_id ~expected:r.content ctx ~rel_path:path with
+          | Error e -> refused ~path `Edit ("delete_file failed: " ^ tool_error_to_string e)
+          | Ok pre -> outcome ~path `Edit ("delete " ^ path) "  private recovery image pinned"
+              (Printf.sprintf "Deleted %s (preimage digest %s)." path (short pre)))
+  | Write (Move_file {src; dst}) ->
+      let* src = checked_path src in
+      let* dst = checked_path dst in
+      let* r = read ctx src (512 * 1024) in
+      let digest = hex r.content in
+      plan ~title:(name ^ " · " ^ src ^ " → " ^ dst) ~preview:["- " ^ src; "+ " ^ dst]
+        ~preimage:digest ~postimage:digest ~repeat:(Invalidate_paths [src;dst])
+        (fun operation_id -> match Tools.move_file ?operation_id ~expected:r.content ctx ~src_rel:src ~dst_rel:dst with
+          | Error e -> refused ~path:src `Edit ("move_file failed: " ^ tool_error_to_string e)
+          | Ok pre -> outcome ~path:src `Edit ("move " ^ src ^ " → " ^ dst) "  atomic no-replace rename · private recovery image pinned"
+              (Printf.sprintf "Moved %s to %s (digest %s)." src dst (short pre)))
+  | Write (Edit_files_transaction encoded) ->
+      let* edits = parse_transaction_edits encoded in
+      let* prepared = prepare_transaction ctx edits in
+      let* edits,_,pre,post,preview = transaction_summary prepared in
+      let paths = List.map (fun (e : transaction_edit) -> e.path) edits in
+      plan ~title:(Printf.sprintf "edit_files_transaction · %d paths" (List.length edits))
+        ~preview ~preimage:pre ~postimage:post ~repeat:(Invalidate_paths paths)
+        (fun operation_id ->
+          let tx_edits = List.map (fun (_,_,patch,_,lease) -> {Tools.lease;patch}) prepared in
+          match Tools.edit_files_transaction ?operation_id ctx tx_edits with
+          | Error error -> refused `Edit (transaction_error_to_string error)
+          | Ok result ->
+              let summary = Printf.sprintf "Committed transaction %s (%d files)" result.tx_id (List.length result.receipts) in
+              outcome ~ok:true `Edit summary
+                ("  durable ordered manifest · private recovery images pinned · paths=" ^ String.concat ", " paths)
+                (summary ^ ". " ^ String.concat " " (List.map (fun (r : Tools.edit_result) ->
+                  Printf.sprintf "%s receipt=%s" r.receipt_id (short r.postimage_digest)) result.receipts)))
+  | Run_command {command; mode} ->
+      let* argv, repeat, preview = command_plan mode command in
+      let title = name ^ " · " ^ Tool_registry.mode_name mode in
+      plan ~title ~preview ~preimage:"none" ~postimage:"process" ~repeat
+        (fun operation_id -> run ?operation_id ctx mode command argv)
+  | Read _ -> Error "unknown approval operation"

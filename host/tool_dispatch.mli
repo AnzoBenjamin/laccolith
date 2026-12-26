@@ -1,8 +1,3 @@
-type risk_class =
-  | Read_only
-  | Write_workspace
-  | Process_exec
-
 type dispatch_outcome = {
   ok : bool;
   summary : string;
@@ -12,15 +7,24 @@ type dispatch_outcome = {
   target_rel_path : string option;
 }
 
-val classify_risk : string -> risk_class
+val classify_risk : string -> Laccolith_core.State_machine.risk_class
 val extract_json_string : string -> string -> string option
-val preview_for_approval : name:string -> arguments_json:string -> string * string list
-val suggested_allow_rule : name:string -> arguments_json:string -> Laccolith_core.Shell_policy.allow_rule option
+val execute_read : Workspace_tools.host_ctx -> name:string -> arguments_json:string -> dispatch_outcome
 
-val execute :
-  ?explicitly_approved:bool ->
-  Workspace_tools.host_ctx ->
-  allow_rules:Laccolith_core.Shell_policy.allow_rule list ->
-  name:string ->
-  arguments_json:string ->
-  dispatch_outcome
+type mode = Laccolith_core.Tool_registry.mode = Pipe | Pty
+type repeat_policy = Further_edits of string | Exact_argv of mode * string list
+                   | Invalidate_paths of string list | Once
+
+type proposal = private {
+  digest : string;
+  preimage : string;
+  postimage : string;
+  title : string;
+  lines : string list;
+  repeat : repeat_policy;
+  apply : ?operation_id:string -> unit -> dispatch_outcome;
+}
+
+(** A one-use proposal. The host must obtain authority before calling [apply]. *)
+val prepare : Workspace_tools.host_ctx -> name:string -> arguments_json:string ->
+  (proposal, string) result

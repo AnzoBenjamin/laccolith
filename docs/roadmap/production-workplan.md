@@ -11,6 +11,29 @@ local BYOK provider calls, Tier 1 Linux/macOS support (Windows via WSL2 first,
 native Windows promoted after its dedicated qualification spike), and no public
 SDK in the first release.
 
+See the [implementation audit](implementation-audit.md) for current gate status.
+Phase 4 has no defined deliverables. The numbering resumes at Phase 5.
+
+## Delivery dependencies and acceptance
+
+Use the following order when closing gaps across phases. A later implementation
+can provide a test fixture for an earlier gate without satisfying that gate.
+
+| Before enabling | Required foundation | Acceptance exercise |
+|---|---|---|
+| Workspace tools and provider context | Pinned workspace identity, trusted user configuration and disclosure policy | Open two roots with the same basename, swap a parent directory and plant a journal in a clone. No trust, files or sessions cross roots. |
+| Live tool loops | Versioned reducer, host admission and durable attempt IDs | Run a mixed batch with a denied write and delayed read. Deliver a late duplicate completion. Exactly one result per call reaches the next step. |
+| Resume, fork and undo | Durable settlements, private recovery data and conflict detection | Kill at each admission, OS effect and settlement boundary. Replay emits no effects. Resume identifies every uncertain attempt. |
+| Project checks and publication | Isolated staging, command supervision and guarded mutation | Change the test selection, candidate or base after review. Invalidate the comparison or require fresh approval before writing. |
+| Further routes, agents and extensions | Shared budgets, cancellation, credential isolation and host grants | Exhaust a parent budget, revoke a grant and interrupt a child. Descendants cannot dispatch another request or retain broader rights. |
+
+For each gate retain the source revision and working-tree digest, platform,
+toolchain and fixture versions, invocation, expected and observed outcomes,
+redacted receipt references and unresolved cases. Include a positive run, a
+planted negative and a missing dependency or capability. An unavailable
+dependency can demonstrate correct refusal while leaving that platform or
+adapter unqualified. Keep live service tests separate from deterministic CI.
+
 ## Production definition
 
 Laccolith reaches its **dogfoodable core** at Milestone 1 and its **full
@@ -19,9 +42,9 @@ production release** when all milestones pass their gates:
 - A new user can install the binary, configure a provider in user-global
   config, trust a workspace, run a multi-step task, inspect/undo diffs, and
   resume an interrupted session.
-- Untrusted repository `laccolith.toml` files cannot redirect `base_url`, bind
-  user credential references, or execute CLI bridges/hooks without explicit
-  digest-pinned approval.
+- Repository `laccolith.toml` files cannot redirect `base_url`, bind user
+  credentials, or enable CLI bridges/hooks. Workspace trust does not grant
+  provider configuration authority.
 - The CLI never presents a model assertion, tool stdout, stale artifact, or
   incomplete run as verified evidence.
 - A stale, revoked, symlink/FIFO, or cooperating-writer edit race produces zero
@@ -68,7 +91,7 @@ evidence logic.
 
 ---
 
-## Milestone 1 — Dogfoodable Core CLI (Phases 0–4)
+## Milestone 1 — Dogfoodable Core CLI (Phases 0–3)
 
 Goal: Use Laccolith daily to develop Laccolith itself on Linux and macOS (and
 WSL2). Every core safety, recovery, and BYOK economic invariant is proven here.
@@ -87,9 +110,22 @@ WSL2). Every core safety, recovery, and BYOK economic invariant is proven here.
   - Raw-mode VT terminal I/O, resize (`SIGWINCH`), bracketed paste, and
     synchronized output (`\x1b[?2026h`)
 - Set up CI, formatting, reproducible lock policy, and clean-checkout builds.
+- Pin OCaml, Dune, Zig and native library sources. Record the link map,
+  runtime dependencies, library versions and C ABI compatibility in each
+  platform build. Exercise a missing library and an incompatible ABI.
+- Test cancellation while the server sends no bytes, on partial frames,
+  while a process floods both pipes and after it closes them. A wall-clock
+  deadline covers spawn through cleanup. Track group cleanup separately
+  from leader exit. Restore terminal state after errors and interrupts.
 
 **Gate M1.0:** Clean checkout builds a single binary on Linux and macOS; all
 five `laccolith-sys` probes pass with cancellation and fault cases.
+
+**Current status (2026-12-26):** fresh Linux dev/release builds, native curl
+and SQLite linkage checks, an intentionally missing-lib loader refusal and
+before/after working-tree SHA-256 evidence are exercised locally. The C/Zig
+ABI mismatch now fails at startup. macOS runtime and remote Linux/macOS CI
+artifacts have not been run, so M1.0 is not closed.
 
 ### Phase 1 — Pure core, state machine & evidence reducer
 
@@ -107,6 +143,14 @@ five `laccolith-sys` probes pass with cancellation and fault cases.
 - Implement the pure canonical evidence reducer (unverified, observed,
   validated, reviewed, verified, incomplete, blocked, unavailable, cancelled,
   uncertain) with property tests and an independent decision table.
+- Keep claim purpose, evidence level, verdict and terminal status separate.
+  Require a matching scope, postimage, applicable producer and complete
+  obligations. A reviewed change may still fail its tests. Exercise a passing
+  receipt for a different claim and conflicting receipts in both orders.
+- Reject unknown mandatory event versions and illegal transitions before
+  dispatch. Check duplicate call IDs, expired approvals, out-of-order
+  results, cancellation during approval and settlement after cancellation.
+  Replay a snapshot plus its tail and compare against a full event fold.
 
 **Gate M1.1:** Pure unit/property tests prove reducer invariants, serialization
 round trips, edit patch resolution, and shell AST rejection of injection cases.
@@ -129,6 +173,45 @@ round trips, edit patch resolution, and shell AST rejection of injection cases.
   cooperative lock, pre-write digest check, atomic rename, exact
   preimage/postimage receipts).
 
+#### Authority and recovery prerequisites
+
+- Open the root before loading session state. Bind trust to the user, root
+  identity and approved configuration digest. Provide inspect, grant and
+  revoke operations. A replacement root, changed configuration or deleted
+  grant invalidates pending approvals. Keep trusted state outside the clone
+  in private user storage. Refuse unsafe state roots and avoid temporary
+  fallback databases. Treat imported journals and repository instructions
+  as untrusted input.
+- Resolve the entire proposed effect before prompting. Bind a single-use
+  host grant to the run, workspace, operation, exact target set, basis,
+  proposed bytes or argv, policy version and expiry. Headless users can
+  review and explicitly authorize the recorded intent. Missing approval
+  exits with code 3. A changed target or argument needs fresh review.
+  `Always` is a scoped, revocable decision in the live session, not a second
+  execution path. Test expiry, `/revoke`, route/model switches, trust regrant,
+  external file changes and exact argv/mode matching. Do not restore authority
+  from an audit row or inherit it in a fork.
+- Use the pinned directory for creation of parents, listing, search and
+  attachment reads as well as mutation. Check reserved paths, hardlinks,
+  directory swaps and no-replace destinations. Test a concurrent writer and
+  interrupted move. Require a no-replace rename and refuse unsupported or
+  cross-device moves before changing either target.
+- Restrict process environments, inherited descriptors, executable resolution
+  and working directories. A simple argv can still invoke an interpreter,
+  plugin or repository script. Scope repeat decisions to reviewed semantics.
+  Separate `ask_user` answers from grants. For `web_fetch`, restrict schemes
+  and destinations, validate resolved peers and redirects, bound decompressed
+  bytes and time, and never attach provider credentials.
+- Commit intent before the external effect. Settle the outcome, receipts,
+  budget change and journal position together in SQLite. SQLite cannot roll
+  back a filesystem write or network call. On restart reconcile outstanding
+  IDs against observed state or mark them uncertain. Test two simultaneous
+  resumers, full disk, interrupted migration and missing CAS objects.
+- Separate exact private undo bytes from redacted logs and prompt artifacts.
+  Check integrity and availability before admitting a reversible write.
+  Pin data needed for active attempts and retained checkpoints during
+  collection. Expose retention, deletion and redacted export controls.
+
 **Gate M1.2:** Headless run streams responses, edits files safely, spills large
 command outputs to CAS, cancels and cleans up child process groups, and resumes
 cleanly after a mid-turn kill without duplicating settled effects.
@@ -146,10 +229,40 @@ cleanly after a mid-turn kill without duplicating settled effects.
   - Approval prompts, mid-run `Esc` interrupt/steering, `/undo`, `/rewind`,
     `/fork`, `!cmd` shell escape, `@file` completion, image paste, stdin piping
 - Define and enforce stable headless JSON exit codes (`0`–`6`).
+- Drive the TUI, JSON and replay from one command interpreter. Replay
+  suppresses dispatch, inspect is read-only and reexecute needs a new
+  admission. A fork inherits history without inheriting live approvals.
+  Undo preflights the affected paths, including absence, moves and deletes.
+  Rewind only changes transcript projection. Preserve the original journal
+  and record compensating changes separately.
+- Test the same script under a real narrow and wide PTY and in JSON mode.
+  Compare ordered durable events, receipts and the single terminal outcome.
+  Cover success (0), runtime error (1), bad configuration (2), approval
+  required (3), failed verification (4), settled cancellation (5) and
+  unresolved external effect (6). An exhausted step budget cannot succeed.
+  Keep diagnostics off JSON stdout and escape untrusted terminal controls
+  in tool output, model replies, file names and replayed content.
+- Enforce input, attachment and output reserves before sending context.
+  Retain the latest request and complete protocol groups during compaction.
+  If mandatory input alone exceeds the budget, fail before dispatch. Test
+  an instruction change during resume and disclose the resulting prefix
+  change. Mark missing usage and price signals as unknown.
+- Map each palette entry, shortcut and headless operation to a host command
+  and capability check. Exercise each advertised action through its public
+  entry point. Show an unavailable reason for later features. Keep a local
+  plan or review distinct from the specialized agent roles in Phase 8.
+  Never send an unrecognized slash command or a denied shell escape as
+  ordinary prompt text.
 
 **Gate M1.3 (Dogfood Gate):** Laccolith can be used daily on its own repository
 in both TUI and headless modes, with prompt-cache hits verified in usage
 receipts, `/undo` conflict detection working, and full TUI/headless parity.
+
+**Current status (2026-12-26):** a local same-script read-tool fixture compares
+ordered journal kinds and outcomes through headless JSON and a narrow PTY; a
+second fixture runs narrow and wide PTYs. Usage and reported cache counters are
+persisted. No live provider cache hit has been observed and this is not a
+multi-platform daily-driver qualification; M1.3 remains open.
 
 ---
 
@@ -165,10 +278,33 @@ receipts, `/undo` conflict detection working, and full TUI/headless parity.
   evidence-reducer decisions into both TUI evidence views and headless JSON.
 - Implement OS sandboxing adapters (Linux Landlock/`bwrap`, macOS Seatbelt)
   with fail-closed `unavailable` reporting when absent.
+- Materialize immutable input manifests in separate check environments
+  with private writable scratch space. Include dirty files, untracked
+  inputs, file modes, tool identity, dependency locks, test selection and
+  exclusion policy. Compare only declared changes under the same oracle,
+  environment policy, limits and case set. A removed test, changed checker
+  or unknown coverage makes comparison inconclusive. Recheck both bases
+  before presenting a current result.
+- Probe each requested sandbox permission with real allowed and denied
+  operations. Read-only access to the host home still exposes credentials.
+  Test an out-of-scope read, write, network connection and child process.
+  Refuse execution when a required restriction cannot be enforced.
+- Bind publication to the full reviewed patch, target preimages, base
+  revision and worktree ownership. Include staged, unstaged, binary and
+  untracked changes. Require access to every hunk before approval and
+  reject truncated patches. Preserve the worktree on
+  conflict, new commits, unexpected ignored files or uncertain cleanup.
+  Keep discard separate from publication and test dirty-base preservation.
 
 **Gate M2.1:** A real test/compiler run produces an admissible receipt; a
 planted stale artifact or skipped input blocks the claim; missing sandbox or
 tool reports `unavailable`.
+
+**Current status (2026-12-26):** Linux local evidence includes content/mode
+manifests, dependency-lock changes, source immutability, stale candidates,
+changed checker/test selection, positive/negative sandbox probes and explicit
+unavailable results. Full transitive host dependency/toolchain identity and
+macOS Seatbelt probes are not established; M2.1 remains open.
 
 ### Phase 6 — Complete BYOK provider suite & setup wizard
 
@@ -180,10 +316,32 @@ tool reports `unavailable`.
   compatibility** (with explicit feature-loss report), **OpenRouter Responses**,
   **LM Studio native**, **vLLM/Ollama**, and supervised **CLI bridges**.
 - Add multi-file transaction preflight, commit, rollback, and recovery.
+- Apply the [provider qualification matrix](provider-and-setup-plan.md#route-qualification-matrix)
+  to the two Milestone 1 routes as well as every additional route.
+- Journal the ordered manifest of operations, old and new identities,
+  private recovery references and approval before the first write. Use
+  separate per-path outcomes and a durable transaction settlement. Direct
+  multi-file writes have intermediate visible states. Use isolation when
+  the task cannot tolerate them. Roll back only matching postimages and
+  preserve external changes for reconciliation.
 
 **Gate M2.2:** Every route passes complete, malformed, truncated, disconnect,
 cancellation, retry, usage, and redaction fixtures; clean-machine setup works
-without exposing keys.
+without exposing keys. A real multi-file edit survives a kill before and
+after each write and during rollback. Stale preflight writes nothing, a
+conflicting rollback reports affected paths, and repeated recovery neither
+duplicates settled edits nor overwrites unrelated work.
+
+**Current status (2026-12-26):** local Linux fixtures now exercise four native
+dialects, the custom route setup, selected-model limits and request bodies,
+non-retry after HTTP 429, model-facing multi-file approval, ordered journal
+manifests, rollback, crash recovery and conflict refusal. The complete route
+table above is not implemented: Bedrock, Vertex identity/signing, native LM
+Studio and supervised CLI bridges are unavailable; Azure, OpenRouter and
+Anthropic compatibility have narrower coverage than their full contracts.
+Thus M2.2 remains open until each supported route has its own complete
+qualification evidence and clean-machine setup is exercised on each claimed
+platform.
 
 ---
 
@@ -196,6 +354,9 @@ without exposing keys.
   resolution with unresolved closure, symbol/call graphs, and freshness reports.
 - Add optional trusted language-server / `compiler-libs` producers behind
   explicit producer receipts.
+- Exercise watcher overflow, branch switches, changed ignore rules, renames,
+  deleted files and missing language servers. Mark invalid generations stale
+  until rescanned. Compare incremental results against a fresh full build.
 
 **Gate M3.1:** Repeated queries over unchanged generations match; edits
 invalidate affected generations; partial coverage is surfaced and never grants
@@ -208,6 +369,9 @@ mutation authority.
 - Implement authenticated subagents with captured role hashes, bounded child
   context, separate budgets, parent-owned cancellation, typed reports, and no
   authority minting.
+- Bound fan-out, depth and total spend across descendants. Test forged,
+  duplicated and late reports, competing edits, parent death and budget
+  return. A child cannot approve its own changes or inherit user credentials.
 
 **Gate M3.2:** Child crash/cancellation leaves parent state intact; subagents
 cannot escalate capabilities or convert prose into receipts.
@@ -220,6 +384,9 @@ cannot escalate capabilities or convert prose into receipts.
 - Implement the post-turn extraction outbox with deduplication, poison-job
   quarantine, redaction, and explicit promotion. Memory never grants execution
   or verification authority.
+- Test deletion while extraction is queued and after a session fork or
+  restore. Prevent forgotten records from reappearing through indexes,
+  cached summaries or retries. Show retained audit metadata and its expiry.
 
 **Gate M3.3:** Stale, injected, or contradicted memory is detected and cannot
 satisfy current verification obligations.
@@ -237,6 +404,11 @@ satisfy current verification obligations.
   polyglot compiler/oracle profiles (Rust, Python, C, Go, JVM, HDL). Each earns
   planned → scaffolding → working → accepted → shipped independently.
 
+**Gate M4.1:** For each claimed profile, replay a passing case and a planted
+counterexample with pinned inputs and tool identity. A changed witness,
+unsupported tool version, timeout, skipped dependency or inconclusive solver
+result cannot satisfy the claim. Preserve every attempt of a flaky check.
+
 ### Phase 11 — Hooks, skills, MCP, browser & plugins
 
 - Implement reviewed Markdown/TOML hooks, skills, and user agent definitions
@@ -248,6 +420,12 @@ satisfy current verification obligations.
 - Implement supervised process extensions first, then qualified WASM modules
   only after runtime/resource/ABI controls pass. Reserve `Dynlink` strictly for
   trusted in-process OCaml modules.
+
+**Gate M4.2:** Exercise each integration with a scoped grant, a revoked grant
+and a missing runtime. Changed tool schemas, helper binaries or remote
+identities require review. Test injected tool results, recursive hooks,
+oversized messages, browser redirects, leaked child handles and cancellation.
+Verify that disabling an extension leaves core sessions usable.
 
 ### Phase 12 — Platform parity, security & release qualification
 
@@ -262,6 +440,12 @@ satisfy current verification obligations.
   leakage), reproducible release binaries, checksums, signatures, SBOM, and
   clean-machine smoke/upgrade/rollback receipts.
 
+**Gate M4.3:** Rebuild from pinned sources on each claimed platform, compare
+artifacts, exercise upgrade and rollback against retained sessions and verify
+the published package from a clean account. Define performance thresholds and
+the evaluation corpus before collecting release results. Report unsupported
+platforms separately. WSL2 results cannot qualify native Windows.
+
 ---
 
 ## Cross-cutting engineering rules
@@ -269,8 +453,10 @@ satisfy current verification obligations.
 - **Testing:** Pure unit/property tests, SQLite/provider/FS/process integration
   tests, fault injection (crash points, disconnects, stale bases), PTY TUI
   tests, and paired end-to-end benchmarks.
-- **Zero hidden telemetry:** Local structured logs and receipts only; nothing
-  leaves the machine unless explicitly exported by the user.
+- **Zero hidden telemetry:** Keep diagnostics and receipts local by default.
+  Account for outbound context sent to the chosen provider, separately
+  admitted remote tools and explicit user exports. Disclose each destination,
+  scope and retention policy before the relevant transfer.
 - **Honest stop conditions:** Pause any feature family if host enforcement
   cannot be demonstrated on a claimed platform, stale/revoked authority can
   write, recovery cannot distinguish settled from uncertain effects, or live,

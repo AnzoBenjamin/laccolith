@@ -1,5 +1,6 @@
 type unsafe_reason =
   | Empty_command
+  | Invalid_control_character
   | Unclosed_quote
   | Compound_operator of string
   | Command_substitution
@@ -11,15 +12,8 @@ type parsed =
   | Simple_argv of string list
   | Unsafe_shell of unsafe_reason
 
-type allow_rule = {
-  argv_prefix : string list;
-}
-
-type decision =
-  | Auto_allowed of { argv : string list; matched_rule : allow_rule }
-  | Requires_approval of string
-
 let unsafe_reason_to_string = function
+  | Invalid_control_character -> "invalid_control_character"
   | Empty_command -> "empty_command"
   | Unclosed_quote -> "unclosed_quote"
   | Compound_operator op -> Printf.sprintf "compound_operator(%s)" op
@@ -128,26 +122,20 @@ let parse cmd =
           Buffer.add_char buf c;
           read_double_quote (i + 1)
   in
-  loop 0
+  if String.exists
+       (fun c -> (Char.code c < 32 && c <> '\t' && c <> '\n') || c = '\127') cmd
+  then Unsafe_shell Invalid_control_character
+  else loop 0
 
-let rec prefix_matches prefix argv =
-  match (prefix, argv) with
-  | [], _ -> true
-  | p :: ps, a :: as_ -> String.equal p a && prefix_matches ps as_
-  | _ :: _, [] -> false
-
-let evaluate ~allow_rules ~command =
+(* Repeat approvals compare the entire parsed vector. They must not turn
+   a reviewed command into an argv-prefix grant, an interpreter, or a wrapper
+   for arbitrary shell text. Build/test tools may run changing project code;
+   the prompt explicitly calls this out. *)
+let repeatable_argv command =
   match parse command with
-  | Unsafe_shell reason ->
-      Requires_approval
-        (Printf.sprintf "shell_syntax_blocked:%s"
-           (unsafe_reason_to_string reason))
-  | Simple_argv argv -> (
-      match
-        List.find_opt
-          (fun rule ->
-            rule.argv_prefix <> [] && prefix_matches rule.argv_prefix argv)
-          allow_rules
-      with
-      | Some matched_rule -> Auto_allowed { argv; matched_rule }
-      | None -> Requires_approval "no_matching_allow_rule")
+  | Simple_argv (("echo" | "printf" | "pwd" | "ls" | "cat" | "rg" | "grep" | "wc" | "head" | "tail") :: _ as argv)
+  | Simple_argv ("git" :: ("status" | "diff" | "log" | "show" | "ls-files") :: _ as argv)
+  | Simple_argv ("dune" :: ("build" | "test" | "runtest") :: _ as argv)
+  | Simple_argv ("cargo" :: ("build" | "test" | "check") :: _ as argv)
+  | Simple_argv (("npm" | "pnpm" | "yarn") :: ("test" | "build") :: _ as argv) -> Some argv
+  | Simple_argv _ | Unsafe_shell _ -> None

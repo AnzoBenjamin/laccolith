@@ -9,6 +9,15 @@
 #include <curl/curl.h>
 #include <sqlite3.h>
 #include <stdlib.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#ifdef __APPLE__
+#include <util.h>
+#else
+#include <pty.h>
+#endif
+#include <sys/file.h>
+#include <unistd.h>
 #include <string.h>
 
 #include "laccolith_sys.h"
@@ -17,7 +26,9 @@
 
 CAMLprim value caml_laccolith_sys_abi_version(value v_unit) {
     CAMLparam1(v_unit);
-    CAMLreturn(Val_int((int)laccolith_sys_abi_version()));
+    uint32_t version = laccolith_sys_abi_version();
+    if (version != LACCOLITH_SYS_ABI_VERSION) caml_failwith("laccolith-sys ABI mismatch");
+    CAMLreturn(Val_int((int)version));
 }
 
 CAMLprim value caml_laccolith_sys_capabilities(value v_unit) {
@@ -25,6 +36,7 @@ CAMLprim value caml_laccolith_sys_capabilities(value v_unit) {
     CAMLlocal1(v_res);
     laccolith_sys_caps_t caps;
     laccolith_sys_capabilities(&caps);
+    if (caps.abi_version != LACCOLITH_SYS_ABI_VERSION) caml_failwith("laccolith-sys capability ABI mismatch");
 
     v_res = caml_alloc_tuple(7);
     Store_field(v_res, 0, Val_int((int)caps.abi_version));
@@ -62,12 +74,14 @@ CAMLprim value caml_laccolith_sys_read_file_nofollow(value v_dirfd, value v_rel_
     uint8_t *buf = NULL;
     size_t len = 0;
 
-    int32_t rc = laccolith_sys_read_file_nofollow(
+    uint32_t mode = 0;
+    int32_t rc = laccolith_sys_read_file_mode_nofollow_v2(
         (int32_t)Int_val(v_dirfd),
         String_val(v_rel_path),
         (size_t)Long_val(v_max_bytes),
         &buf,
-        &len
+        &len,
+        &mode
     );
 
     if (rc == LACCOLITH_OK) {
@@ -80,9 +94,10 @@ CAMLprim value caml_laccolith_sys_read_file_nofollow(value v_dirfd, value v_rel_
         v_data = caml_alloc_string(0);
     }
 
-    v_pair = caml_alloc_tuple(2);
+    v_pair = caml_alloc_tuple(3);
     Store_field(v_pair, 0, Val_int((int)rc));
     Store_field(v_pair, 1, v_data);
+    Store_field(v_pair, 2, Val_int(mode));
     CAMLreturn(v_pair);
 }
 
@@ -98,12 +113,74 @@ CAMLprim value caml_laccolith_sys_write_atomic_nofollow(value v_dirfd, value v_r
     CAMLreturn(Val_int((int)rc));
 }
 
+CAMLprim value caml_laccolith_sys_create_atomic_nofollow(value v_dirfd, value v_rel_path, value v_data) {
+    CAMLparam3(v_dirfd, v_rel_path, v_data);
+    size_t len = caml_string_length(v_data);
+    int32_t rc = laccolith_sys_create_atomic_nofollow(
+        (int32_t)Int_val(v_dirfd),
+        String_val(v_rel_path),
+        (const uint8_t *)String_val(v_data),
+        len
+    );
+    CAMLreturn(Val_int((int)rc));
+}
+
+CAMLprim value caml_laccolith_sys_create_atomic_mode(value dirfd, value path, value data, value mode) {
+    CAMLparam4(dirfd, path, data, mode);
+    int32_t rc = laccolith_sys_create_atomic_mode_nofollow_v2(
+        Int_val(dirfd), String_val(path), (const uint8_t *)String_val(data),
+        caml_string_length(data), Int_val(mode));
+    CAMLreturn(Val_int(rc));
+}
+
+CAMLprim value caml_laccolith_sys_move_nofollow(value dirfd, value src, value dst) {
+    return Val_int(laccolith_sys_move_nofollow_v2(Int_val(dirfd), String_val(src), String_val(dst)));
+}
+
+CAMLprim value caml_laccolith_sys_unlink_nofollow(value dirfd, value path) {
+    return Val_int(laccolith_sys_unlink_nofollow(Int_val(dirfd), String_val(path)));
+}
+
+/* Use a new open file description for each attempt. A dup would share the
+   lock with another caller using the same workspace handle. */
+CAMLprim value caml_laccolith_sys_try_lock(value dirfd) {
+    int fd = openat(Int_val(dirfd), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return Val_int(-1);
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return Val_int(-1);
+    }
+    return Val_int(fd);
+}
+
 /* --- Process-Group Supervision --- */
+int laccolith_openpty(int fds[2]) {
+    return openpty(&fds[0], &fds[1], NULL, NULL, NULL);
+}
+int laccolith_child_stdio(int out, int err, int pty, int retained_lock_fd) {
+    int in = pty ? out : open("/dev/null", O_RDONLY);
+    if (in < 0 || (pty && ioctl(in, TIOCSCTTY, 0) < 0)) return -1;
+    if (dup2(in, 0) < 0 || dup2(out, 1) < 0 || dup2(pty ? out : err, 2) < 0) return -1;
+    /* Keep the same open file description until the trusted installer exits,
+       even if its parent dies first. All ordinary child calls pass -1. */
+    int first = 3;
+    if (retained_lock_fd >= 0) {
+        if (retained_lock_fd < 3 || dup2(retained_lock_fd, 3) < 0 || fcntl(3, F_SETFD, 0) < 0) return -1;
+        first = 4;
+    }
+#ifdef __APPLE__
+    for (int fd = getdtablesize() - 1; fd >= first; --fd) close(fd);
+#else
+    closefrom(first);
+#endif
+    return 0;
+}
+
 
 CAMLprim value caml_laccolith_sys_run_process(
-    value v_cwd, value v_argv, value v_timeout_ms, value v_max_bytes
+    value v_cwd, value v_argv, value v_timeout_ms, value v_max_bytes, value v_options
 ) {
-    CAMLparam4(v_cwd, v_argv, v_timeout_ms, v_max_bytes);
+    CAMLparam5(v_cwd, v_argv, v_timeout_ms, v_max_bytes, v_options);
     CAMLlocal3(v_res, v_stdout, v_stderr);
 
     mlsize_t argc = Wosize_val(v_argv);
@@ -116,15 +193,24 @@ CAMLprim value caml_laccolith_sys_run_process(
     }
     c_argv[argc] = NULL;
 
+    int pty = Bool_val(Field(v_options, 0));
+    value env = Field(v_options, 1);
+    mlsize_t count = Wosize_val(env);
+    char **envp = calloc(count + 1, sizeof(char *));
+    if (!envp) caml_raise_out_of_memory();
+    for (mlsize_t i = 0; i < count; ++i) envp[i] = strdup(String_val(Field(env, i)));
     uint32_t timeout_ms = (uint32_t)Int_val(v_timeout_ms);
     size_t max_bytes = (size_t)Long_val(v_max_bytes);
     laccolith_sys_proc_result_t res;
     memset(&res, 0, sizeof(res));
 
+    int retained_lock_fd = Int_val(Field(v_options, 2));
     caml_release_runtime_system();
-    int32_t rc = laccolith_sys_run_process(c_cwd, c_argv, timeout_ms, max_bytes, &res);
+    int32_t rc = laccolith_sys_run_process_v3(c_cwd, c_argv, timeout_ms, max_bytes, (const char *const *)envp, pty, retained_lock_fd, &res);
     caml_acquire_runtime_system();
 
+    for (mlsize_t i = 0; i < count; ++i) free(envp[i]);
+    free(envp);
     free(c_cwd);
     for (mlsize_t i = 0; i < argc; i++) free((void *)c_argv[i]);
     free(c_argv);
@@ -193,7 +279,7 @@ CAMLprim value caml_laccolith_sqlite_open(value v_path) {
         sqlite3_exec(
             db,
             "PRAGMA journal_mode=WAL;"
-            "PRAGMA synchronous=NORMAL;"
+            "PRAGMA synchronous=FULL;"
             "PRAGMA foreign_keys=ON;",
             NULL, NULL, NULL
         );
@@ -602,4 +688,66 @@ CAMLprim value caml_laccolith_term_read_input(value v_timeout_ms) {
     v_str = caml_alloc_string(out_len);
     if (out_len > 0) memcpy(Bytes_val(v_str), buf, out_len);
     CAMLreturn(v_str);
+}
+
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+
+/* Each step starts from the previously opened directory. Return file kind
+   and executable bit from fstatat so callers need no pathname traversal. */
+CAMLprim value caml_laccolith_sys_directory(value root, value rel, value create) {
+    CAMLparam3(root, rel, create);
+    CAMLlocal5(result, entries, pair, name, cell);
+    int rc = 0;
+    entries = Val_emptylist;
+    const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+    int fd = openat(Int_val(root), ".", flags);
+    char *path = strdup(String_val(rel));
+    if (!path || fd < 0) { rc = 7; goto done; }
+    if (path[0] == '/' || strlen(path) != caml_string_length(rel)) { rc = 1; goto done; }
+    char *save = NULL;
+    for (char *part = strtok_r(path, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
+        if (!strcmp(part, ".") || !strcmp(part, "..")) { rc = 1; goto done; }
+        if (Bool_val(create) && mkdirat(fd, part, 0755) < 0 && errno != EEXIST) {
+            rc = 7; goto done;
+        }
+        int next = openat(fd, part, flags);
+        if (next < 0) { rc = errno == ENOENT ? 4 : 7; goto done; }
+        close(fd);
+        fd = next;
+    }
+    if (!Bool_val(create)) {
+        DIR *dir = fdopendir(fd);
+        if (!dir) { rc = 7; goto done; }
+        int count = 0;
+        for (;;) {
+            errno = 0;
+            struct dirent *item = readdir(dir);
+            if (!item) { if (errno) rc = 7; break; }
+            if (!strcmp(item->d_name, ".") || !strcmp(item->d_name, "..")) continue;
+            if (++count > 16384) { rc = 6; break; }
+            struct stat st;
+            if (fstatat(fd, item->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) { rc = 7; break; }
+            int kind = S_ISDIR(st.st_mode) ? 1 :
+                S_ISREG(st.st_mode) && st.st_nlink == 1 ? ((st.st_mode & 0111) ? 3 : 2) : 0;
+            name = caml_copy_string(item->d_name);
+            pair = caml_alloc_tuple(2);
+            Store_field(pair, 0, name);
+            Store_field(pair, 1, Val_int(kind));
+            cell = caml_alloc(2, 0);
+            Store_field(cell, 0, pair);
+            Store_field(cell, 1, entries);
+            entries = cell;
+        }
+        closedir(dir);
+        fd = -1;
+    }
+done:
+    free(path);
+    if (fd >= 0) close(fd);
+    result = caml_alloc_tuple(2);
+    Store_field(result, 0, Val_int(rc));
+    Store_field(result, 1, entries);
+    CAMLreturn(result);
 }

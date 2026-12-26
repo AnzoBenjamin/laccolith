@@ -1,39 +1,115 @@
 # Laccolith
 
-Laccolith is a local-first, BYOK coding CLI built as a single native executable
-combining **OCaml 5** (pure domain core, explicit run state machine, capability
-and policy engine, evidence reducer, provider codecs, and Eio orchestration)
-with **Zig** (`laccolith-sys`, a small static C-ABI library for OS filesystem
-primitives, PTY/process supervision, sandboxing, keychains, raw VT terminal
-rendering, and `zig cc`-vendored `sqlite3`, `libcurl`, and `tree-sitter`).
+Laccolith is a local-first, BYOK coding CLI in development. Dune builds
+one native OCaml 5 executable with a Zig static library and system SQLite
+and libcurl bindings. This is a development build, not a packaged release.
 
-It is a separate product from Openbuff. This repository contains the design,
-architecture decisions, roadmap, and the initial executable kernel.
+## Run the development build
 
-## What the CLI should feel like
+With the [build dependencies](docs/roadmap/implementation-audit.md#reproduce)
+installed, run these commands from the repository root:
 
-The default experience is a fast terminal conversation with a live HUD (context
-fill, prompt-cache hit ratio, active mutation mode, session cost) and a visible
-run timeline. Each multi-step turn shows discoveries, proposed edits, tool
-activity, validation receipts, changed paths, and an honest completion state.
-The user can interrupt or steer mid-run (`Esc`), approve capability
-escalations, inspect evidence behind claims, undo edits safely (`/undo`),
-branch sessions (`/fork`), run local shell escapes (`!cmd`), resume a
-checkpoint, or replay a prior investigation.
+```sh
+dune build @all
+cli="$PWD/_build/default/bin/laccolith.exe"
+"$cli" --version
+"$cli" doctor
+"$cli" provider presets
+```
 
-Useful commands include `/plan`, `/inspect`, `/run`, `/verify`, `/investigate`,
-`/review`, `/replay`, `/undo`, `/rewind`, `/fork`, `/context`, `/provider`,
-`/trust`, `/worktree`, and `/memory`. Every command is a projection over the
-same host command and event protocol.
+Launching `laccolith init` interactively offers provider preset categories and a
+custom endpoint flow for any of the four implemented wire dialects. Custom
+setup asks for a route name, dialect, base URL, model and credential reference;
+it never asks for a raw provider key. `provider add` remains the equivalent
+non-interactive path. There is no automatic migration of old flat
+config files; back up an old file before creating a named registry. Inspect
+`"$cli" provider show --effective` before sending prompts. `provider probe`
+requests metadata; only `--allow-billable` requests a completion.
 
-Headless mode emits versioned JSON events, receipts, and stable exit codes so
-CI, scripts, and other tools use the exact same execution engine as the TUI.
+Launching Laccolith in a new workspace trusts its current policy by default.
+Run it only in workspaces you intend to share with the selected provider:
+trust enables model-initiated reads, project instructions, and explicit `@file`
+attachments. Writes and commands still require approval. In the TUI, use
+`/untrust` to disable workspace tools and `/trust` to review and restore access.
+The equivalent CLI commands are `trust revoke`, `trust inspect`, and
+`trust grant DIGEST`. A revocation persists across restarts, and changing the
+pinned policy requires a new grant. Historical context is
+scoped to the same workspace, trust epoch, route, endpoint, model and resolved
+credential fingerprint. Common credential patterns are redacted before output
+and persistence as defense in depth; redaction never authorizes disclosure.
+
+Use `provider add NAME --dialect DIALECT --base-url URL --model ID
+--credential-ref REF` for custom routes. Four wire dialects are implemented;
+Bedrock, Vertex identity/signing, native LM Studio and supervised provider CLI
+bridges are unavailable and are not exposed as presets.
+
+Use `"$cli" provider models` to see provider-reported limits, tool support,
+modalities and pricing. `/models` opens the picker; `/model ID` switches
+models. The TUI shows `ctx` for a combined window or `input` for a separate
+input limit. Unknown counts display as `?`. Headless `turn_started` JSON
+separates `context_window_tokens`, `max_input_tokens`, `max_output_tokens`
+and the estimated `input_budget_tokens`. Missing limits are `null`.
+
+Laccolith reserves output space only in a combined window, then keeps 10%
+headroom on the tighter known input bound. It estimates tokens from bytes,
+compacts whole prior turns, and refuses an oversized current turn rather than
+truncating it. With no known input bound, only the local 8 MiB request cap applies. A
+reported output maximum is sent using the selected dialect’s request field;
+Anthropic retains a default cap of 4,096, reduced by a lower reported maximum
+or half the combined window. Catalog prices are not measured costs.
+
+## Review actions
+
+Start `"$cli" tui`. On a proposal, press `d` to page through the change,
+`Esc` to return, `y` to allow once, `n` to deny with feedback, or `Esc` at
+the decision to cancel. **`a` Always** appears only for eligible operations:
+
+- Repeat the exact parsed command with the same arguments, executable and
+  pipe/PTY mode. Build and test commands may run changing project code.
+- After creating or editing a file, allow further edits on that path while
+  its contents match the last successful result. This is not approval for a
+  directory, a deletion or a move.
+
+Use `/revoke` to clear all rules. They last at most one hour in the live
+session, never survive restart, and clear on a trust, workspace or model
+switch. Shell syntax, publication and discard always require separate review.
+
+`/undo` compensates the latest eligible file change; `/rewind` removes a
+conversation turn, not files or audit history. `/fork` branches history.
+`/worktree` starts an independently trusted checkout from Git HEAD. `/publish`
+reviews the patch and retains the checkout after applying it; `/discard`
+reviews its removal. Use `/verify` for the default Dune profile. `!cmd` is a
+direct user command, not sandboxed model execution.
+
+## Headless and recovery
+
+`"$cli" -p 'prompt' --json` emits NDJSON and stops with exit 3 if approval is
+needed. Add `--review` to read decisions from stdin: `approve DIGEST`,
+`always DIGEST` (only with a non-null `always_scope`), `deny REASON` or
+`cancel`. `-p -` instead reserves stdin for the prompt. Review rules do not
+carry into another CLI invocation.
+
+Use `sessions`, `inspect ID` and `replay ID --json` to examine prior work.
+`recover ID --confirm --json` reconciles known edits and durable publications.
+Uncertain commands and provider attempts have no inferred result; continuation
+stays blocked until inspection and `resolve ID OP --acknowledge-unknown --json`.
+That records an unknown outcome and never retries it. Incomplete recovery
+records have no acknowledgement path. `resume ID` takes exclusive ownership
+and refuses any remaining pending effect. `reexecute ID --confirm --json` makes
+a new request from the last retained prompt, not a replay of recorded results.
+Prior context is withheld when trust, destination or credential scope changed.
+
+
+`verify --json` runs the built-in test profile in a disposable copy. Add
+`--sandbox` to require a platform backend. Staging alone is not isolation.
+For comparisons, declare the eligible implementation files that may differ:
+`verify compare BASE CAND --json --implementation src/main.ml --profile test`.
+Changed checkers or undeclared inputs can make a comparison inconclusive.
 
 ## Repository map
 
-- `lib/` contains the pure kernel vocabulary prototype (scheduled for Phase 1
-  replacement with opaque capability types and the pure state machine).
-- `bin/` contains the executable probe.
+- `lib/` contains the pure run state machine, policy and evidence reducers.
+- `bin/` contains the TUI, headless and setup command entry points.
 - `docs/product-vision.md` describes the product, multi-step loop, and UX.
 - `docs/architecture/` describes the OCaml 5 + Zig host, pure state machine,
   capabilities, storage, and Architecture Decision Records (ADRs).
@@ -51,7 +127,6 @@ Key starting points:
 
 ## Current status
 
-This is a research and architecture repository preparing for Phase 0
-(`laccolith-sys` Zig static library + Dune single-binary vertical slice).
-Linux and macOS are Tier 1 platforms; Windows is supported via WSL2 first, with
-native Windows promoted after its independent qualification spike.
+Implementation has reached Phase 6. The Milestone 1 and 2 gates remain open.
+See the [implementation audit](docs/roadmap/implementation-audit.md) for
+tested behavior, limitations and reproduction steps.

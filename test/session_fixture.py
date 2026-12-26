@@ -1,0 +1,560 @@
+"""Exercise session ownership, rewind and cancellation through a real PTY and CLI."""
+import fcntl
+import http.server
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import subprocess
+import struct
+import sys
+import tempfile
+import threading
+import termios
+import time
+
+cli = Path(sys.argv[1]).resolve()
+requests = []
+started = threading.Event()
+release = threading.Event()
+
+
+def event(value):
+    return b"data: " + json.dumps(value).encode() + b"\n\n"
+
+
+class Fixture(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        assert self.path == "/v1/models"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"data":[{"id":"local","context_length":32000},'
+                         b'{"id":"other","input_token_limit":64000,"max_output_tokens":2048}]}')
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        requests.append(body["messages"])
+        last = body["messages"][-1]
+        text = last.get("content", "").split("\n")[0]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            if text == "cancel-me":
+                self.wfile.write(event({"choices": [{"index": 0, "delta": {"content": "waiting"}}],
+                                        "usage": {"prompt_tokens": 21, "completion_tokens": 4}}))
+                self.wfile.flush()
+                started.set()
+                release.wait(10)
+            if text == "interrupt-command":
+                delta = {"tool_calls": [{"index": 0, "id": "interrupt", "type": "function",
+                         "function": {"name": "run_command", "arguments": json.dumps({
+                             "command": "echo ran >> marker; sleep 1"})}}]}
+                reason = "tool_calls"
+            elif text == "read-parity":
+                delta = {"tool_calls": [{"index": 0, "id": f"parity-{len(requests)}", "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"foo"}'}}]}
+                reason = "tool_calls"
+            elif text == "echo-secrets":
+                self.wfile.write(event({"choices": [{"index": 0, "delta": {"content": "Authorization: Bea"}}]}))
+                delta = {"content": "rer PlantedMarker1234\n"}
+                reason = "stop"
+            elif text == "update-file":
+                delta = {"tool_calls": [{"index": 0, "id": f"update-{len(requests)}", "type": "function",
+                         "function": {"name": "edit_file", "arguments": json.dumps({
+                         "path": "file.txt", "old_text": "start", "new_text": "next start"})}}]}
+                reason = "tool_calls"
+            elif text in ("repeat", "change-command", "shell-syntax", "repeat-pty", "edit-twice", "cross-file"):
+                if text in ("edit-twice", "cross-file"):
+                    tools = [("edit_file", {"path": "file.txt", "old_text": "start", "new_text": "second"}),
+                             ("edit_file", {"path": "file.txt" if text == "edit-twice" else "other.txt",
+                                            "old_text": "second", "new_text": "end"})]
+                else:
+                    changed = {"change-command": "echo exact extra", "shell-syntax": "echo exact; echo extra"}
+                    tools = [("run_command", {"command": "echo exact"}),
+                             ("run_command", {"command": changed.get(text, "echo exact"),
+                                              "mode": "pty" if text == "repeat-pty" else "pipe"})]
+                delta = {"tool_calls": [{"index": i, "id": f"call-{len(requests)}-{i}", "type": "function",
+                         "function": {"name": tool, "arguments": json.dumps(args)}}
+                         for i, (tool, args) in enumerate(tools)]}
+                reason = "tool_calls"
+            elif text == "approval":
+                delta = {"tool_calls": [{"index": 0, "id": "need-grant", "type": "function",
+                         "function": {"name": "delete_file", "arguments": '{"path":"foo"}'}}]}
+                reason = "tool_calls"
+            elif text == "discard-this-turn":
+                delta = {"tool_calls": [{"index": 0, "id": "old-read", "type": "function",
+                         "function": {"name": "read_file", "arguments": '{"path":"foo"}'}}]}
+                reason = "tool_calls"
+            else:
+                delta = {"content": "answer for " + text}
+                reason = "stop"
+            self.wfile.write(event({"choices": [{"index": 0, "delta": delta}]}))
+            self.wfile.write(event({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}))
+            if text == "show-usage":
+                self.wfile.write(event({"choices": [], "usage": {"prompt_tokens": 21, "completion_tokens": 4}}))
+            self.wfile.write(b"data: [DONE]\n\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class Terminal:
+    def __init__(self, opts, *args, size=(80, 24)):
+        self.master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", size[1], size[0], 0, 0))
+        self.process = subprocess.Popen([cli, *args], stdin=slave, stdout=slave, stderr=slave, **opts)
+        os.close(slave)
+        self.buf = b""
+
+    def send(self, keys):
+        while keys:
+            keys = keys[os.write(self.master, keys):]
+
+    def wait(self, needle):
+        until = time.monotonic() + 10
+        while needle not in self.buf:
+            remaining = until - time.monotonic()
+            assert remaining > 0 and select.select([self.master], [], [], remaining)[0], (needle, self.buf[-1500:])
+            try:
+                self.buf += os.read(self.master, 16384)
+            except OSError as ex:
+                raise AssertionError(self.buf[-1500:]) from ex
+        self.buf = self.buf.split(needle, 1)[1]
+
+    def close(self):
+        try:
+            self.send(b"\x03")
+            assert self.process.wait(timeout=5) == 0
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+            os.close(self.master)
+
+
+with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    cwd = Path(home, "repo")
+    cwd.mkdir()
+    (cwd / "foo").write_text("old-tool-result")
+    env = {"HOME": home, "PATH": os.environ["PATH"], "NO_PROXY": "*", "TERM": "xterm"}
+    opts = dict(cwd=cwd, env=env)
+
+    def run(*args, code=0):
+        p = subprocess.run([cli, *args], text=True, capture_output=True, timeout=10, **opts)
+        assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
+        return p.stdout
+
+    def rows(*args, code=0):
+        return [json.loads(line) for line in run(*args, code=code).splitlines()]
+
+    run("provider", "add", "local", "--dialect", "openai_chat_completions", "--model", "local",
+        "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--credential-ref", "none")
+    # A file mention never grants workspace disclosure. Redacted data is
+    # withheld on both live continuations and history re-use after revocation.
+    (cwd / "report.txt").write_text("trusted-only\nAPI_TOKEN=PlantedMarker1234\n")
+    assert "trusted=false" in run("trust", "inspect")
+    rows("-p", "first launch", "--json")
+    assert "trusted=true" in run("trust", "inspect")
+    assert "Use the provided workspace tools" in requests[-1][0]["content"]
+    run("trust", "revoke")
+    before = len(requests)
+    rows("-p", "attach @report.txt", "--json", code=3)
+    assert len(requests) == before and "trusted=false" in run("trust", "inspect")
+    run("trust", "grant", run("trust").strip().split("policy_digest=")[1])
+    protected = rows("-p", "attach @report.txt", "--json")[0]["session_id"]
+    assert "trusted-only" in json.dumps(requests[-1]) and "PlantedMarker" not in json.dumps(requests[-1])
+    assert "PlantedMarker" not in run("replay", protected, "--json")
+    run("provider", "add", "second", "--dialect", "openai_chat_completions", "--model", "local",
+        "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--credential-ref", "none")
+    run("provider", "set-default", "second")
+    before = len(requests)
+    rows("reexecute", protected, "--confirm", "--json", code=3)
+    assert len(requests) == before
+    rows("resume", protected, "-p", "new-route", "--json")
+    assert "trusted-only" not in json.dumps(requests[-1])
+    env["FIXTURE_KEY"] = "CredentialOne"
+    run("provider", "add", "keyed", "--dialect", "openai_chat_completions", "--model", "local",
+        "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--credential-ref", "env:FIXTURE_KEY")
+    run("provider", "set-default", "keyed")
+    principal = rows("-p", "key-principal-one", "--json")[0]["session_id"]
+    env["FIXTURE_KEY"] = "CredentialTwo"
+    rows("resume", principal, "-p", "key-principal-two", "--json")
+    assert "key-principal-one" not in json.dumps(requests[-1])
+    assert "CredentialOne" not in run("replay", principal, "--json")
+    run("provider", "set-default", "local")
+    scoped = rows("-p", "discard-this-turn", "--json")[0]["session_id"]
+    run("trust", "revoke")
+    before = len(requests)
+    rows("reexecute", scoped, "--confirm", "--json", code=3)
+    assert len(requests) == before
+    rows("resume", scoped, "-p", "untrusted", "--json")
+    assert "old-tool-result" not in json.dumps(requests[-1])
+    run("trust", "grant", run("trust").strip().split("policy_digest=")[1])
+    rows("resume", scoped, "-p", "regranted", "--json")
+    assert "old-tool-result" not in json.dumps(requests[-1])
+    leaked = rows("-p", "echo-secrets", "--json")
+    assert "PlantedMarker" not in json.dumps(leaked) + run("replay", leaked[0]["session_id"], "--json")
+    # Always applies only to the advertised, reviewed scope. It is not
+    # reconstructed from journal entries or copied into a new live session.
+    def review(prompt, replies, code, resume=None):
+        seen = []
+        command = [cli, "-p", prompt, "--json", "--review"]
+        if resume is not None:
+            command = [cli, "resume", resume, "-p", prompt, "--json", "--review"]
+        with subprocess.Popen(command, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **opts) as p:
+            try:
+                for line in p.stdout:
+                    row = json.loads(line)
+                    seen.append(row)
+                    if row["event"] == "approval_required":
+                        choice = replies.pop(0)
+                        if choice == "always":
+                            assert row["always_scope"], row
+                        p.stdin.write(choice + " " + row["digest"] + "\n")
+                        p.stdin.flush()
+                assert p.wait(timeout=10) == code and not replies, (p.stderr.read(), seen)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+        return seen
+
+    def proposals(seen):
+        return [e for e in seen if e["event"] == "approval_required"]
+
+    seen = review("repeat", ["always"], 0)
+    assert len(proposals(seen)) == 1 and sum(e["event"] == "tool_executed" for e in seen) == 2
+    assert any(e["event"] == "approval_reused" for e in seen)
+    repeat_sid = seen[0]["session_id"]
+    assert "approval_reused.v1" in run("replay", repeat_sid, "--json")
+    rows("resume", repeat_sid, "-p", "repeat", "--json", code=3)
+    assert len(proposals(review("repeat", ["approve", "approve"], 0))) == 2
+    for prompt in ("change-command", "repeat-pty", "shell-syntax", "cross-file"):
+        (cwd / "file.txt").write_text("start")
+        (cwd / "other.txt").write_text("second")
+        prompts = proposals(review(prompt, ["always", "wrong"], 3))
+        assert len(prompts) == 2 and (cwd / "other.txt").read_text() == "second"
+        if prompt == "shell-syntax":
+            assert prompts[-1]["always_scope"] is None
+    (cwd / "file.txt").write_text("start")
+    assert len(proposals(review("edit-twice", ["always"], 0))) == 1
+    assert (cwd / "file.txt").read_text() == "end"
+    assert proposals(review("approval", ["wrong"], 3))[0]["always_scope"] is None
+
+    # Same read-tool script through headless JSON and a real TUI. Compare
+    # ordered journal kinds, terminal state and admitted tool outcomes.
+    headless_sid = rows("-p", "begin-parity", "--json")[0]["session_id"]
+    rows("resume", headless_sid, "-p", "read-parity", "--json")
+    headless_entries = rows("replay", headless_sid, "--json")
+    headless_kinds = [row["kind"] for row in headless_entries if row["event"] == "replay_entry"]
+    headless_effects = [json.loads(row["payload"]) for row in headless_entries
+                        if row.get("kind") == "effect_admitted.v1"]
+    assert len(headless_effects) == 1
+    parity_sid = rows("-p", "begin-parity", "--json")[0]["session_id"]
+    parity_tui = Terminal(opts, "resume", parity_sid, size=(40, 12))
+    try:
+        parity_tui.wait(b"Resumed session")
+        parity_tui.wait(b"ctx ?/32k")
+        parity_tui.send(b"read-parity\r")
+        parity_tui.wait(b"completed")
+    finally:
+        parity_tui.close()
+    tui_entries = rows("replay", parity_sid, "--json")
+    tui_kinds = [row["kind"] for row in tui_entries if row["event"] == "replay_entry"]
+    [tui_state] = rows("inspect", parity_sid)
+    tui_effects = [json.loads(row["payload"]) for row in tui_entries
+                   if row.get("kind") == "effect_admitted.v1"]
+    exchanges = [json.loads(row["payload"]) for row in tui_entries
+                 if row.get("kind") == "tool_exchange"]
+    assert headless_kinds == tui_kinds, (headless_kinds, tui_kinds)
+    assert tui_state["phase"] == "completed" and tui_state["pending_effects"] == 0
+    assert len(tui_effects) == len(exchanges) == 1
+    assert exchanges[0]["tool"] == "read_file" and "old-tool-result" in exchanges[0]["result"]
+    replay_before = len(requests)
+    rows("replay", parity_sid, "--json")
+    assert len(requests) == replay_before
+
+    # Narrow and wide PTYs both complete and retain the same selected context.
+    for width, height in ((40, 12), (160, 48)):
+        ui_sid = rows("-p", f"geometry-{width}", "--json")[0]["session_id"]
+        ui = Terminal(opts, "resume", ui_sid, size=(width, height))
+        try:
+            ui.wait(b"Resumed session")
+            ui.wait(b"ctx ?/32k")
+            ui.send(b"geometry check\r")
+            ui.wait(b"completed")
+        finally:
+            ui.close()
+
+    # Real TUI: review full proposal, approve once per command, then revoke.
+    # Use a previously opened session so journal events can be asserted by ID.
+    live_id = rows("-p", "begin", "--json")[0]["session_id"]
+    tui = Terminal(opts, "resume", live_id)
+    try:
+        tui.wait(b"Resumed session")
+        tui.send(b"/untrust\r")
+        tui.wait(b"Workspace trust revoked; tools disabled")
+        assert "trusted=false" in run("trust", "inspect")
+        tui.send(b"/trust\r")
+        tui.wait(b"Grant workspace trust")
+        tui.wait(b"Policy digest:")
+        assert "trusted=false" in run("trust", "inspect")
+        tui.send(b"\x1b")
+        tui.wait(b"[y] Allow once")
+        tui.send(b"\x1b")
+        tui.wait(b"Workspace trust unchanged")
+        assert "trusted=false" in run("trust", "inspect")
+        tui.send(b"/trust\r")
+        tui.wait(b"Policy digest:")
+        tui.send(b"\x1b")
+        tui.wait(b"[y] Allow once")
+        tui.send(b"y")
+        tui.wait(b"Workspace trusted; tools enabled")
+        assert "trusted=true" in run("trust", "inspect")
+        pasted = "  paste-exact\n" + ("line contents\n" * 1400) + " end  "
+        tui.send(b"\x1b[20")
+        time.sleep(0.1)
+        tui.send(b"0~" + pasted.encode() + b"\x1b[20")
+        time.sleep(0.1)
+        tui.send(b"1~")
+        tui.wait(b"[Pasted 1402 lines]")
+        tui.send(b"\r")
+        tui.wait(b"completed")
+        assert requests[-1][-1]["content"].startswith(pasted)
+        tui.send(b"repeat\r")
+        tui.wait(b"[a] Always")
+        tui.send(b"d")
+        tui.wait(b"echo exact")
+        tui.wait(b"Esc back")
+        tui.send(b"\x1b")
+        tui.wait(b"[a] Always")
+        tui.send(b"a")
+        tui.wait(b"completed")
+        tui.send(b"repeat\r")
+        tui.wait(b"completed")
+        assert run("replay", live_id, "--json").count('"kind":"approval_reused.v1"') == 3
+        tui.send(b"/model other\r")
+        tui.wait(b"Switched model to other")
+        tui.wait(b"input ?/64k")
+        tui.send(b"show-usage\r")
+        tui.wait(b"input 21/64k")
+        tui.send(b"/model local\r")
+        tui.wait(b"Switched model to local")
+        tui.wait(b"ctx ?/32k")
+        tui.send(b"show-usage\r")
+        tui.wait(b"ctx 25/32k")
+        tui.send(b"repeat\r")
+        tui.wait(b"[a] Always")
+        tui.send(b"a")
+        tui.wait(b"completed")
+        tui.send(b"/revoke\r")
+        tui.wait(b"Cleared all Always approvals")
+        tui.send(b"repeat\r")
+        tui.wait(b"[a] Always")
+        tui.send(b"a")
+        tui.wait(b"completed")
+        run("trust", "revoke")
+        run("trust", "grant", run("trust").strip().split("policy_digest=")[1])
+        tui.send(b"repeat\r")
+        tui.wait(b"[a] Always")
+        tui.send(b"\x1b")
+        tui.wait(b"cancelled")
+        (cwd / "file.txt").write_text("start")
+        tui.send(b"update-file\r")
+        tui.wait(b"[a] Always")
+        tui.send(b"a")
+        tui.wait(b"completed")
+        tui.send(b"update-file\r")
+        tui.wait(b"completed")
+        assert (cwd / "file.txt").read_text() == "next next start"
+        (cwd / "file.txt").write_text("external start")
+        tui.send(b"update-file\r")
+        tui.wait(b"[a] Always")
+        tui.send(b"\x1b")
+        tui.wait(b"cancelled")
+        assert (cwd / "file.txt").read_text() == "external start"
+    finally:
+        tui.close()
+
+    # Kill only the CLI after the child proves it started. It may still run;
+    # acknowledging uncertainty never asserts cleanup or re-dispatches it.
+    def interrupt(child, session, origin):
+        until = time.monotonic() + 5
+        marker = cwd / "marker"
+        while not marker.exists():
+            assert time.monotonic() < until and child.poll() is None
+            time.sleep(0.01)
+        child.kill()
+        child.wait(timeout=5)
+        before = len(requests)
+        state = json.loads(run("inspect", session))
+        assert state["pending_effects"] == 1, state
+        [op] = state["pending"]
+        assert op["kind"] == "process" and op["origin"] == origin and op["resolvable"]
+        assert op["cleanup_observed"] is None
+        assert json.loads(run("recover", session, "--confirm", "--json", code=6))["pending"] == [op]
+        run("resume", session, "-p", "do not retry", "--json", code=6)
+        run("resolve", session, op["operation_id"], "--json", code=2)
+        run("resolve", session, "wrong", "--acknowledge-unknown", "--json", code=2)
+        run("resolve", protected, op["operation_id"], "--acknowledge-unknown", "--json", code=2)
+        resolve = ("resolve", session, op["operation_id"], "--acknowledge-unknown", "--json")
+        assert json.loads(run(*resolve))["outcome"] == "unknown"
+        run(*resolve, code=2)
+        assert json.loads(run("inspect", session))["pending_effects"] == 0
+        assert len(requests) == before and marker.read_text() == "ran\n"
+        marker.unlink()
+        rows("resume", session, "-p", "new request", "--json")
+        assert len(requests) == before + 1 and not marker.exists()
+        assert "interrupt-command" not in json.dumps(requests[-1])
+
+    with subprocess.Popen([cli, "-p", "interrupt-command", "--json", "--review"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, **opts) as child:
+        current = json.loads(child.stdout.readline())["session_id"]
+        proposal = next(r for r in map(json.loads, child.stdout) if r["event"] == "approval_required")
+        child.stdin.write("approve " + proposal["digest"] + "\n")
+        child.stdin.flush()
+        interrupt(child, current, "model")
+    shell = Terminal(opts, "resume", current)
+    try:
+        shell.wait(b"Resumed session")
+        shell.send(b"!echo ran >> marker; sleep 1\r")
+        interrupt(shell.process, current, "local")
+    finally:
+        if shell.process.poll() is None:
+            shell.process.kill()
+            shell.process.wait()
+        os.close(shell.master)
+
+    # Publication and discard are always separate confirmations. An ignored
+    # file must keep the checkout live even when cleanup was requested.
+    def git(*args):
+        return subprocess.run(["git", *args], **opts, capture_output=True, text=True, check=True).stdout
+
+    git("init", "-q")
+    (cwd / ".gitignore").write_text("*.private\n")
+    (cwd / "file.txt").write_text("original")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-qm", "base")
+    wt_sid = rows("-p", "isolated-test", "--json")[0]["session_id"]
+    worktree = None
+    tui = Terminal(opts, "resume", wt_sid)
+    try:
+        tui.wait(b"Resumed session")
+        tui.send(b"/worktree\r")
+        tui.wait(b"Entered isolated worktree")
+        worktree = next(Path(line[9:]) for line in git("worktree", "list", "--porcelain").splitlines()
+                        if line.startswith("worktree ") and Path(line[9:]) != cwd)
+        assert worktree != cwd and (worktree / "file.txt").read_text() == "original"
+        (worktree / "file.txt").write_text("changed")
+        (worktree / "retain.private").write_text("retained")
+        tui.send(b"/discard\r")
+        tui.wait(b"Discard blocked")
+        assert (worktree / "retain.private").read_text() == "retained"
+        (worktree / "retain.private").unlink()
+        tui.send(b"/publish\r")
+        tui.wait(b"[y] Allow once")
+        tui.send(b"a")  # never auto-approve a publication
+        tui.wait(b"[y] Allow once")
+        assert (cwd / "file.txt").read_text() == "original"
+        tui.send(b"y")
+        tui.wait(b"Published 1 file")
+        assert (cwd / "file.txt").read_text() == "changed" and worktree.exists()
+        replay = run("replay", wt_sid, "--json")
+        assert "worktree_published" in replay and "publication_admitted.v1" in replay
+        assert "publication_settled.v1" in replay
+        assert json.loads(run("inspect", wt_sid))["pending_effects"] == 0
+    finally:
+        tui.close()
+        if worktree is not None:
+            git("worktree", "remove", "--force", str(worktree))
+
+    assert json.loads(run("recover", wt_sid, "--confirm", "--json"))["pending_effects"] == 0
+    # A cancellation before approval is a settled outcome and can be resumed.
+    reviewed = subprocess.run([cli, "-p", "approval", "--json", "--review"],
+                              text=True, input="cancel\n", capture_output=True, timeout=10, **opts)
+    assert reviewed.returncode == 5, reviewed
+    events = [json.loads(line) for line in reviewed.stdout.splitlines()]
+    cancelled = events[0]["session_id"]
+    assert events[-1]["status"] == "cancelled"
+    state = json.loads(run("inspect", cancelled))
+    assert state["phase"] == "cancelled" and state["pending_effects"] == 0, state
+    rows("resume", cancelled, "-p", "new-prompt", "--json")
+    assert (cwd / "foo").exists()
+
+    # A kill after a proposal but before a grant must not resurrect it.
+    with subprocess.Popen([cli, "-p", "approval", "--json", "--review"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, **opts) as waiting:
+        try:
+            interrupted = json.loads(waiting.stdout.readline())["session_id"]
+            for line in waiting.stdout:
+                if json.loads(line)["event"] == "approval_required":
+                    break
+            assert waiting.poll() is None
+        finally:
+            waiting.kill()
+            waiting.communicate(timeout=5)
+    assert json.loads(run("inspect", interrupted))["phase"] == "waiting_for_approval"
+    before = len(requests)
+    rows("resume", interrupted, "-p", "new-prompt", "--json")
+    assert len(requests) == before + 1 and (cwd / "foo").exists()
+    assert "effect_admitted" not in run("replay", interrupted, "--json")
+    sid = rows("-p", "keep-me", "--json")[0]["session_id"]
+    rows("resume", sid, "-p", "discard-this-turn", "--json")
+    assert "old-tool-result" in json.dumps(requests[-1])
+    tui = Terminal(opts, "resume", sid)
+    try:
+        tui.wait(b"Resumed session")
+        before = len(requests)
+        run("resume", sid, "-p", "second-writer", "--json", code=6)
+        run("reexecute", sid, "--confirm", "--json", code=6)
+        assert len(requests) == before
+        assert json.loads(run("inspect", sid))["turn"] == 2
+        tui.send(b"/rewind\r")
+        tui.wait(b"Rewound")
+    finally:
+        tui.close()
+    rows("reexecute", sid, "--confirm", "--json")
+    assert requests[-1][-1]["content"].startswith("keep-me")
+    rows("resume", sid, "-p", "after-rewind", "--json")
+    request = json.dumps(requests[-1])
+    assert "keep-me" in request and "discard-this-turn" not in request and "old-tool-result" not in request, request
+    assert "old-tool-result" in run("replay", sid, "--json")  # audit history survives rewind
+    tui = Terminal(opts, "resume", sid)
+    try:
+        tui.wait(b"Resumed session")
+        tui.send(b"cancel-me\r")
+        assert started.wait(8)
+        tui.wait(b"waiting")
+        tui.send(b"\x1b")
+        release.set()
+        tui.wait(b"uncertain")
+    finally:
+        release.set()
+        tui.close()
+    status = json.loads(run("inspect", sid))
+    assert status["status"] == "uncertain" and status["pending_effects"] == 1, status
+    journal = rows("replay", sid, "--json")
+    assert any(r.get("kind") == "attempt_uncertain" for r in journal)
+    usage = [json.loads(r["payload"]) for r in journal if r.get("kind") == "usage.v1"
+             and json.loads(r["payload"])["input"] is not None]
+    assert len(usage) == 1 and usage[0]["input"] == 21, usage
+    before = len(requests)
+    assert rows("resume", sid, "-p", "retry", "--json", code=6)[-1]["status"] == "uncertain"
+    assert len(requests) == before
+    [attempt] = status["pending"]
+    assert attempt["kind"] == "provider" and attempt["resolvable"]
+    run("resolve", sid, attempt["operation_id"], "--acknowledge-unknown", "--json")
+    assert len(requests) == before and json.loads(run("inspect", sid))["pending_effects"] == 0
+    rows("resume", sid, "-p", "fresh context", "--json")
+    assert len(requests) == before + 1 and "cancel-me" not in json.dumps(requests[-1])
+    server.shutdown()
+print("session fixtures: scoped Always, revocation, ownership, rewind, reexecution and cancellation passed")

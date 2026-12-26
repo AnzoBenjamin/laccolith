@@ -2,4 +2,4 @@
  (name laccolith_host)
  (public_name laccolith.host)
  (modes native)
- (libraries laccolith_core laccolith_sys laccolith_store laccolith_index unix))
+ (libraries laccolith_core laccolith_sys laccolith_store laccolith_index yojson unix))

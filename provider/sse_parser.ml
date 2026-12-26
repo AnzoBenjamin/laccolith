@@ -30,18 +30,14 @@ let process_line st raw_line =
         ({ st with cur_event = None; cur_data = [] }, Some ev)
   else if line.[0] = ':' then (st, None) (* SSE comment / keepalive *)
   else
-    let field, value =
-      match String.index_opt line ':' with
-      | None -> (line, "")
-      | Some idx ->
-          let f = String.sub line 0 idx in
-          let rest = String.sub line (idx + 1) (String.length line - idx - 1) in
-          let v =
-            if String.length rest > 0 && rest.[0] = ' ' then
-              String.sub rest 1 (String.length rest - 1)
-            else rest
-          in
-          (f, v)
+    let open Angstrom in
+    let parser =
+      take_while ((<>) ':') >>= fun field ->
+      option "" (char ':' *> option () (char ' ' *> return ()) *> take_while (fun _ -> true))
+      >>| fun value -> (field, value)
+    in
+    let field, value = match parse_string ~consume:All parser line with
+      | Ok pair -> pair | Error _ -> ("","")
     in
     match field with
     | "event" -> ({ st with cur_event = Some value }, None)
@@ -65,17 +61,15 @@ let feed st chunk =
   loop 0 st []
 
 let finish st =
-  let st =
-    if String.trim st.line_buf <> "" then
-      let st', _ = process_line { st with line_buf = "" } st.line_buf in
-      st'
-    else st
-  in
+  let line = st.line_buf in
+  let partial = String.trim line <> "" && line.[0] <> ':' in
+  let st = if partial then fst (process_line st line) else st in
   match st.cur_data with
-  | [] -> ([], st.cur_event <> None)
+  | [] -> ([], partial || st.cur_event <> None)
   | lines ->
       let data = String.concat "\n" (List.rev lines) in
       let ev = { event_type = st.cur_event; data } in
       (* If the final buffered frame is an explicit [DONE] sentinel, treat as clean EOF *)
-      let is_done = String.trim data = "[DONE]" in
+      let is_done = String.trim data = "[DONE]" &&
+        (not partial || String.starts_with ~prefix:"data:" line) in
       ([ ev ], not is_done)

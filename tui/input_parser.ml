@@ -1,15 +1,5 @@
-type mouse_button =
-  | Left
-  | Middle
-  | Right
-  | Wheel_up
-  | Wheel_down
-  | None_btn
-
-type mouse_kind =
-  | Press
-  | Release
-  | Move
+type mouse_button = Left | Middle | Right | Wheel_up | Wheel_down | None_btn
+type mouse_kind = Press | Release | Move
 
 type event =
   | Key_char of char
@@ -32,111 +22,126 @@ type event =
       row : int;
     }
 
+(* Count terminal CR, LF and CRLF without normalizing the payload. *)
 let count_lines s =
-  if s = "" then 0 else List.length (String.split_on_char '\n' s)
+  let lines = ref (if s = "" then 0 else 1) in
+  String.iteri (fun i -> function
+    | '\r' -> incr lines
+    | '\n' when i = 0 || s.[i - 1] <> '\r' -> incr lines
+    | _ -> ()) s;
+  !lines
 
-let find_sub ~haystack ~needle ~from =
-  let hlen = String.length haystack in
-  let nlen = String.length needle in
-  let rec loop i =
-    if i + nlen > hlen then None
-    else if String.sub haystack i nlen = needle then Some i
-    else loop (i + 1)
-  in
-  loop from
+let collapse line_count = line_count > 10
 
-let parse_sgr_mouse s start =
-  (* s.[start] is '<', format: <btn;col;rowM or <btn;col;rowm *)
-  let len = String.length s in
-  let rec find_end i =
-    if i >= len then None
-    else if s.[i] = 'M' || s.[i] = 'm' then Some (i, s.[i])
-    else find_end (i + 1)
-  in
-  match find_end (start + 1) with
-  | None -> None
-  | Some (end_idx, term) -> (
-      let body = String.sub s (start + 1) (end_idx - start - 1) in
-      match String.split_on_char ';' body with
-      | [ b_s; c_s; r_s ] -> (
-          match
-            (int_of_string_opt b_s, int_of_string_opt c_s, int_of_string_opt r_s)
-          with
-          | Some b, Some col, Some row ->
-              let is_motion = b land 32 <> 0 in
-              let is_wheel = b land 64 <> 0 in
-              let button =
-                if is_wheel then
-                  if b land 1 = 0 then Wheel_up else Wheel_down
-                else
-                  match b land 3 with
-                  | 0 -> Left
-                  | 1 -> Middle
-                  | 2 -> Right
-                  | _ -> None_btn
-              in
-              let kind =
-                if is_motion then Move
-                else if term = 'm' then Release
-                else Press
-              in
-              Some (Mouse { kind; button; col; row }, end_idx + 1)
-          | _ -> None)
+let sgr_mouse params final =
+  let number s =
+    if String.for_all (function '0'..'9' -> true | _ -> false) s then int_of_string_opt s
+    else None in
+  match String.split_on_char ';' params with
+  | [b; x; y] -> (
+      match number b, number x, number y with
+      | Some b, Some col, Some row when col > 0 && row > 0 ->
+          let button =
+            if b land 64 <> 0 then (if b land 1 = 0 then Wheel_up else Wheel_down)
+            else match b land 3 with
+              | 0 -> Left | 1 -> Middle | 2 -> Right | _ -> None_btn in
+          let kind = if b land 32 <> 0 then Move else if final = 'm' then Release else Press in
+          Some (Mouse {kind; button; col; row})
       | _ -> None)
+  | _ -> None
 
-let parse_bytes s =
-  let len = String.length s in
-  let rec loop i acc =
-    if i >= len then List.rev acc
-    else
-      match s.[i] with
-      | '\x1b' ->
-          if i + 1 >= len then loop (i + 1) (Key_esc :: acc)
-          else if s.[i + 1] = '[' then
-            (* Bracketed paste \x1b[200~ ... \x1b[201~ *)
-            if i + 6 <= len && String.sub s i 6 = "\x1b[200~" then
-              match find_sub ~haystack:s ~needle:"\x1b[201~" ~from:(i + 6) with
-              | Some end_pos ->
-                  let text = String.sub s (i + 6) (end_pos - (i + 6)) in
-                  let line_count = count_lines text in
-                  let ev =
-                    Paste { text; line_count; collapsed = line_count > 10 }
-                  in
-                  loop (end_pos + 6) (ev :: acc)
-              | None ->
-                  let text = String.sub s (i + 6) (len - (i + 6)) in
-                  let line_count = count_lines text in
-                  let ev =
-                    Paste { text; line_count; collapsed = line_count > 10 }
-                  in
-                  loop len (ev :: acc)
-            (* SGR mouse \x1b[<...M/m *)
-            else if i + 2 < len && s.[i + 2] = '<' then
-              match parse_sgr_mouse s (i + 2) with
-              | Some (ev, next_i) -> loop next_i (ev :: acc)
-              | None -> loop (i + 3) acc
-            (* Kitty Shift+Enter \x1b[13;2u *)
-            else if i + 7 <= len && String.sub s i 7 = "\x1b[13;2u" then
-              loop (i + 7) (Key_shift_enter :: acc)
-            (* Standard arrows & Shift+Tab *)
-            else if i + 2 < len then
-              match s.[i + 2] with
-              | 'A' -> loop (i + 3) (Key_up :: acc)
-              | 'B' -> loop (i + 3) (Key_down :: acc)
-              | 'C' -> loop (i + 3) (Key_right :: acc)
-              | 'D' -> loop (i + 3) (Key_left :: acc)
-              | 'Z' -> loop (i + 3) (Key_shift_tab :: acc)
-              | _ -> loop (i + 3) acc
-            else loop (i + 2) (Key_esc :: acc)
-          else if s.[i + 1] = '\r' || s.[i + 1] = '\n' then
-            loop (i + 2) (Key_shift_enter :: acc)
-          else loop (i + 1) (Key_esc :: acc)
-      | '\r' | '\n' -> loop (i + 1) (Key_enter :: acc)
-      | '\t' -> loop (i + 1) (Key_tab :: acc)
-      | '\x7f' | '\x08' -> loop (i + 1) (Key_backspace :: acc)
-      | c when Char.code c >= 1 && Char.code c <= 26 ->
-          let letter = Char.chr (Char.code c + Char.code 'a' - 1) in
-          loop (i + 1) (Key_ctrl letter :: acc)
-      | c -> loop (i + 1) (Key_char c :: acc)
+let csi_event params final =
+  match params, final with
+  | "", 'A' -> Some Key_up
+  | "", 'B' -> Some Key_down
+  | "", 'C' -> Some Key_right
+  | "", 'D' -> Some Key_left
+  | "", 'Z' -> Some Key_shift_tab
+  | "13;2", 'u' -> Some Key_shift_enter
+  | "27", 'u' -> Some Key_esc
+  | _, ('M' | 'm') when String.starts_with ~prefix:"<" params ->
+      sgr_mouse (String.sub params 1 (String.length params - 1)) final
+  | _ -> None
+
+type phase =
+  | Normal
+  | Escape
+  | Csi
+  | Skip_csi
+  | Ss3
+  | Control_string of bool
+  | Pasting of int
+
+type state = { mutable phase : phase; buf : Buffer.t }
+
+let create () = {phase=Normal; buf=Buffer.create 64}
+let waiting_for_escape state = state.phase = Escape
+let end_paste = "\x1b[201~"
+
+(* Reuse a single state for every read on a terminal, including modal reads.
+   An empty feed means an Escape-disambiguation timeout, not EOF. Never flush
+   a partial CSI or paste, even if the paste's end marker is split. *)
+let feed state bytes =
+  let events = ref [] in
+  let emit ev = events := ev :: !events in
+  let rec consume c =
+    match state.phase with
+    | Pasting matched ->
+        (* ESC occurs only at the start of the delimiter. Retain mismatched
+           candidate bytes verbatim, and never rescan earlier chunks. *)
+        Buffer.add_char state.buf c;
+        let matched =
+          if c = end_paste.[matched] then matched + 1
+          else if c = '\x1b' then 1 else 0 in
+        if matched < String.length end_paste then state.phase <- Pasting matched
+        else (
+          let text = Buffer.sub state.buf 0 (Buffer.length state.buf - matched) in
+          Buffer.reset state.buf;
+          state.phase <- Normal;
+          let line_count = count_lines text in
+          emit (Paste {text; line_count; collapsed=collapse line_count}))
+    | Control_string escaped ->
+        (* OSC/DCS/APC replies are not keystrokes. *)
+        if c = '\x07' || (escaped && c = '\\') then state.phase <- Normal
+        else state.phase <- Control_string (c = '\x1b')
+    | Csi | Skip_csi ->
+        if c = '\x1b' then state.phase <- Escape
+        else if c >= '@' && c <= '~' then (
+          let skip = state.phase = Skip_csi in
+          let params = Buffer.contents state.buf in
+          Buffer.clear state.buf;
+          state.phase <- Normal;
+          if not skip then (
+            if params = "200" && c = '~' then state.phase <- Pasting 0
+            else Option.iter emit (csi_event params c)))
+        else if c < ' ' || c > '?' || Buffer.length state.buf >= 64 then
+          state.phase <- Skip_csi
+        else Buffer.add_char state.buf c
+    | Ss3 ->
+        state.phase <- Normal;
+        Option.iter emit (csi_event "" c)
+    | Escape ->
+        state.phase <- Normal;
+        (match c with
+        | '[' -> Buffer.clear state.buf; state.phase <- Csi
+        | 'O' -> state.phase <- Ss3
+        | ']' | 'P' | '_' | '^' | 'X' -> state.phase <- Control_string false
+        | '\r' | '\n' -> emit Key_shift_enter
+        | _ -> emit Key_esc; consume c)
+    | Normal ->
+        match c with
+        | '\x1b' -> state.phase <- Escape
+        | '\r' | '\n' -> emit Key_enter
+        | '\t' -> emit Key_tab
+        | '\x7f' | '\x08' -> emit Key_backspace
+        | '\x01'..'\x1a' -> emit (Key_ctrl (Char.chr (Char.code c + Char.code 'a' - 1)))
+        | _ -> emit (Key_char c)
   in
-  loop 0 []
+  if bytes = "" && waiting_for_escape state then (state.phase <- Normal; emit Key_esc)
+  else String.iter consume bytes;
+  List.rev !events
+
+let parse_bytes bytes =
+  let state = create () in
+  let events = feed state bytes in
+  if waiting_for_escape state then events @ feed state "" else events

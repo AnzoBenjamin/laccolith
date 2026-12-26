@@ -6,6 +6,8 @@ event protocol, an explicit pure run state machine, a guarded workspace
 authority, and a first-class evidence model. The feature families below are the
 product target. [production-workplan.md](production-workplan.md) defines the
 dogfood-first milestone order and gates for building them.
+The [implementation audit](implementation-audit.md) distinguishes exercised
+paths from outstanding qualification work through Phase 6.
 
 ## Interaction and control
 
@@ -14,8 +16,14 @@ dogfood-first milestone order and gates for building them.
   and change views.
 - Headless JSON commands with the same events, receipts, terminal states, and
   stable exit codes (`0`–`6`) as the TUI.
-- Daily-driver ergonomics: mid-run `Esc` interrupt/steering, `/undo` and
-  `/rewind` via exact preimage receipts, `/fork` session branching, `!cmd`
+- Non-interactive approval review tied to the exact pending intent, denial
+  with feedback, cancellation and explicit reconciliation of interrupted
+  actions. One terminal outcome per run, with machine output separated
+  from diagnostics.
+- Scoped `Always` for eligible exact commands and follow-up edits, with
+  `/revoke`, expiry and no persistence across live sessions.
+- Daily-driver ergonomics: mid-run `Esc` interrupt/steering, receipt-based
+  `/undo`, transcript-only `/rewind`, `/fork` session branching, `!cmd`
   shell escape, `@file` fuzzy completion, image attachments, and stdin piping.
 - Plan, inspect, run, verify, investigate, review, replay, context, provider,
   trust, worktree, and session controls.
@@ -28,8 +36,10 @@ dogfood-first milestone order and gates for building them.
 
 ## Agent runtime
 
-- Explicit multi-step run hierarchy (`Session -> Turn -> Step -> Command`) over
+- Explicit multi-step run hierarchy (`Session -> Turn -> Step -> Command / Attempt`) over
   a pure state machine with mixed-approval parallel tool batch handling.
+- Stable call correlation and dependency order, bounded concurrency, shared
+  request and token budgets, and explicit outcomes on budget exhaustion.
 - Core built-in toolset: `read_file`, `edit_file` (structured search/replace
   and anchored patches), `create_file`, `delete_file`, `move_file`, `glob`,
   `list_dir`, `grep`, `run_command` (PTY/pipe + spill-to-CAS), `ask_user`, and
@@ -50,7 +60,12 @@ dogfood-first milestone order and gates for building them.
 
 ## Workspace and change authority
 
-- Workspace identity, trust policy, dirty state, leases, and worktree ownership.
+- Workspace identity, trust inspection, digest-pinned grants, revocation,
+  dirty state, expiring leases and worktree ownership.
+- Private host state outside repository control, protected paths and
+  disclosure checks on file mentions, instructions, images and remote reads.
+- Bounded child environments, closed inherited handles, process group
+  supervision and distinct process exit, cancellation and cleanup outcomes.
 - Whole file and scoped reads with exact digests and generation identities.
 - Direct guarded edits with preimage checks, write fences, no clobber behavior,
   exact postimages, and receipts.
@@ -58,7 +73,8 @@ dogfood-first milestone order and gates for building them.
 - Internal immutable baseline and candidate staging for verification.
 - Multi file transactions, rollback and recovery, external editor conflicts,
   symlink, FIFO, hardlink, directory replacement, and permission controls.
-- Publication from isolated work with explicit review and approval.
+- Publication from isolated work with full patch review, approval bound to
+  target preimages and base revision, and retained work on cleanup failure.
 
 ## Repository intelligence
 
@@ -80,6 +96,8 @@ dogfood-first milestone order and gates for building them.
   languages where a real engine and oracle are available.
 - Candidate staging, baseline and candidate execution, same scope comparison,
   bounded investigation, hypothesis budgets, witness reduction and replay.
+- Per-platform sandbox policies for file reads, writes, child processes and
+  network access, with enforcement probes and explicit unavailable results.
 - Honest maturity states for every tool and host profile. No version probe,
   generated result, callback simulation, or caller supplied success boolean
   qualifies a feature.
@@ -102,6 +120,14 @@ dogfood-first milestone order and gates for building them.
 - Goal-based setup wizard, credential references, OS keychain or environment
   integration, effective configuration view, provider probe, doctor, rotation,
   deletion, and headless CI setup.
+- One named route registry, per-purpose defaults,
+  distinct metadata and billable probes, and explicit destination changes.
+  Four native wire dialects are implemented: OpenAI Responses, OpenAI Chat
+  Completions, Anthropic Messages and Gemini. Azure, OpenRouter and Anthropic
+  compatibility reuse those dialects with narrower route-specific
+  qualification. Bedrock signing, Vertex identity, native LM Studio and
+  supervised CLI bridges are unavailable. See the
+  [route qualification matrix](provider-and-setup-plan.md#route-qualification-matrix).
 
 ## External tools and extensions
 
@@ -121,6 +147,10 @@ dogfood-first milestone order and gates for building them.
   and recovery receipts.
 - Content-addressed bounded artifacts (CAS) with private selectors, large tool
   output spilling, and redacted persistence.
+- Exact private recovery data kept separate from redacted transcripts,
+  checkpoint-aware retention, integrity checks and deletion controls.
+- Exclusive session resumption, crash reconciliation, rejection of unsupported
+  state, storage exhaustion handling and a release-time upgrade policy.
 - Separate `resume`, `replay`, `reexecute`, and `inspect` operations.
 - Local structured diagnostics, timing, resource counters, cleanup outcomes,
   and explicit user export. No hidden telemetry.

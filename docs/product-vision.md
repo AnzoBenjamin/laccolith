@@ -56,10 +56,10 @@ scrubbing. Full visual, glyph, theme, mouse, and keyboard specifications live
 in [tui-design.md](architecture/tui-design.md).
 
 It starts with a policy-selected read allowance and asks for approval via a
-non-jarring inline approval bar (`[y] Allow once`, `[a] Always allow` with
-exact AST-safe rule preview, `[d] Full diff`, `[n] Deny with feedback`) when a
-run crosses into writes, process execution, remote network targets, credential
-use, or publication.
+non-jarring inline approval bar (`[y] Allow once`, `[a] Always` for eligible
+live-session scopes, `[d] Full diff`, `[n] Deny with feedback`) when a
+run crosses into writes or process execution. `/revoke` clears repeat decisions.
+Publication and discard are always reviewed separately.
 
 Daily-driver interaction features include:
 
@@ -73,12 +73,12 @@ Daily-driver interaction features include:
   light/dark adaptive themes with `NO_COLOR` and `TERM=dumb` support.
 - **Mid-run steering & interrupt:** press `Esc` to cancel an active stream or
   child process, or queue a steering message without losing settled steps.
-- **Safe rollback & branching:** `/undo` and `/rewind` roll back direct edits
-  using recorded preimage receipts (with conflict detection if edited
-  externally); `/fork` branches a session from any checkpoint.
+- **Safe rollback & branching:** `/undo` compensates a guarded file change
+  using its receipt, with conflict detection. `/rewind` changes conversation
+  context only; `/fork` branches history without inheriting live grants.
 - **Fast input ergonomics:** `@file` fuzzy completion, clipboard/file image
   attachments, large-paste collapsing, `Ctrl+G` `$EDITOR` handoff, `!cmd` local
-  shell escape, and Unix stdin piping (`git diff | laccolith -p "review this"`).
+  shell escape, and Unix stdin piping (`git diff | laccolith -p -`).
 - **Quiet, high-signal evidence:** ordinary prose stays clean without noisy
   banners; observations appear as subtle metadata lines; checks and claims
   display crisp color-independent pills (`verified`, `validated`, `incomplete`,

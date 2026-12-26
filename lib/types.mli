@@ -25,7 +25,11 @@ end
 
 module Id : sig
   type workspace
+  type session
   type run
+  type command
+  type attempt
+  type claim
   type turn
   type step
   type call
@@ -35,6 +39,10 @@ module Id : sig
   type 'a t
 
   val workspace : string -> workspace t
+  val session : string -> session t
+  val command : string -> command t
+  val attempt : string -> attempt t
+  val claim : string -> claim t
   val run : string -> run t
   val turn : string -> turn t
   val step : string -> step t
@@ -46,7 +54,7 @@ module Id : sig
   val equal : 'a t -> 'a t -> bool
 end
 
-module Capability : sig
+module Make_capability () : sig
   type read_scope =
     | Whole
     | Lines of { start_line : int; end_line : int }

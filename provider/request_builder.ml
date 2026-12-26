@@ -12,6 +12,18 @@ type resolved_route = {
   store_remote : bool;
 }
 
+type model_metadata = {
+  id : string;
+  context_window_tokens : int option;
+  max_input_tokens : int option;
+  max_output_tokens : int option;
+  input_price : string option;
+  output_price : string option;
+  input_modalities : string list option;
+  output_modalities : string list option;
+  tool_calling : bool option;
+}
+
 type provider_preset = {
   preset_name : string;
   dialect : string;
@@ -53,7 +65,7 @@ let all_presets =
       base_url = "https://api.openai.com/v1";
       default_model = "gpt-5";
       credential_ref = "env:OPENAI_API_KEY";
-      description = "OpenAI Responses API native (store:false zero-retention)";
+      description = "OpenAI Responses API native (store:false)";
     };
     {
       preset_name = "gemini";
@@ -65,7 +77,7 @@ let all_presets =
     };
     {
       preset_name = "openrouter";
-      dialect = "openai_chat_completions";
+      dialect = "openai_responses";
       base_url = "https://openrouter.ai/api/v1";
       default_model = "anthropic/claude-sonnet-4";
       credential_ref = "env:OPENROUTER_API_KEY";
@@ -117,17 +129,6 @@ let find_preset name =
   let needle = String.lowercase_ascii (String.trim name) in
   List.find_opt (fun p -> p.preset_name = needle) all_presets
 
-let render_user_config_toml ~name ~dialect ~base_url ~model ~credential_ref =
-  Printf.sprintf
-    "# Laccolith user-global BYOK provider route (never put raw API keys here)\n\
-     name = \"%s\"\n\
-     dialect = \"%s\"\n\
-     base_url = \"%s\"\n\
-     model = \"%s\"\n\
-     credential_ref = \"%s\"\n\
-     tls_verify = true\n"
-    name dialect base_url model credential_ref
-
 let json_escape s =
   let buf = Buffer.create (String.length s + 16) in
   String.iter
@@ -147,17 +148,41 @@ let strip_trailing_slash s =
   let len = String.length s in
   if len > 0 && s.[len - 1] = '/' then String.sub s 0 (len - 1) else s
 
-let contains_ci ~needle hay =
-  let n = String.lowercase_ascii needle in
-  let h = String.lowercase_ascii hay in
-  let nl = String.length n in
-  let hl = String.length h in
-  let rec loop i =
-    if i + nl > hl then false
-    else if String.sub h i nl = n then true
-    else loop (i + 1)
-  in
-  nl > 0 && loop 0
+(* Recognize only known endpoints of validated routes. Neither the route's
+   display name nor a word in its path determines its authentication scheme. *)
+type endpoint = Azure_openai | Anthropic | Openrouter | Loopback | Other
+
+let valid_resource label =
+  let n = String.length label in
+  n > 0 && n <= 63 && label.[0] <> '-' && label.[n-1] <> '-'
+  && String.for_all (function 'a'..'z' | '0'..'9' | '-' -> true | _ -> false) label
+
+let loopback authority =
+  List.exists (fun host ->
+    let prefix = host ^ ":" in
+    authority = host || (String.starts_with ~prefix authority &&
+      let n = String.length prefix in
+      let port = String.sub authority n (String.length authority - n) in
+      String.for_all (function '0'..'9' -> true | _ -> false) port &&
+      match int_of_string_opt port with Some p -> p > 0 && p <= 65535 | None -> false))
+    ["127.0.0.1"; "localhost"; "[::1]"]
+
+let endpoint base_url =
+  match String.split_on_char '/' base_url with
+  | ("https:" | "http:" as scheme) :: "" :: authority :: path ->
+      let authority = String.lowercase_ascii authority in
+      if loopback authority then Loopback
+      else if scheme <> "https:" then Other
+      else
+        let host = if String.ends_with ~suffix:":443" authority then
+            String.sub authority 0 (String.length authority - 4) else authority in
+        (match String.split_on_char '.' host, path with
+         | [resource; "openai"; "azure"; "com"], ["openai"; "v1"]
+             when valid_resource resource -> Azure_openai
+         | ["api"; "anthropic"; "com"], ["v1"] -> Anthropic
+         | ["openrouter"; "ai"], _ -> Openrouter
+         | _ -> Other)
+  | _ -> Other
 
 let endpoint_url ~dialect ~base_url ~model =
   let clean = strip_trailing_slash base_url in
@@ -168,14 +193,18 @@ let endpoint_url ~dialect ~base_url ~model =
   | Providers.Google_gemini ->
       Printf.sprintf "%s/models/%s:streamGenerateContent?alt=sse" clean model
 
+let with_model (route : resolved_route) model =
+  let url = endpoint_url ~dialect:route.dialect ~base_url:route.base_url ~model in
+  {route with model; url}
+
 let route_of_user_config ~name ~dialect ~base_url ~model ~credential_ref =
   let dialect_t =
-    match String.lowercase_ascii (String.trim dialect) with
-    | "openai_chat_completions" | "openai-compatible" ->
-        Providers.Openai_chat_completions
-    | "anthropic_messages" | "anthropic" -> Providers.Anthropic_messages
-    | "google_gemini" | "gemini" -> Providers.Google_gemini
-    | _ -> Providers.Openai_responses
+    match dialect with
+    | "openai_chat_completions" -> Providers.Openai_chat_completions
+    | "anthropic_messages" -> Providers.Anthropic_messages
+    | "google_gemini" -> Providers.Google_gemini
+    | "openai_responses" -> Providers.Openai_responses
+    | _ -> invalid_arg "expected a validated provider dialect"
   in
   let clean_base = strip_trailing_slash (String.trim base_url) in
   let ref_s = String.trim credential_ref in
@@ -208,159 +237,25 @@ let route_of_user_config ~name ~dialect ~base_url ~model ~credential_ref =
     store_remote = false;
   }
 
-let resolve_default_route () =
-  match Sys.getenv_opt "COMMANDCODE_API_KEY" with
-  | Some key when String.trim key <> "" ->
-      let base_url =
-        Option.value ~default:"https://api.commandcode.ai/provider/v1"
-          (Sys.getenv_opt "LACCOLITH_BASE_URL")
-        |> strip_trailing_slash
-      in
-      let model =
-        match Sys.getenv_opt "LACCOLITH_MODEL" with
-        | Some m when String.trim m <> "" -> String.trim m
-        | _ -> (
-            match Sys.getenv_opt "COMMANDCODE_MODEL" with
-            | Some m when String.trim m <> "" -> String.trim m
-            | _ -> "auto")
-      in
-      {
-        name = "commandcode";
-        dialect = Providers.Openai_chat_completions;
-        base_url;
-        url = base_url ^ "/chat/completions";
-        model;
-        credential_source = "env:COMMANDCODE_API_KEY";
-        api_key = Some (String.trim key);
-        requires_auth = true;
-        store_remote = false;
-      }
-  | _ -> (
-      match Sys.getenv_opt "ANTHROPIC_API_KEY" with
-      | Some key when String.trim key <> "" ->
-          let base_url = "https://api.anthropic.com/v1" in
-          {
-            name = "anthropic-native";
-            dialect = Providers.Anthropic_messages;
-            base_url;
-            url = base_url ^ "/messages";
-            model =
-              Option.value ~default:"claude-sonnet-4-20250514"
-                (Sys.getenv_opt "LACCOLITH_MODEL");
-            credential_source = "env:ANTHROPIC_API_KEY";
-            api_key = Some (String.trim key);
-            requires_auth = true;
-            store_remote = false;
-          }
-      | _ -> (
-          match Sys.getenv_opt "OPENAI_API_KEY" with
-          | Some key when String.trim key <> "" ->
-              let base_url = "https://api.openai.com/v1" in
-              {
-                name = "openai-responses";
-                dialect = Providers.Openai_responses;
-                base_url;
-                url = base_url ^ "/responses";
-                model =
-                  Option.value ~default:"gpt-5"
-                    (Sys.getenv_opt "LACCOLITH_MODEL");
-                credential_source = "env:OPENAI_API_KEY";
-                api_key = Some (String.trim key);
-                requires_auth = true;
-                store_remote = false;
-              }
-          | _ -> (
-              match Sys.getenv_opt "GEMINI_API_KEY" with
-              | Some key when String.trim key <> "" ->
-                  let base_url =
-                    "https://generativelanguage.googleapis.com/v1beta"
-                  in
-                  let model =
-                    Option.value ~default:"gemini-2.5-pro"
-                      (Sys.getenv_opt "LACCOLITH_MODEL")
-                  in
-                  {
-                    name = "gemini-native";
-                    dialect = Providers.Google_gemini;
-                    base_url;
-                    url =
-                      endpoint_url ~dialect:Providers.Google_gemini ~base_url
-                        ~model;
-                    model;
-                    credential_source = "env:GEMINI_API_KEY";
-                    api_key = Some (String.trim key);
-                    requires_auth = true;
-                    store_remote = false;
-                  }
-              | _ -> (
-                  match Sys.getenv_opt "OPENROUTER_API_KEY" with
-                  | Some key when String.trim key <> "" ->
-                      let base_url = "https://openrouter.ai/api/v1" in
-                      {
-                        name = "openrouter";
-                        dialect = Providers.Openai_chat_completions;
-                        base_url;
-                        url = base_url ^ "/chat/completions";
-                        model =
-                          Option.value ~default:"anthropic/claude-sonnet-4"
-                            (Sys.getenv_opt "LACCOLITH_MODEL");
-                        credential_source = "env:OPENROUTER_API_KEY";
-                        api_key = Some (String.trim key);
-                        requires_auth = true;
-                        store_remote = false;
-                      }
-                  | _ -> (
-                      match Sys.getenv_opt "OLLAMA_HOST" with
-                      | Some host when String.trim host <> "" ->
-                          let base_url =
-                            strip_trailing_slash (String.trim host) ^ "/v1"
-                          in
-                          {
-                            name = "ollama-local";
-                            dialect = Providers.Openai_chat_completions;
-                            base_url;
-                            url = base_url ^ "/chat/completions";
-                            model =
-                              Option.value ~default:"qwen2.5-coder:14b"
-                                (Sys.getenv_opt "LACCOLITH_MODEL");
-                            credential_source = "none (local)";
-                            api_key = None;
-                            requires_auth = false;
-                            store_remote = false;
-                          }
-                      | _ ->
-                          {
-                            name = "unconfigured";
-                            dialect = Providers.Openai_responses;
-                            base_url = "https://api.openai.com/v1";
-                            url = "https://api.openai.com/v1/responses";
-                            model = "none";
-                            credential_source =
-                              "none (set COMMANDCODE_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or OLLAMA_HOST)";
-                            api_key = None;
-                            requires_auth = true;
-                            store_remote = false;
-                          })))))
+(* A key in the environment supplies a selected route, not a destination.
+   In particular, removing the final route must leave the client offline. *)
+let unconfigured = {
+  name="unconfigured"; dialect=Providers.Openai_responses;
+  base_url=""; url=""; model="none"; credential_source="none";
+  api_key=None; requires_auth=true; store_remote=false;
+}
 
 let route_is_ready (r : resolved_route) =
   (not r.requires_auth) || Option.is_some r.api_key
 
 let capabilities_of_route (r : resolved_route) =
   let losses = ref [] in
-  let is_local =
-    contains_ci ~needle:"127.0.0.1" r.base_url
-    || contains_ci ~needle:"localhost" r.base_url
-  in
-  let is_anthropic_compat =
-    r.dialect = Providers.Openai_chat_completions
-    && (contains_ci ~needle:"anthropic" r.base_url
-       || contains_ci ~needle:"anthropic-compat" r.name)
-  in
-  if is_anthropic_compat then
+  let profile = endpoint r.base_url in
+  if r.dialect = Providers.Openai_chat_completions && profile = Anthropic then
     losses :=
       "Anthropic OpenAI-compat loses explicit cache_control ephemeral breakpoints (prefer dialect=anthropic_messages)"
       :: !losses;
-  if is_local then
+  if profile = Loopback && List.mem r.dialect [Providers.Openai_chat_completions; Openai_responses] then
     losses :=
       "Local OpenAI-compatible runtime may omit server-side prompt cache accounting"
       :: !losses;
@@ -374,7 +269,7 @@ let capabilities_of_route (r : resolved_route) =
       || r.dialect = Providers.Openai_responses
       || r.dialect = Providers.Google_gemini;
     supports_tool_calling = true;
-    supports_remote_store_off = r.dialect = Providers.Openai_responses;
+    supports_remote_store_off = r.dialect = Providers.Openai_responses && profile <> Openrouter;
     requires_auth = r.requires_auth;
     feature_losses = List.rev !losses;
   }
@@ -385,214 +280,299 @@ let dialect_to_string = function
   | Providers.Anthropic_messages -> "anthropic_messages"
   | Providers.Google_gemini -> "google_gemini"
 
+let credential_kind (r : resolved_route) =
+  if not r.requires_auth then "none"
+  else if String.starts_with ~prefix:"env:" r.credential_source then "env"
+  else if String.starts_with ~prefix:"keychain:" r.credential_source then "keychain (unavailable)"
+  else "unavailable"
+
 let redacted_summary (r : resolved_route) =
   Printf.sprintf
     "route=%s dialect=%s model=%s endpoint=%s credential=%s configured=%b remote_store=%b"
-    r.name (dialect_to_string r.dialect) r.model r.url r.credential_source
+    r.name (dialect_to_string r.dialect) r.model r.base_url (credential_kind r)
     (route_is_ready r) r.store_remote
 
-let extract_field_strings ~key json =
-  let pat = Printf.sprintf {|"%s"|} key in
-  let plen = String.length pat in
-  let jlen = String.length json in
-  let rec find i acc =
-    if i + plen > jlen then List.rev acc
-    else if String.sub json i plen = pat then
-      let rec skip j =
-        if j < jlen && (json.[j] = ' ' || json.[j] = '\t' || json.[j] = ':')
-        then skip (j + 1)
-        else j
-      in
-      let start = skip (i + plen) in
-      if start < jlen && json.[start] = '"' then
-        match String.index_from_opt json (start + 1) '"' with
-        | Some stop ->
-            let id = String.sub json (start + 1) (stop - start - 1) in
-            let acc =
-              if id <> "" && not (List.mem id acc) then id :: acc else acc
-            in
-            find (stop + 1) acc
-        | None -> List.rev acc
-      else find (i + 1) acc
-    else find (i + 1) acc
-  in
-  find 0 []
+let model_field key = function
+  | `Assoc fields -> Option.value ~default:`Null (List.assoc_opt key fields)
+  | _ -> `Null
 
-let extract_model_ids json =
-  match extract_field_strings ~key:"id" json with
-  | [] ->
-      (* Google Gemini /models returns "name": "models/gemini-..." *)
-      extract_field_strings ~key:"name" json
-      |> List.filter_map (fun s ->
-             if String.length s > 7 && String.sub s 0 7 = "models/" then
-               Some (String.sub s 7 (String.length s - 7))
-             else None)
-  | ids -> ids
+let first_int fields =
+  let rec find = function
+    | [] -> None
+    | `Int n :: _ when n > 0 && n <= 10_000_000 -> Some n
+    | _ :: rest -> find rest in
+  find fields
 
-let build_headers (r : resolved_route) =
+let optional_string keys obj =
+  let rec find = function
+    | [] -> None
+    | `String s :: _ when String.trim s <> "" -> Some (String.trim s)
+    | `Int n :: _ -> Some (string_of_int n)
+    | `Float n :: _ when Float.is_finite n -> Some (Printf.sprintf "%.12g" n)
+    | _ :: rest -> find rest in
+  find (List.map (fun key -> model_field key obj) keys)
+
+let optional_strings keys obj =
+  let rec find = function
+    | [] -> None
+    | `List values :: _ ->
+        let strings = List.filter_map (function `String s when s <> "" -> Some s | _ -> None) values in
+        if strings = [] then None else Some strings
+    | _ :: rest -> find rest in
+  find (List.map (fun key -> model_field key obj) keys)
+
+let model_id ~gemini_names obj =
+  (* IDs are opaque. Only Gemini's resource name is relative to /models/. *)
+  let id = match model_field "id" obj, model_field "name" obj with
+    | `String id, _ -> id
+    | `Null, `String name when gemini_names && String.starts_with ~prefix:"models/" name ->
+        String.sub name 7 (String.length name - 7)
+    | `Null, `String name -> name
+    | _ -> "" in
+  if String.trim id = "" || String.exists (fun c -> c < ' ') id then None else Some id
+
+let metadata_of_model ~gemini_names obj =
+  match model_id ~gemini_names obj with
+  | None -> None
+  | Some id ->
+      let top = model_field "top_provider" obj in
+      let pricing = model_field "pricing" obj in
+      let architecture = model_field "architecture" obj in
+      let supported = optional_strings ["supported_parameters"] obj in
+      let tool_calling = match model_field "supports_tools" obj with
+        | `Bool value -> Some value
+        | _ when Option.fold ~none:false ~some:(List.exists (fun s ->
+            s = "tools" || s = "tool_choice" || s = "function_calling")) supported -> Some true
+        | _ -> None in
+      Some {
+        id;
+        context_window_tokens = first_int [
+          model_field "context_length" obj; model_field "context_window" obj;
+          model_field "context_length" top];
+        max_input_tokens = first_int [
+          model_field "max_input_tokens" obj; model_field "input_token_limit" obj;
+          model_field "inputTokenLimit" obj];
+        max_output_tokens = first_int [
+          model_field "max_output_tokens" obj; model_field "max_completion_tokens" obj;
+          model_field "outputTokenLimit" obj; model_field "max_completion_tokens" top];
+        input_price = optional_string ["prompt"] pricing;
+        output_price = optional_string ["completion"] pricing;
+        input_modalities = optional_strings ["input_modalities"] architecture;
+        output_modalities = optional_strings ["output_modalities"] architecture;
+        tool_calling;
+      }
+
+let extract_model_catalog ?dialect json =
+  let open Yojson.Basic.Util in
+  try
+    let obj = Stream_json.parse json in
+    let gemini_names, rows = match member "data" obj with
+      | `List rows -> false, rows
+      | _ -> true, (member "models" obj |> to_list) in
+    let gemini_names = match dialect with
+      | Some d -> d = Providers.Google_gemini
+      | None -> gemini_names in
+    List.filter_map (metadata_of_model ~gemini_names) rows
+  with Stream_json.Malformed | Type_error _ -> []
+
+let extract_model_ids json = List.map (fun m -> m.id) (extract_model_catalog json)
+
+let anthropic_default_output = 4096
+
+(* Anthropic requires an explicit max_tokens. Use the same allowance when
+   reserving a share of a combined window and when encoding that request.
+   Other dialects retain their native defaults on the wire. *)
+let output_allowance ?dialect metadata =
+  let output = match dialect with
+    | Some Providers.Anthropic_messages ->
+        Some (min anthropic_default_output
+                (Option.value ~default:anthropic_default_output metadata.max_output_tokens))
+    | _ -> metadata.max_output_tokens in
+  match output, metadata.context_window_tokens with
+  | Some n, Some window -> Some (min n (max 1 (window / 2)))
+  | _ -> output
+
+let model_input_budget_tokens ?dialect metadata =
+  let remaining = Option.map (fun window ->
+    window - Option.value ~default:0 (output_allowance ?dialect metadata))
+    metadata.context_window_tokens in
+  (* A separate input ceiling already excludes output. Apply estimator
+     headroom once, after choosing the tighter applicable constraint. *)
+  let limit = match remaining, metadata.max_input_tokens with
+    | Some a, Some b -> Some (min a b)
+    | None, input -> input
+    | combined, None -> combined in
+  Option.map (fun n -> n * 9 / 10) limit
+
+let request_input_budget_tokens (route : resolved_route) metadata =
+  Option.bind metadata (model_input_budget_tokens ~dialect:route.dialect)
+
+let find_model_metadata catalog id = List.find_opt (fun m -> m.id = id) catalog
+
+let route_headers (r : resolved_route) =
   let key = Option.value ~default:"" r.api_key in
-  let base =
-    [ "Content-Type: application/json"; "Accept: text/event-stream" ]
-  in
+  let base = if r.dialect = Providers.Anthropic_messages then
+      ["anthropic-version: 2023-06-01"] else [] in
   let auth =
     if not r.requires_auth then []
     else
       match r.dialect with
       | Providers.Openai_responses | Providers.Openai_chat_completions ->
-          if contains_ci ~needle:"azure" r.base_url then [ "api-key: " ^ key ]
+          if endpoint r.base_url = Azure_openai &&
+             r.url = endpoint_url ~dialect:r.dialect ~base_url:r.base_url ~model:r.model
+          then [ "api-key: " ^ key ]
           else [ "Authorization: Bearer " ^ key ]
-      | Providers.Anthropic_messages ->
-          [ "anthropic-version: 2023-06-01"; "x-api-key: " ^ key ]
+      | Providers.Anthropic_messages -> [ "x-api-key: " ^ key ]
       | Providers.Google_gemini -> [ "x-goog-api-key: " ^ key ]
   in
-  Array.of_list (base @ auth)
+  base @ auth
 
-let fetch_models (r : resolved_route) =
+let build_headers r =
+  Array.of_list ("Content-Type: application/json" :: "Accept: text/event-stream" :: route_headers r)
+
+let fetch_model_catalog (r : resolved_route) =
   if not (route_is_ready r) then Error "route_unconfigured"
   else
-    let key = Option.value ~default:"" r.api_key in
-    let headers =
-      if not r.requires_auth then [||]
-      else
-        match r.dialect with
-        | Providers.Anthropic_messages ->
-            [| "anthropic-version: 2023-06-01"; "x-api-key: " ^ key |]
-        | Providers.Google_gemini -> [| "x-goog-api-key: " ^ key |]
-        | Providers.Openai_responses | Providers.Openai_chat_completions ->
-            if contains_ci ~needle:"azure" r.base_url then
-              [| "api-key: " ^ key |]
-            else [| "Authorization: Bearer " ^ key |]
-    in
-    let res =
-      Laccolith_sys.Http.get ~url:(r.base_url ^ "/models") ~headers
-        ~timeout_ms:15000
-    in
-    if res.curl_code <> 0 then
-      Error (Printf.sprintf "transport_error(%s)" res.error_message)
+    let headers = Array.of_list ("Accept: application/json" :: route_headers r) in
+    let res = Laccolith_sys.Http.get ~url:(r.base_url ^ "/models") ~headers ~timeout_ms:15000 in
+    if res.curl_code <> 0 then Error (Printf.sprintf "transport_error(curl=%d)" res.curl_code)
     else if res.http_status < 200 || res.http_status >= 300 then
-      Error (Printf.sprintf "http_%d: %s" res.http_status res.body)
-    else Ok (extract_model_ids res.body)
+      Error (Printf.sprintf "http_%d" res.http_status)
+    else match extract_model_catalog ~dialect:r.dialect res.body with
+      | [] -> Error "empty_or_invalid_catalog"
+      | models -> Ok models
 
-let transcript_to_messages ~suffix_text transcript =
-  let items =
-    List.map
-      (function
-        | User_msg s -> ("user", s)
-        | Assistant_msg s -> ("assistant", s)
-        | Tool_exchange { tool_name; arguments; result; _ } ->
-            ( "user",
-              Printf.sprintf "[tool:%s args=%s]\n%s" tool_name arguments result
-            ))
-      transcript
+let fetch_models route = Result.map (List.map (fun m -> m.id)) (fetch_model_catalog route)
+
+let native_tools (dialect : Providers.dialect) =
+  let open Laccolith_core.Tool_registry in
+  let strings xs = `List (List.map (fun s -> `String s) xs) in
+  let rec property_schema = function
+    | String -> ["type", `String "string"]
+    | Enum xs -> ["type", `String "string"; "enum", strings xs]
+    | Object_array fields ->
+        let required = List.filter_map (fun f -> if f.required then Some f.key else None) fields in
+        ["type", `String "array"; "items", `Assoc (
+          ["type", `String "object";
+           "properties", `Assoc (List.map (fun f -> f.key, `Assoc (property_schema f.kind)) fields)]
+          @ (if dialect = Google_gemini then [] else ["additionalProperties", `Bool false])
+          @ (if required=[] then [] else ["required", strings required]))] in
+  let property field = field.key, `Assoc (property_schema field.kind) in
+  let declaration schema =
+    let required = List.filter_map (fun f -> if f.required then Some f.key else None) schema.fields in
+    (* Gemini's parameters use a subset of OpenAPI, not full JSON Schema.
+       The host enforces closed objects regardless of wire support. *)
+    let closed = if dialect = Google_gemini then [] else ["additionalProperties", `Bool false] in
+    let params = `Assoc (["type", `String "object";
+      "properties", `Assoc (List.map property schema.fields)] @ closed @
+      (if required = [] then [] else ["required", strings required])) in
+    let key = if dialect = Anthropic_messages then "input_schema" else "parameters" in
+    let fn = ["name", `String schema.name; "description", `String schema.description; key, params] in
+    match dialect with
+    | Openai_responses -> `Assoc (("type", `String "function") :: fn)
+    | Openai_chat_completions -> `Assoc ["type", `String "function"; "function", `Assoc fn]
+    | Anthropic_messages | Google_gemini -> `Assoc fn
   in
-  if String.trim suffix_text = "" then items
-  else
-    match List.rev items with
-    | ("user", last) :: rest ->
-        List.rev (("user", last ^ "\n\n" ^ suffix_text) :: rest)
-    | _ -> items @ [ ("user", suffix_text) ]
+  let declarations = `List (List.map declaration schemas) in
+  match dialect with
+  | Google_gemini -> `List [`Assoc ["functionDeclarations", declarations]]
+  | _ -> declarations
+
+let native_history dialect compiled =
+  let open Laccolith_core.Types in
+  let message role content = `Assoc ["role",`String role;"content",content] in
+  let parts role blocks = `Assoc ["role",`String role;"parts",`List blocks] in
+  let plain role text = match dialect with
+    | Providers.Google_gemini -> parts (if role="assistant" then "model" else role)
+        [`Assoc ["text",`String text]]
+    | _ -> message role (`String text)
+  in
+  (* Step_boundary is a journal projection marker, never provider content.
+     Only the exchanges inside a single model step form one tool batch. *)
+  let rec group text calls results = function
+    | Tool_exchange {call_id;tool_name;arguments;result} :: tail ->
+        let id = `String (Id.to_string call_id) and name = `String tool_name in
+        let input = Yojson.Basic.from_string arguments in
+        let output = `String result in
+        let call, response = match dialect with
+          | Anthropic_messages ->
+              `Assoc ["type",`String "tool_use";"id",id;"name",name;"input",input],
+              `Assoc ["type",`String "tool_result";"tool_use_id",id;"content",output]
+          | Google_gemini ->
+              `Assoc ["functionCall",`Assoc ["id",id;"name",name;"args",input]],
+              `Assoc ["functionResponse",`Assoc ["id",id;"name",name;"response",`Assoc ["result",output]]]
+          | Openai_responses ->
+              `Assoc ["type",`String "function_call";"call_id",id;"name",name;"arguments",`String arguments],
+              `Assoc ["type",`String "function_call_output";"call_id",id;"output",output]
+          | Openai_chat_completions ->
+              `Assoc ["id",id;"type",`String "function";"function",
+                `Assoc ["name",name;"arguments",`String arguments]],
+              `Assoc ["role",`String "tool";"tool_call_id",id;"content",output]
+        in group text (call::calls) (response::results) tail
+    | remaining ->
+        let calls = List.rev calls and results = List.rev results in
+        let prefix f = List.map f (Option.to_list text) in
+        let batch = match dialect with
+          | Anthropic_messages ->
+              let content = prefix (fun t -> `Assoc ["type",`String "text";"text",`String t]) @ calls in
+              [message "assistant" (`List content);message "user" (`List results)]
+          | Google_gemini ->
+              let content = prefix (fun t -> `Assoc ["text",`String t]) @ calls in
+              [parts "model" content;parts "user" results]
+          | Openai_responses -> prefix (plain "assistant") @ calls @ results
+          | Openai_chat_completions ->
+              let content = prefix (fun t -> "content",`String t) in
+              `Assoc (["role",`String "assistant";"tool_calls",`List calls] @ content) :: results
+        in batch @ history remaining
+  and history = function
+    | [] -> []
+    | [User_msg text] -> [plain "user" (text ^ "\n\n" ^ compiled.suffix_text)]
+    | User_msg text :: tail -> plain "user" text :: history tail
+    | Assistant_msg text :: Step_boundary :: (Tool_exchange _ :: _ as batch)
+    | Assistant_msg text :: (Tool_exchange _ :: _ as batch) -> group (Some text) [] [] batch
+    | Assistant_msg text :: tail -> plain "assistant" text :: history tail
+    | Step_boundary :: tail -> history tail
+    | Tool_exchange _ :: _ as all -> group None [] [] all
+  in history compiled.transcript
+
+let encode ?(include_tools=false) ?store_remote ?(max_tokens=anthropic_default_output)
+    ?max_output_tokens ~model ~compiled dialect =
+  let open Yojson.Basic in
+  let history = native_history dialect compiled in
+  let model = "model",`String model and stream = "stream",`Bool true in
+  let system = `String compiled.prefix_text in
+  let fields = match dialect with
+    | Openai_responses ->
+        let fields = [model;stream;"instructions",system;"input",`List history] in
+        let fields = Option.fold ~none:fields ~some:(fun n -> fields @ ["max_output_tokens",`Int n]) max_output_tokens in
+        (match store_remote with None -> fields | Some store -> ("store",`Bool store)::fields)
+    | Openai_chat_completions ->
+        let sys = `Assoc ["role",`String "system";"content",system] in
+        let fields = [model;stream;"messages",`List (sys::history)] in
+        Option.fold ~none:fields ~some:(fun n -> fields @ ["max_completion_tokens",`Int n]) max_output_tokens
+    | Anthropic_messages ->
+        [model;stream;"max_tokens",`Int (Option.value ~default:max_tokens max_output_tokens);"messages",`List history;
+         "system",`List [`Assoc ["type",`String "text";"text",system;
+            "cache_control",`Assoc ["type",`String "ephemeral"]]]]
+    | Google_gemini ->
+        let fields = ["systemInstruction",`Assoc ["parts",`List [`Assoc ["text",system]]];
+         "contents",`List history] in
+        Option.fold ~none:fields ~some:(fun n -> fields @ ["generationConfig",`Assoc ["maxOutputTokens",`Int n]]) max_output_tokens
+  in
+  to_string (`Assoc (if include_tools then ("tools",native_tools dialect)::fields else fields))
+
+let build_request_body ?include_tools ?metadata (r : resolved_route) ~compiled =
+  let store_remote = if endpoint r.base_url = Openrouter then None else Some r.store_remote in
+  let max_output_tokens = Option.bind metadata (output_allowance ~dialect:r.dialect) in
+  encode ?include_tools ?store_remote ?max_output_tokens ~model:r.model ~compiled r.dialect
 
 let build_openai_responses_body ~model ~store_remote ~compiled =
-  let msgs =
-    transcript_to_messages ~suffix_text:compiled.suffix_text compiled.transcript
-  in
-  let input_json =
-    msgs
-    |> List.map (fun (role, content) ->
-           Printf.sprintf {|{"role":"%s","content":"%s"}|} role
-             (json_escape content))
-    |> String.concat ","
-  in
-  Printf.sprintf
-    {|{"model":"%s","stream":true,"store":%b,"instructions":"%s","input":[%s]}|}
-    (json_escape model) store_remote
-    (json_escape compiled.prefix_text)
-    input_json
+  encode ~model ~store_remote ~compiled Openai_responses
 
-let builtin_tools_json =
-  {|[{"type":"function","function":{"name":"read_file","description":"Read a workspace file via openat/O_NOFOLLOW","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"list_dir","description":"List entries in a workspace directory","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"edit_file","description":"Apply an exact search/replace edit to a workspace file","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}}},{"type":"function","function":{"name":"create_file","description":"Create or write a new workspace file atomically","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"delete_file","description":"Delete a workspace file (archiving its preimage in CAS)","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"move_file","description":"Move/rename a workspace file atomically","parameters":{"type":"object","properties":{"src":{"type":"string"},"dst":{"type":"string"}},"required":["src","dst"]}}},{"type":"function","function":{"name":"glob","description":"List workspace files respecting .gitignore","parameters":{"type":"object","properties":{"pattern":{"type":"string"}}}}},{"type":"function","function":{"name":"grep","description":"Search workspace files for a substring","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},{"type":"function","function":{"name":"outline","description":"Extract structural symbols from a workspace file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"run_command","description":"Run a bounded command in the workspace","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]|}
-
-let build_openai_chat_body ?(include_tools = false) ~model ~compiled () =
-  let msgs =
-    ref
-      [
-        Printf.sprintf {|{"role":"system","content":"%s"}|}
-          (json_escape compiled.prefix_text);
-      ]
-  in
-  List.iter
-    (function
-      | User_msg s ->
-          msgs :=
-            Printf.sprintf {|{"role":"user","content":"%s"}|} (json_escape s)
-            :: !msgs
-      | Assistant_msg s ->
-          msgs :=
-            Printf.sprintf {|{"role":"assistant","content":"%s"}|}
-              (json_escape s)
-            :: !msgs
-      | Tool_exchange { call_id; tool_name; arguments; result } ->
-          let cid = Laccolith_core.Types.Id.to_string call_id in
-          let assistant_tc =
-            Printf.sprintf
-              {|{"role":"assistant","content":null,"tool_calls":[{"id":"%s","type":"function","function":{"name":"%s","arguments":"%s"}}]}|}
-              (json_escape cid) (json_escape tool_name) (json_escape arguments)
-          in
-          let tool_res =
-            Printf.sprintf {|{"role":"tool","tool_call_id":"%s","content":"%s"}|}
-              (json_escape cid) (json_escape result)
-          in
-          msgs := tool_res :: assistant_tc :: !msgs)
-    compiled.transcript;
-  let msgs_json = String.concat "," (List.rev !msgs) in
-  if include_tools then
-    Printf.sprintf {|{"model":"%s","stream":true,"tools":%s,"messages":[%s]}|}
-      (json_escape model) builtin_tools_json msgs_json
-  else
-    Printf.sprintf {|{"model":"%s","stream":true,"messages":[%s]}|}
-      (json_escape model) msgs_json
+let build_openai_chat_body ?include_tools ~model ~compiled () =
+  encode ?include_tools ~model ~compiled Openai_chat_completions
 
 let build_anthropic_messages_body ~model ~max_tokens ~compiled =
-  let msgs =
-    transcript_to_messages ~suffix_text:compiled.suffix_text compiled.transcript
-  in
-  let msgs_json =
-    msgs
-    |> List.map (fun (role, content) ->
-           Printf.sprintf {|{"role":"%s","content":"%s"}|} role
-             (json_escape content))
-    |> String.concat ","
-  in
-  Printf.sprintf
-    {|{"model":"%s","max_tokens":%d,"stream":true,"system":[{"type":"text","text":"%s","cache_control":{"type":"ephemeral"}}],"messages":[%s]}|}
-    (json_escape model) max_tokens
-    (json_escape compiled.prefix_text)
-    msgs_json
+  encode ~model ~max_tokens ~compiled Anthropic_messages
 
-let build_gemini_body ~compiled =
-  let msgs =
-    transcript_to_messages ~suffix_text:compiled.suffix_text compiled.transcript
-  in
-  let contents_json =
-    msgs
-    |> List.map (fun (role, content) ->
-           let g_role = if role = "assistant" then "model" else "user" in
-           Printf.sprintf {|{"role":"%s","parts":[{"text":"%s"}]}|} g_role
-             (json_escape content))
-    |> String.concat ","
-  in
-  Printf.sprintf
-    {|{"systemInstruction":{"parts":[{"text":"%s"}]},"contents":[%s]}|}
-    (json_escape compiled.prefix_text)
-    contents_json
-
-let build_request_body ?(include_tools = false) (r : resolved_route) ~compiled =
-  match r.dialect with
-  | Providers.Openai_responses ->
-      build_openai_responses_body ~model:r.model ~store_remote:r.store_remote
-        ~compiled
-  | Providers.Openai_chat_completions ->
-      build_openai_chat_body ~include_tools ~model:r.model ~compiled ()
-  | Providers.Anthropic_messages ->
-      build_anthropic_messages_body ~model:r.model ~max_tokens:4096 ~compiled
-  | Providers.Google_gemini -> build_gemini_body ~compiled
+let build_gemini_body ~compiled = encode ~model:"" ~compiled Google_gemini

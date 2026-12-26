@@ -19,7 +19,11 @@ type run_result = {
   stdout : string;
   stderr : string;
   sandbox_backend : string option;
+  truncated : bool;
+  replay : string;
 }
+
+let replay_matches = Replay.matches
 
 type comparison_verdict =
   | Improved
@@ -36,7 +40,27 @@ type comparison_result = {
   same_scope : bool;
 }
 
-let receipt_counter = Atomic.make 1
+let profile_of_args = function
+  | [] | ["--profile";"test"] ->
+      Ok {name="test";engine="dune";argv=[|"dune";"runtest"|];
+          timeout_ms=60000;level=Evidence.Validated}
+  | ["--profile"; ("build" | "lint" | "format" | "compile" as name)] ->
+      let target = match name with "lint" -> "@lint" | "format" -> "@fmt"
+        | "compile" -> "@check" | _ -> "@all" in
+      Ok {name;engine="dune";argv=[|"dune";"build";target|];
+          timeout_ms=60000;level=Evidence.Validated}
+  | "--profile" :: _ -> Error "expected test, build, compile, lint or format"
+  | engine :: _ as args ->
+      Ok {name=String.concat " " args; engine; argv=Array.of_list args;
+          timeout_ms=60000; level=Evidence.Observed}
+
+(* Only a complete built-in declaration can request validation. Freeze the
+   vector before capture so a caller cannot mutate it between checks. *)
+let admitted_profile p =
+  let argv = Array.copy p.argv in
+  match profile_of_args ["--profile";p.name] with
+  | Ok builtin when builtin = {p with argv} -> builtin
+  | _ -> {p with argv; engine=argv.(0); level=Evidence.Observed}
 
 let comparison_verdict_to_string = function
   | Improved -> "improved"
@@ -45,47 +69,29 @@ let comparison_verdict_to_string = function
   | Both_failing -> "both_failing"
   | Inconclusive reason -> "inconclusive:" ^ reason
 
-let workspace_tree_digest ~root =
-  let files, _ = Laccolith_index.list_files ~root ~max_files:2000 () in
-  let buf = Buffer.create 4096 in
-  List.iter
-    (fun rel ->
-      let full = Filename.concat root rel in
-      try
-        let ic = open_in_bin full in
-        Fun.protect
-          ~finally:(fun () -> close_in_noerr ic)
-          (fun () ->
-            let len = min (256 * 1024) (in_channel_length ic) in
-            let data = really_input_string ic len in
-            let d = Content_digest.of_string data in
-            Buffer.add_string buf rel;
-            Buffer.add_char buf ':';
-            Buffer.add_string buf (Content_digest.to_hex d);
-            Buffer.add_char buf '\n')
-      with _ -> ())
-    files;
-  Content_digest.of_string (Buffer.contents buf)
+let workspace_tree_digest ~root = (Manifest.read ~root).digest
 
-let make_result ~profile ~postimage_digest ~verdict ~cleanup_observed
-    ~exit_code ~timed_out ~stdout ~stderr ~sandbox_backend =
-  let id_num = Atomic.fetch_and_add receipt_counter 1 in
+let make_result ~scope ~profile ~postimage_digest ~skipped_inputs ~verdict ~cleanup_observed
+    ~exit_code ~timed_out ~stdout ~stderr ~sandbox_backend ~replay ~truncated =
+  let id = In_channel.with_open_bin "/dev/urandom" (fun ic ->
+      Content_digest.of_string (really_input_string ic 32) |> Content_digest.to_hex) in
   let receipt : Evidence.receipt =
     {
-      id = Id.receipt (Printf.sprintf "verify-%s-%d" profile.name id_num);
+      id = Id.receipt ("verify-" ^ String.sub id 0 32);
       engine = profile.engine;
       level = profile.level;
       verdict;
-      scope = profile.name;
+      scope;
       postimage_digest;
-      skipped_inputs = 0;
+      skipped_inputs;
       revoked = false;
       cleanup_observed;
     }
   in
   let decision =
-    Evidence.reduce ~required_level:profile.level
-      ~current_postimage_digest:postimage_digest ~receipts:[ receipt ]
+    Evidence.reduce_claim ~claim:{claim_id=Id.claim id; required_level=profile.level;
+      required_scope=scope; required_engine=profile.engine}
+      ~current_postimage_digest:postimage_digest ~receipts:[receipt]
   in
   {
     receipt;
@@ -94,62 +100,108 @@ let make_result ~profile ~postimage_digest ~verdict ~cleanup_observed
     timed_out;
     stdout;
     stderr;
-    sandbox_backend;
+    sandbox_backend; replay; truncated;
   }
 
-let run_profile ?sandbox_backend ?(require_sandbox = false) ~cwd
-    ~postimage_digest ~profile () =
-  if require_sandbox then
-    let policy : Sandbox.policy =
-      { workspace_root = cwd; writable = true; allow_network = false }
-    in
-    let eff_backend =
-      match sandbox_backend with Some b -> b | None -> Sandbox.detect ()
-    in
-    match
-      Sandbox.run_sandboxed ~backend:eff_backend ~policy ~argv:profile.argv
-        ~timeout_ms:profile.timeout_ms ~max_output_bytes:(1024 * 1024) ()
-    with
-    | Error (`Unavailable reason) ->
-        Ok
-          (make_result ~profile ~postimage_digest ~verdict:Unavailable
-             ~cleanup_observed:true ~exit_code:126 ~timed_out:false ~stdout:""
-             ~stderr:reason
-             ~sandbox_backend:(Some (Sandbox.backend_to_string eff_backend)))
-    | Error (`Sys e) -> Error e
-    | Ok out ->
-        let verdict : Evidence.verdict =
-          if out.timed_out then Uncertain
-          else if out.exit_code = 127 then Unavailable
-          else if out.exit_code = 0 then Passed
-          else Failed
-        in
-        Ok
-          (make_result ~profile ~postimage_digest ~verdict
-             ~cleanup_observed:out.cleanup_observed ~exit_code:out.exit_code
-             ~timed_out:out.timed_out ~stdout:out.stdout ~stderr:out.stderr
-             ~sandbox_backend:(Some (Sandbox.backend_to_string eff_backend)))
-  else
-    match
-      Laccolith_sys.Proc.run ~cwd ~argv:profile.argv
-        ~timeout_ms:profile.timeout_ms ~max_output_bytes:(1024 * 1024)
-    with
-    | Error e -> Error e
-    | Ok out ->
-        let verdict : Evidence.verdict =
-          if out.timed_out then Uncertain
-          else if out.exit_code = 127 then Unavailable
-          else if out.exit_code = 0 then Passed
-          else Failed
-        in
-        Ok
-          (make_result ~profile ~postimage_digest ~verdict
-             ~cleanup_observed:out.cleanup_observed ~exit_code:out.exit_code
-             ~timed_out:out.timed_out ~stdout:out.stdout ~stderr:out.stderr
-             ~sandbox_backend:None)
+(* Preserve process observations, but revoke the receipt itself. Merely changing
+   the immediate decision would let a replay satisfy the original claim. *)
+let invalidate reason result =
+  let receipt = {result.receipt with revoked=true} in
+  let decision : Evidence.decision =
+    {status=(if result.timed_out then Uncertain else Stale); achieved_level=Unverified;
+     supporting_receipts=[]; reasons=reason :: result.decision.reasons} in
+  {result with receipt; decision}
 
-let compare_baseline_candidate ?sandbox_backend ?(require_sandbox = false)
+let recheck_source ~root result =
+  if Content_digest.equal result.receipt.postimage_digest (workspace_tree_digest ~root)
+  then result else invalidate "source_changed_during_verification" result
+
+let execute_profile ~cwd ~backend ~profile ~checker ~actual_argv =
+  let max_output_bytes = Replay.output_limit in
+  let argv = profile.argv and timeout_ms = profile.timeout_ms in
+  match backend with
+  | Some (Sandbox.Bwrap bin) when profile.level = Evidence.Validated ->
+      Sandbox.run_dune ~bin ~source:cwd ~checker ~argv:actual_argv ~timeout_ms ~max_output_bytes
+  | _ when profile.level = Evidence.Validated -> Error (`Unavailable "immutable check boundary unavailable")
+  | Some backend ->
+      let policy : Sandbox.policy =
+        { workspace_root = cwd; writable = true; allow_network = false } in
+      Sandbox.run_sandboxed ~backend ~policy ~argv ~timeout_ms ~max_output_bytes ()
+  | None ->
+      Laccolith_sys.Proc.run ~cwd ~argv ~timeout_ms ~max_output_bytes
+      |> Result.map_error (fun e -> `Sys e)
+
+(* Each command runs in a fresh disposable copy. The source and the copy
+   must agree at admission. Only the Dune adapter requires a read-only mount. *)
+let cleanup_failed = Result.map (fun result ->
+  let invalid = invalidate "staging_cleanup_unconfirmed" result in
+  { invalid with receipt = {invalid.receipt with cleanup_observed=false};
+                 decision = {invalid.decision with status=Uncertain} })
+
+let run ~declared ?sandbox_backend ?(require_sandbox=false) ~cwd ~postimage_digest ~profile () =
+  if Array.length profile.argv = 0 then Error Laccolith_sys.Invalid_path else
+  let profile = admitted_profile profile in
+  let backend = if require_sandbox || profile.level=Validated then
+      Some (Sandbox.qualified sandbox_backend) else None in
+  let sandbox_backend = Option.map Sandbox.backend_to_string backend in
+  let inputs = Manifest.read ~root:cwd in
+  let capture () = Replay.capture ~cwd ~name:profile.name ~engine:profile.engine
+      ~level:profile.level ~timeout_ms:profile.timeout_ms ~argv:profile.argv ~declared
+      ~backend ~inputs:(Some inputs) in
+  let scope,replay,checker,actual_argv = capture () in
+  let make = make_result ~profile ~postimage_digest ~sandbox_backend ~scope ~replay in
+  let unavailable reason =
+    Ok (make ~truncated:false ~skipped_inputs:inputs.skipped ~verdict:Unavailable
+          ~cleanup_observed:true ~exit_code:126 ~timed_out:false ~stdout:"" ~stderr:reason)
+  in
+  match backend with
+  | Some (Sandbox.Unavailable reason) -> unavailable ("sandbox_unavailable: " ^ reason)
+  | Some (Sandbox.Seatbelt _) when profile.level=Validated -> unavailable "immutable check boundary unavailable"
+  | _ ->
+      let incomplete reason =
+        Ok (make ~truncated:false ~skipped_inputs:inputs.skipped ~verdict:Skipped
+            ~cleanup_observed:true ~exit_code:125 ~timed_out:false ~stdout:""
+            ~stderr:reason)
+      in
+      if inputs.skipped <> 0 || not (Content_digest.equal inputs.digest postimage_digest) then
+        incomplete "source manifest incomplete or changed"
+      else
+        Scratch.with_directory "laccolith-check-" ~cleanup_failed (fun dir ->
+          let root = dir.path in
+          match Manifest.stage ~cwd ~root inputs with
+          | Error _ -> incomplete "staging failed"
+          | Ok () when not (Content_digest.equal (workspace_tree_digest ~root) inputs.digest) ->
+              incomplete "staging manifest mismatch"
+          | Ok () ->
+              match execute_profile ~cwd:root ~backend ~profile ~checker ~actual_argv with
+              | Error (`Sys e) -> Error e
+              | Error (`Unavailable reason) -> unavailable reason
+              | Ok out ->
+                  let verdict : Evidence.verdict =
+                    if out.timed_out then Uncertain
+                    else if out.exit_code = 127 then Unavailable
+                    else if out.exit_code = 0 then Passed
+                    else Failed in
+                  let staged = if Scratch.owned dir then Manifest.read ~root else inputs in
+                  let result = make ~truncated:out.truncated ~verdict ~skipped_inputs:inputs.skipped
+                    ~cleanup_observed:out.cleanup_observed ~exit_code:out.exit_code
+                    ~timed_out:out.timed_out ~stdout:out.stdout ~stderr:out.stderr in
+                  let result =
+                    if not (Content_digest.equal staged.digest inputs.digest) then
+                      invalidate "staged_inputs_changed_during_execution" result
+                    else if capture () <> (scope,replay,checker,actual_argv) then
+                      invalidate "checker_changed_during_execution" result
+                    else if not (String.is_valid_utf_8 replay) || Disclosure.redact replay <> replay
+                            || not (replay_matches result.receipt replay) then
+                      invalidate "unreplayable_scope" result
+                    else result in
+                  Ok (recheck_source ~root:cwd result))
+
+let run_profile = run ~declared:[]
+
+let compare_baseline_candidate ?(implementation_paths=[]) ?sandbox_backend ?(require_sandbox = false)
     ~baseline_cwd ~candidate_cwd ~profile () =
+  let run_profile = run ~declared:implementation_paths in
   let base_digest = workspace_tree_digest ~root:baseline_cwd in
   let cand_digest = workspace_tree_digest ~root:candidate_cwd in
   match
@@ -164,11 +216,18 @@ let compare_baseline_candidate ?sandbox_backend ?(require_sandbox = false)
       with
       | Error e -> Error e
       | Ok candidate ->
+          let baseline = recheck_source ~root:baseline_cwd baseline in
+          let candidate = recheck_source ~root:candidate_cwd candidate in
           let same_scope =
             String.equal baseline.receipt.scope candidate.receipt.scope
+            && baseline.sandbox_backend = candidate.sandbox_backend
+            && not (baseline.receipt.revoked || candidate.receipt.revoked)
+            && baseline.receipt.skipped_inputs = 0 && candidate.receipt.skipped_inputs = 0
           in
           let verdict =
             if not same_scope then Inconclusive "scope_mismatch"
+            else if not (baseline.receipt.cleanup_observed && candidate.receipt.cleanup_observed) then
+              Inconclusive "cleanup_unconfirmed"
             else
               match (baseline.decision.status, candidate.decision.status) with
               | Satisfied, Satisfied -> Preserved_pass
@@ -186,109 +245,11 @@ let compare_baseline_candidate ?sandbox_backend ?(require_sandbox = false)
           in
           Ok
             {
-              scope = profile.name;
+              scope = baseline.receipt.scope;
               baseline;
               candidate;
               verdict;
               same_scope;
             })
 
-module Worktree = struct
-  type lease = {
-    path : string;
-    base_repo : string;
-  }
-
-  type publish_result = {
-    files_changed : int;
-    diff_stat : string;
-    applied : bool;
-  }
-
-  let run_git ~cwd args =
-    match
-      Laccolith_sys.Proc.run ~cwd ~argv:(Array.of_list ("git" :: args))
-        ~timeout_ms:15000 ~max_output_bytes:(2 * 1024 * 1024)
-    with
-    | Error e -> Error (Laccolith_sys.error_to_string e)
-    | Ok out ->
-        if out.exit_code = 0 && not out.timed_out then Ok out.stdout
-        else
-          Error
-            (Printf.sprintf "git %s failed (exit=%d): %s"
-               (String.concat " " args) out.exit_code out.stderr)
-
-  let create ~repo_root ~target_dir =
-    match run_git ~cwd:repo_root [ "worktree"; "add"; "--detach"; target_dir ] with
-    | Ok _ -> Ok { path = target_dir; base_repo = repo_root }
-    | Error e -> Error e
-
-  let status lease =
-    match run_git ~cwd:lease.path [ "status"; "--porcelain" ] with
-    | Error e -> Error e
-    | Ok out ->
-        let lines =
-          String.split_on_char '\n' out
-          |> List.map String.trim
-          |> List.filter (fun s -> s <> "")
-        in
-        Ok lines
-
-  let diff lease =
-    (* Stage untracked files with intent-to-add so git diff captures new files too *)
-    ignore (run_git ~cwd:lease.path [ "add"; "-N"; "." ]);
-    run_git ~cwd:lease.path [ "diff" ]
-
-  let publish lease =
-    match diff lease with
-    | Error e -> Error e
-    | Ok patch ->
-        if String.trim patch = "" then
-          Ok { files_changed = 0; diff_stat = "0 files changed"; applied = false }
-        else
-          let patch_file =
-            Printf.sprintf "/tmp/laccolith-publish-%d-%d.patch"
-              (Unix.getpid ())
-              (int_of_float (Unix.gettimeofday () *. 1000.0))
-          in
-          let oc = open_out_bin patch_file in
-          output_string oc patch;
-          close_out oc;
-          let cleanup_patch () =
-            if Sys.file_exists patch_file then Unix.unlink patch_file
-          in
-          Fun.protect ~finally:cleanup_patch (fun () ->
-              match run_git ~cwd:lease.base_repo [ "apply"; "--check"; patch_file ] with
-              | Error e -> Error ("publish preflight conflict: " ^ e)
-              | Ok _ -> (
-                  let stat =
-                    match
-                      run_git ~cwd:lease.base_repo
-                        [ "apply"; "--stat"; patch_file ]
-                    with
-                    | Ok s -> String.trim s
-                    | Error _ -> ""
-                  in
-                  match run_git ~cwd:lease.base_repo [ "apply"; patch_file ] with
-                  | Error e -> Error ("publish apply failed: " ^ e)
-                  | Ok _ ->
-                      let changed =
-                        match status lease with
-                        | Ok xs -> List.length xs
-                        | Error _ -> 1
-                      in
-                      Ok
-                        {
-                          files_changed = max 1 changed;
-                          diff_stat = stat;
-                          applied = true;
-                        }))
-
-  let remove lease =
-    match
-      run_git ~cwd:lease.base_repo
-        [ "worktree"; "remove"; "--force"; lease.path ]
-    with
-    | Ok _ -> Ok ()
-    | Error e -> Error e
-end
+module Worktree = Worktree

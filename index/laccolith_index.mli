@@ -28,6 +28,7 @@ type outline_result = {
 val list_files :
   root:string ->
   ?pattern:string ->
+  ?strict:bool ->
   max_files:int ->
   unit ->
   string list * bool
@@ -39,3 +40,9 @@ val grep :
   grep_result
 
 val outline : rel_path:string -> content:string -> outline_result
+
+val default_ignored_dirs : string list
+val protected_path : string -> bool
+val discover : Laccolith_sys.workspace_handle -> ?pattern:string -> ?strict:bool ->
+  max_files:int -> unit -> (string * bool) list * bool
+val grep_handle : Laccolith_sys.workspace_handle -> query:string -> max_matches:int -> grep_result

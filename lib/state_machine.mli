@@ -18,12 +18,15 @@ type tool_outcome =
   | Tool_denied of { feedback : string option }
   | Tool_uncertain of string
 
+type stop_reason = Cancelled | Approval_required | Runtime_error
+
 type phase =
   | Idle
   | Streaming_model
   | Executing_tools
   | Waiting_for_approval of { pending : tool_request list }
   | Completed
+  | Stopped of stop_reason
   | Cancelled_uncertain
 
 type run_state = {
@@ -44,6 +47,7 @@ type event =
   | Approval_granted of { call_id : Id.call Id.t }
   | Approval_denied of { call_id : Id.call Id.t; feedback : string option }
   | Cancel_requested
+  | Turn_stopped of stop_reason
 
 type command =
   | Dispatch_model of { turn : int; step : int; note : string }
@@ -53,5 +57,16 @@ type command =
   | Emit_final_response of string
 
 val init : run_id:Id.run Id.t -> run_state
+val accepts : run_state -> event -> bool
 val step : run_state -> event -> run_state * command list
 val phase_to_string : phase -> string
+
+(** Attempt identities are unique per run, turn and model step. A retry
+    after uncertainty must use a new run or turn. *)
+val attempt_id : run_state -> Id.attempt Id.t
+
+val step_for_attempt :
+  attempt_id:Id.attempt Id.t -> run_state -> event -> run_state * command list
+
+(** Replay validates event order and never returns executable commands. *)
+val replay : run_id:Id.run Id.t -> event list -> (run_state, string) result

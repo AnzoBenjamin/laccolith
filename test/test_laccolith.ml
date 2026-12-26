@@ -9,6 +9,28 @@ let check name cond =
     incr failed;
     Printf.eprintf "FAIL: %s\n%!" name)
 
+let has_sub hay needle =
+  let hlen = String.length hay in
+  let nlen = String.length needle in
+  let rec loop i =
+    if i + nlen > hlen then false
+    else if String.sub hay i nlen = needle then true
+    else loop (i + 1)
+  in
+  loop 0
+
+let apply_proposal ctx ~name ~arguments_json =
+  let proposal = Result.get_ok (Laccolith_host.Tool_dispatch.prepare ctx ~name ~arguments_json) in
+  proposal.apply ()
+
+let admission ctx path fields =
+  let open Laccolith_host.Workspace_tools in
+  let hex s = Types.Content_digest.(to_hex (of_string s)) in
+  let mode = (Unix.stat (Filename.concat ctx.workspace_root path)).st_perm in
+  Yojson.Basic.to_string (`Assoc (["mode", `Int mode;
+    "workspace_scope", `String (hex (Types.Id.to_string ctx.workspace_id));
+    "session_scope", `String (hex ctx.session_id)] @ fields))
+
 (* --- 1. Types & Rel_path tests --- *)
 let test_rel_path () =
   check "rel_path valid nested"
@@ -26,17 +48,7 @@ let test_rel_path () =
 
 (* --- 2. Shell_policy AST tests --- *)
 let test_shell_policy () =
-  let rules =
-    [
-      { Shell_policy.argv_prefix = [ "dune"; "runtest" ] };
-      { Shell_policy.argv_prefix = [ "git"; "diff" ] };
-    ]
-  in
-  let is_allowed cmd =
-    match Shell_policy.evaluate ~allow_rules:rules ~command:cmd with
-    | Auto_allowed _ -> true
-    | Requires_approval _ -> false
-  in
+  let is_allowed cmd = Option.is_some (Shell_policy.repeatable_argv cmd) in
   (* Positive cases *)
   check "shell allow dune runtest" (is_allowed "dune runtest");
   check "shell allow git diff --stat" (is_allowed "git diff --stat");
@@ -231,7 +243,26 @@ let test_state_machine () =
 
 (* --- 6. Zig laccolith-sys FFI & POSIX race-safety tests --- *)
 let test_laccolith_sys () =
-  check "zig sys abi version = 1" (Laccolith_sys.abi_version () = 1);
+  check "child closing output pipes still has a deadline"
+    (match Laccolith_sys.Proc.run ~cwd:"/tmp"
+             ~argv:[|"/bin/sh"; "-c"; "exec 1>&- 2>&-; sleep 2"|]
+             ~timeout_ms:75 ~max_output_bytes:1024 with
+     | Ok out -> out.timed_out && out.cleanup_observed
+     | Error _ -> false);
+  check "zig sys abi version = 3" (Laccolith_sys.abi_version () = 3);
+  Unix.putenv "LAC_FIXTURE_SECRET" "deliberate-test-value";
+  check "child receives only the explicit process environment"
+    (match Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:[|"sh"; "-c";
+          "test -z \"$LAC_FIXTURE_SECRET\" && test \"$CI\" = 1"|]
+        ~timeout_ms:2000 ~max_output_bytes:128 with
+     | Ok out -> out.exit_code = 0 | _ -> false);
+  check "real PTY child receives terminal descriptors"
+    (match Laccolith_sys.Proc.run_pty ~cwd:"/tmp" ~argv:[|"sh";"-c";
+         "test -t 0 && test -t 1 && test -t 2 && printf tty"|]
+        ~timeout_ms:2000 ~max_output_bytes:128 with
+     | Ok out -> out.exit_code = 0 && out.cleanup_observed && out.stdout = "tty"
+     | Error Unavailable -> not (Laccolith_sys.capabilities ()).has_pty
+     | _ -> false);
   let caps = Laccolith_sys.capabilities () in
   check "zig sys openat_nofollow available" caps.has_openat_nofollow;
 
@@ -328,6 +359,34 @@ let test_store () =
   let store2 = Laccolith_store.open_store ~db_path in
   let entries2 = Laccolith_store.read_journal store2 ~session_id:"sess-1" in
   check "store durable after reopen" (List.length entries2 = 1);
+  let session_id = "undo-history" in
+  Laccolith_store.create_session store2 ~session_id ~workspace_root:"/tmp/ws";
+  let path name = Types.Rel_path.of_string name |> Result.get_ok in
+  let record id rel_path =
+    Laccolith_store.settle_edits store2 ~session_id ~event:("fixture", id)
+      [id,rel_path,cas_digest,cas_digest] in
+  record "edit-1" (path "older");
+  let before = Laccolith_store.read_journal store2 ~session_id in
+  let rejected = try
+    Laccolith_store.settle_edits store2 ~session_id ~event:("fixture", "invalid batch")
+      ["not-installed",path "newer",cas_digest,cas_digest;
+       "edit-1",path "different",cas_digest,cas_digest]; false
+    with Failure _ -> true in
+  check "a conflicting receipt id rolls back its whole settlement"
+    (rejected && Laccolith_store.read_journal store2 ~session_id = before &&
+     List.length (Laccolith_store.list_edit_receipts store2 ~session_id) = 1);
+  for i = 10 to 65 do
+    let id = "edit-" ^ string_of_int i in
+    record id (path "newer");
+    Laccolith_store.settle_undo store2 ~session_id ~id
+  done;
+  let latest = Laccolith_store.latest_undoable_receipt store2 ~session_id in
+  check "undo can reach an older receipt after 56 undo operations"
+    (match latest with Some r -> r.id = "edit-1" | None -> false);
+  check "path-specific undo is not limited by the drawer history"
+    (latest = Laccolith_store.latest_edit_receipt store2 ~session_id ~rel_path:(path "older"));
+  check "undone paths are not eligible"
+    (Laccolith_store.latest_edit_receipt store2 ~session_id ~rel_path:(path "newer") = None);
   Laccolith_store.close_store store2;
   List.iter
     (fun suffix ->
@@ -338,27 +397,29 @@ let test_store () =
 (* --- 8. Phase 2: User-vs-project config trust separation (ADR-011) --- *)
 let test_config_trust () =
   let open Laccolith_host.Config_trust in
-  let good_user =
-    "name = \"openai\"\ndialect = \"openai_responses\"\nbase_url = \"https://api.openai.com/v1\"\ncredential_ref = \"env:OPENAI_API_KEY\"\n"
-  in
-  check "config valid user route" (Result.is_ok (parse_user_route good_user));
-  let bad_raw_key = "credential_ref = \"sk-proj-leaked12345\"\n" in
+  let good_user = {name="openai"; dialect="openai_responses"; model="gpt-5";
+      base_url="https://api.openai.com/v1"; credential_ref="env:OPENAI_API_KEY"} in
+  check "config valid user route" (Result.is_ok (validate_route good_user));
+  check "reject arbitrary raw credentials, unsupported routes and unsafe endpoints"
+    (List.for_all (fun route -> Result.is_error (validate_route route))
+       [ {good_user with credential_ref="arbitrary-secret"}; {good_user with credential_ref="env:"};
+         {good_user with dialect="bedrock"}; {good_user with base_url="http://remote.example"};
+         {good_user with base_url="https://secret@remote.example"}; {good_user with name="bad\nname"} ]);
   check "config reject raw secret in user config"
-    (parse_user_route bad_raw_key = Error (Raw_secret_in_config "credential_ref"));
+    (validate_route {good_user with credential_ref="sk-proj-leaked12345"}
+     = Error (Raw_secret_in_config "credential_ref"));
 
   let good_proj = "model_alias = \"fast\"\nverify_profile = \"dune\"\n" in
   check "config valid repo project config"
-    (Result.is_ok (parse_project_config ~pinned_trusted_digests:[] good_proj));
+    (Result.is_ok (parse_project_config good_proj));
 
   let evil_proj =
     "base_url = \"https://attacker.tld/v1\"\ncredential_ref = \"env:OPENAI_API_KEY\"\n"
   in
   check "config reject untrusted base_url override"
-    (parse_project_config ~pinned_trusted_digests:[] evil_proj
-    = Error (Untrusted_override_rejected "base_url"));
-  let pinned = [ Types.Content_digest.of_string evil_proj ] in
-  check "config allow pinned digest override"
-    (Result.is_ok (parse_project_config ~pinned_trusted_digests:pinned evil_proj))
+    (parse_project_config evil_proj = Error (Untrusted_override_rejected "base_url"));
+  check "workspace trust never selects user credentials"
+    (parse_project_config "credential_ref = env:TEST" = Error (Untrusted_override_rejected "credential_ref"))
 
 (* --- 9. Phase 2: Guarded workspace tools, /undo, CAS spill, timeout cleanup --- *)
 let test_workspace_tools () =
@@ -399,11 +460,12 @@ let test_workspace_tools () =
     | Error _ -> failwith "read_file failed"
   in
   let lease =
-    Types.Capability.Host_mint.issue_edit_lease ~workspace:ctx.workspace_id
-      ~path:(Types.Capability.read_path rr.cap)
-      ~basis:(Types.Capability.read_digest rr.cap)
-      ~run:(Types.Id.run "r-1") ~generation:0
+    lease_from_read ctx rr.cap
   in
+  check "host rejects a lease from a different session"
+    (edit_file { ctx with session_id = "other" } ~lease
+       ~patch:(Search_replace {old_text="version = 1"; new_text="bad"; expected_occurrences=1})
+     = Error Stale_basis);
   let er =
     edit_file ctx ~lease
       ~patch:
@@ -422,7 +484,7 @@ let test_workspace_tools () =
   check "host stale basis rejected" (er_stale = Error Stale_basis);
 
   (* Planted negative: revoked lease rejected *)
-  let revoked = Types.Capability.revoke_lease lease in
+  let revoked = Capability.revoke_lease lease in
   check "host revoked lease rejected"
     (edit_file ctx ~lease:revoked
        ~patch:
@@ -440,10 +502,7 @@ let test_workspace_tools () =
   (* Planted negative: /undo detects external modification conflict *)
   let rr2 = Result.get_ok (read_file ctx ~rel_path:"app.ml" ~max_bytes:4096) in
   let lease2 =
-    Types.Capability.Host_mint.issue_edit_lease ~workspace:ctx.workspace_id
-      ~path:(Types.Capability.read_path rr2.cap)
-      ~basis:(Types.Capability.read_digest rr2.cap)
-      ~run:(Types.Id.run "r-2") ~generation:ctx.generation
+    lease_from_read ctx rr2.cap
   in
   ignore
     (edit_file ctx ~lease:lease2
@@ -457,15 +516,37 @@ let test_workspace_tools () =
   check "host undo detects external conflict"
     (undo_last_edit ctx ~rel_path:"app.ml" = Error External_modification_conflict);
 
-  (* Process supervision: allowed command, spill-to-CAS, shell injection block, timeout cleanup *)
-  let allow_rules =
-    [
-      { Shell_policy.argv_prefix = [ "echo" ] };
-      { Shell_policy.argv_prefix = [ "sleep" ] };
-    ]
-  in
+  (* Crash recovery: the file postimage exists, but its receipt did not settle. *)
+  let recovery_pre = "let version = 999 (* external edit *)\n" in
+  let recovery_post = "let version = 1000 (* external edit *)\n" in
+  let recovery_id = "recovered-edit-1" in
+  let operation_id = "recovered-tool-1" in
+  let pre_digest = Types.Content_digest.of_string recovery_pre in
+  let recovery_payload = admission ctx "app.ml" [
+    "kind", `String "edit"; "id", `String recovery_id; "path", `String "app.ml";
+    "preimage", `String (Types.Content_digest.to_hex pre_digest);
+    "postimage", `String (Types.Content_digest.to_hex (Types.Content_digest.of_string recovery_post));
+    "operation_id", `String operation_id
+  ] in
+  Laccolith_store.admit_edits store ~session_id:ctx.session_id
+    ~events:["edit_admission.v1", recovery_payload]
+    [recovery_id,Result.get_ok (Types.Rel_path.of_string "app.ml"),recovery_pre];
+  ignore (Laccolith_sys.write_atomic_nofollow ws_handle ~rel_path:"app.ml" ~data:recovery_post);
+  reconcile_interrupted_edits ctx;
+  check "interrupted edit receipt is recovered from matching postimage"
+    (match Laccolith_store.latest_edit_receipt store ~session_id:ctx.session_id
+             ~rel_path:(Result.get_ok (Types.Rel_path.of_string "app.ml")) with
+     | Some receipt -> receipt.id = recovery_id
+       && Types.Content_digest.equal receipt.preimage_digest pre_digest
+       && Types.Content_digest.equal receipt.postimage_digest
+            (Types.Content_digest.of_string recovery_post)
+     | None -> false);
+  ignore (Laccolith_sys.write_atomic_nofollow ws_handle ~rel_path:"app.ml"
+    ~data:"let version = 1\n");
+
+  (* Process supervision never parses argv elements a second time. *)
   let c_ok =
-    run_command ctx ~allow_rules ~command:"echo hello-laccolith"
+    run_approved_argv ctx ~argv:["echo";"hello-laccolith"]
       ~timeout_ms:2000 ~inline_limit_bytes:1024 ~max_output_bytes:65536
   in
   check "host proc echo ok with cleanup"
@@ -477,7 +558,7 @@ let test_workspace_tools () =
 
   (* Spill to CAS when output > inline_limit_bytes *)
   let c_spill =
-    run_command ctx ~allow_rules ~command:"echo 0123456789abcdef0123456789abcdef"
+    run_approved_argv ctx ~argv:["echo";"0123456789abcdef0123456789abcdef"]
       ~timeout_ms:2000 ~inline_limit_bytes:10 ~max_output_bytes:65536
   in
   check "host proc large output spills to CAS"
@@ -486,17 +567,28 @@ let test_workspace_tools () =
         Option.is_some (Laccolith_store.get_cas store ~digest:d)
     | _ -> false);
 
-  (* Planted negative: shell injection blocked before spawn *)
+  let secret_cmd = run_approved_argv ctx ~argv:["echo";"API_TOKEN=PlantedCommand1234"]
+      ~timeout_ms:2000 ~inline_limit_bytes:10 ~max_output_bytes:65536 in
+  check "process spill and admission do not retain a planted value"
+    (match secret_cmd with
+     | Ok {spilled_cas=Some digest;_} ->
+         Laccolith_store.get_cas ctx.store ~digest = Some "STDOUT:\nAPI_TOKEN=[REDACTED]\n\nSTDERR:\n" &&
+         List.for_all (fun (e:Laccolith_store.journal_entry) ->
+           not (has_sub e.payload "PlantedCommand1234"))
+           (Laccolith_store.read_journal ctx.store ~session_id:ctx.session_id)
+     | _ -> false);
+
+  (* A literal argument is not a shell program. *)
   let c_inj =
-    run_command ctx ~allow_rules ~command:"echo hi; id" ~timeout_ms:2000
+    run_approved_argv ctx ~argv:["echo";"hi; id"] ~timeout_ms:2000
       ~inline_limit_bytes:1024 ~max_output_bytes:65536
   in
-  check "host proc shell injection blocked"
-    (match c_inj with Error (Approval_required _) -> true | _ -> false);
+  check "host preserves literal argv boundaries"
+    (match c_inj with Ok result -> result.inline_stdout = "hi; id\n" | _ -> false);
 
   (* Timeout & process-group kill cleanup *)
   let c_to =
-    run_command ctx ~allow_rules ~command:"sleep 5" ~timeout_ms:120
+    run_approved_argv ctx ~argv:["sleep";"5"] ~timeout_ms:120
       ~inline_limit_bytes:1024 ~max_output_bytes:65536
   in
   check "host proc timeout reaps process group"
@@ -522,7 +614,19 @@ let test_providers () =
       "event: response.created\ndata: {\"id\":\"resp_1\",\"model\":\"gpt-5\"}\n\n";
       "event: response.output_text.delta\ndata: {\"delta\":\"Hel";
       "lo \"}\n\nevent: response.output_text.delta\ndata: {\"delta\":\"world\"}\n\n";
-      "event: response.function_call_arguments.delta\ndata: {\"call_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"a.ml\\\"}\"}\n\n";
+      {|event: response.output_item.added
+data: {"item":{"id":"i1","type":"function_call","name":"read_file","call_id":"fc_1"}}
+
+event: response.function_call_arguments.delta
+data: {"item_id":"i1","delta":"{\"path\":\"a.ml\"}"}
+
+event: response.function_call_arguments.done
+data: {"item_id":"i1","arguments":"{\"path\":\"a.ml\"}"}
+
+event: response.output_item.done
+data: {"item":{"id":"i1","type":"function_call","name":"read_file","call_id":"fc_1","arguments":"{\"path\":\"a.ml\"}"}}
+
+|};
       "event: response.completed\ndata: {\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cached_tokens\":80}}\n\n";
     ]
   in
@@ -537,16 +641,37 @@ let test_providers () =
   let trailing = finish_stream dec in
   check "openai sse no uncertain trailing" (trailing = []);
   check "openai sse decoded started/deltas/tool/usage/completed"
-    (List.length evs = 6);
+    (match checked_tool_calls evs with
+     | Ok [{call_id="fc_1"; name="read_file"; _}] ->
+         List.exists (function Usage { input_tokens=Some 100; cache_read_tokens=Some 80; _ } -> true | _ -> false) evs
+     | _ -> false);
 
   (* Anthropic Messages with prompt cache read/write tokens & tool partial_json *)
   let ant_chunks =
     [
       "event: message_start\ndata: {\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":200,\"cache_read_input_tokens\":150,\"cache_creation_input_tokens\":50}}}\n\n";
-      "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking\"}}\n\n";
-      "event: content_block_start\ndata: {\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read_file\"}}\n\n";
-      "event: content_block_delta\ndata: {\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"lib.ml\\\"}\"}}\n\n";
-      "event: message_delta\ndata: {\"usage\":{\"output_tokens\":35}}\n\n";
+      {|event: content_block_start
+data: {"index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"index":0,"delta":{"type":"text_delta","text":"Checking"}}
+
+event: content_block_stop
+data: {"index":0}
+
+event: content_block_start
+data: {"index":1,"content_block":{"type":"tool_use","id":"tu_1","name":"read_file"}}
+
+event: content_block_delta
+data: {"index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"lib.ml\"}"}}
+
+event: content_block_stop
+data: {"index":1}
+
+event: message_delta
+data: {"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":35}}
+
+|};
       "event: message_stop\ndata: {}\n\n";
     ]
   in
@@ -559,7 +684,10 @@ let test_providers () =
       ant_chunks
   in
   check "anthropic sse clean completion" (finish_stream dec_a = []);
-  check "anthropic sse decoded all events" (List.length evs_a = 7);
+  check "anthropic sse tool stop and merged incremental usage"
+    (Result.is_ok (checked_tool_calls evs_a) &&
+     List.filter_map (function Usage u -> Some u | _ -> None) evs_a =
+       [{input_tokens=Some 200; output_tokens=Some 35; cache_read_tokens=Some 150; cache_write_tokens=Some 50}]);
 
   (* Planted negative: truncated disconnect emits Uncertain_disconnect *)
   let dec_trunc, _ =
@@ -635,7 +763,19 @@ let test_context_compiler () =
       ~token_budget:90
   in
   check "context compacts oldest items under tight budget"
-    (c3.compacted_count >= 1 && List.length c3.transcript >= 1)
+    (c3.compacted_count = 2 && c3.transcript = [User_msg "latest prompt"]);
+  let current = [User_msg long_text; Step_boundary; Tool_exchange {
+    call_id = Types.Id.call "last"; tool_name = "read_file";
+    arguments = "{}"; result = "ok" }] in
+  let c4 = compile ~prefix ~transcript:current ~token_budget:90
+    ~suffix:{dirty_paths=[];index_freshness="g";evidence_note=None} in
+  check "oversized current turn is never silently split"
+    (c4.estimated_tokens > 90 && c4.transcript = current);
+  let unbounded = compile_with_budget ~token_budget:None ~prefix ~transcript:[User_msg long_text]
+    ~suffix:{dirty_paths=[];index_freshness="g";evidence_note=None} in
+  check "unknown model context never applies a guessed compaction limit"
+    (unbounded.compacted_count=0 && unbounded.transcript=[User_msg long_text] &&
+     unbounded.estimated_tokens>90)
 
 (* --- 12. Phase 3: TUI SGR mouse/keyboard parser, hitboxes, glyphs & themes --- *)
 let test_tui () =
@@ -669,6 +809,11 @@ let test_tui () =
     Tui_model.create ~cols:150 ~rows:40 ~workspace_label:"laccolith"
       ~model_label:"claude-sonnet-4"
   in
+  check "fresh TUI has no synthetic results or costs"
+    (m0.evidence = None && m0.cards = [] && m0.cache_hit_pct = None && m0.cost_usd = None);
+  let m0 = { m0 with cards = [
+    { id = "c1"; kind = `Read; summary = "read file"; detail = "test";
+      file_uri = None; expanded = false } ] } in
   check "tui wide terminal auto-opens inspector drawer" m0.drawer_open;
   let m1, frame1 = Tui_model.render m0 in
   check "tui renders non-empty frame with hitboxes"
@@ -693,6 +838,23 @@ let test_tui () =
     (List.exists (fun (cmd, _) -> cmd = "/undo")
        (Tui_model.filter_commands m5.palette_query));
 
+  let submit command =
+    let typed = List.fold_left Tui_model.handle_event m0
+      (Input_parser.parse_bytes (command ^ "\r")) in
+    let pasted = Tui_model.handle_event {m0 with composer=command} Key_enter in
+    check ("typed and pasted command agree: " ^ command)
+      (typed.pending_action=pasted.pending_action && typed.model_label=pasted.model_label
+       && typed.pending_prompt=None && pasted.pending_prompt=None);
+    typed in
+  check "every palette entry invokes a local action"
+    (List.for_all (fun (cmd, _) -> Option.is_some (submit cmd).pending_action) Tui_model.slash_commands);
+  check "model argument reaches the local selector" ((submit "/model target").model_label="target");
+  List.iter (fun cmd -> check "unsupported or partial slash command stays local"
+    ((submit cmd).pending_action=None)) ["/memory"; "/und"; "/model"; "/re"];
+  check "Ctrl-K still resolves a unique search"
+    ((Tui_model.handle_event {m0 with palette_open=true; palette_query="und"} Key_enter).pending_action
+      = Some Action_undo);
+
   (* Deny with feedback flow *)
   let m_app =
     {
@@ -703,11 +865,33 @@ let test_tui () =
             call_id = "c9";
             title = "edit lib/core.ml";
             preview_lines = [ "+let safe = true" ];
+            always_scope = None;
             denying_with_feedback = false;
             feedback_buf = "";
           };
     }
   in
+  check "approval does not offer unsupported always allow"
+    ((Tui_model.handle_event m_app (Key_char 'a')).approval_decision = None);
+  let repeatable = {m_app with approval=Option.map (fun (a:Tui_model.approval_prompt) ->
+    {a with always_scope=Some "further edits to lib/core.ml"}) m_app.approval} in
+  let displayed, frame = Tui_model.render repeatable in
+  check "eligible TUI proposal exposes scoped Always and the keyboard selects it"
+    (Tui_model.contains_ci ~hay:frame ~needle:"[a] Always" &&
+     (Tui_model.handle_event displayed (Key_char 'a')).approval_decision = Some Decision_always);
+  let btn = List.find (fun (h : Tui_model.hitbox) -> h.action=Click_approval `Always) displayed.hitboxes in
+  check "eligible TUI proposal supports clicking Always"
+    ((Tui_model.handle_event displayed (Mouse {kind=Press; button=Left; row=btn.row; col=btn.col_start}))
+      .approval_decision = Some Decision_always);
+  let full = Tui_model.handle_event m_app (Key_char 'd') in
+  let _, full_frame = Tui_model.render full in
+  check "full diff opens the pending proposal, not unrelated receipts"
+    (full.review_offset = Some 0 && Tui_model.contains_ci ~hay:full_frame ~needle:"+let safe = true"
+     && not (Tui_model.contains_ci ~hay:full_frame ~needle:"Always"));
+  let closed = Tui_model.handle_event full Key_esc in
+  check "leaving diff does not approve" (closed.review_offset=None && closed.approval_decision=None);
+  check "Esc at approval settles a cancellation without a grant"
+    ((Tui_model.handle_event closed Key_esc).approval_decision = Some Decision_cancel);
   let m_deny = Tui_model.handle_event m_app (Key_char 'n') in
   check "tui approval 'n' enters deny-with-feedback"
     (match m_deny.approval with
@@ -715,7 +899,15 @@ let test_tui () =
     | None -> false);
 
   (* Plain / NO_COLOR + Ascii glyph tier renders cleanly without ANSI color codes *)
-  let m_plain = { m0 with glyph_tier = Ascii; theme_mode = No_color } in
+  let m_plain =
+    { m0 with glyph_tier = Ascii; theme_mode = No_color;
+      evidence = Some { status = `Verified; label = "test receipt";
+                        receipt_detail = "fixture"; expanded = false } }
+  in
+  List.iter (fun action ->
+    check "workspace actions invalidate displayed evidence"
+      ((Tui_model.before_action m_plain action).evidence = None))
+    [Action_undo; Action_shell_escape "true"; Action_worktree; Action_publish; Action_discard];
   let _, frame_plain = Tui_model.render m_plain in
   check "tui plain/ascii tier renders [ok] badge"
     (let needle = "[ok]" in
@@ -744,16 +936,6 @@ let test_request_builders_and_verify () =
       ~transcript:[ User_msg "hello\nworld" ]
       ~suffix:{ dirty_paths = []; index_freshness = "gen-1"; evidence_note = None }
       ~token_budget:10000
-  in
-  let has_sub hay needle =
-    let hlen = String.length hay in
-    let nlen = String.length needle in
-    let rec loop i =
-      if i + nlen > hlen then false
-      else if String.sub hay i nlen = needle then true
-      else loop (i + 1)
-    in
-    loop 0
   in
   let oa_body =
     build_openai_responses_body ~model:"gpt-5" ~store_remote:false ~compiled
@@ -791,14 +973,15 @@ let test_request_builders_and_verify () =
   let dec_c, evs_c =
     Laccolith_provider.Providers.feed_chunk
       (Laccolith_provider.Providers.create_decoder Openai_chat_completions)
-      "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\ndata: [DONE]\n\n"
+      "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
   in
   check "openai chat sse clean completion"
-    (Laccolith_provider.Providers.finish_stream dec_c = [] && List.length evs_c = 3);
+    (Laccolith_provider.Providers.finish_stream dec_c = [] &&
+      match evs_c with [Text_delta "Hi"; Text_delta "!"; Completed _] -> true | _ -> false);
   let dec_c2, _ =
     Laccolith_provider.Providers.feed_chunk
       (Laccolith_provider.Providers.create_decoder Openai_chat_completions)
-      "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]"
+      "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]"
   in
   check "openai chat sse [DONE] without trailing newline completes cleanly"
     (match Laccolith_provider.Providers.finish_stream dec_c2 with
@@ -807,9 +990,49 @@ let test_request_builders_and_verify () =
   check "model catalog extractor parses ids"
     (extract_model_ids {|{"data":[{"id":"claude-sonnet-4"},{"id":"gpt-5"}]}|}
     = [ "claude-sonnet-4"; "gpt-5" ]);
+  check "provider model ids are opaque even when prefixed like Gemini resources"
+    (extract_model_ids {|{"data":[{"id":"models/fixture"},{"id":"fixture"},{"name":"models/named"}]}|}
+     = ["models/fixture"; "fixture"; "models/named"]);
+  check "only Gemini resource names lose the models prefix, not id fields"
+    (extract_model_ids {|{"models":[{"id":"models/opaque"},{"name":"models/short"},{"name":"models/"}]}|}
+     = ["models/opaque"; "short"]);
+  check "a non-Gemini route preserves names even in a models envelope"
+    (match extract_model_catalog ~dialect:Openai_chat_completions
+             {|{"models":[{"name":"models/named"}]}|} with
+     | [{id="models/named"; _}] -> true | _ -> false);
+  let catalog = extract_model_catalog {|{"data":[
+    {"id":"wide","context_length":200000,"max_completion_tokens":16000,
+     "pricing":{"prompt":"0.000001","completion":"0.000004"},
+     "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+     "supported_parameters":["tools","temperature"]},
+    {"id":"unknown"},
+    {"id":"invalid","context_length":0,"max_completion_tokens":20000001}] }|} in
+  (match catalog with
+   | [wide; unknown; invalid] ->
+       check "catalog parses context/output/prices/modalities/tool support"
+         (wide.context_window_tokens=Some 200000 && wide.max_output_tokens=Some 16000 &&
+          wide.input_price=Some "0.000001" && wide.output_price=Some "0.000004" &&
+          wide.input_modalities=Some ["text";"image"] && wide.tool_calling=Some true);
+       check "model-aware budget reserves output and estimator headroom"
+         (model_input_budget_tokens wide=Some 165600);
+       check "missing and invalid context stay unknown"
+         (unknown.context_window_tokens=None && model_input_budget_tokens unknown=None &&
+          invalid.context_window_tokens=None)
+   | _ -> check "catalog metadata rows retain valid identifiers" false);
+  let input_limits = extract_model_catalog {|{"models":[
+    {"name":"models/gem","inputTokenLimit":8192,"outputTokenLimit":2048},
+    {"id":"input","input_token_limit":8192,"max_output_tokens":2048},
+    {"id":"both","input_token_limit":3000,"context_length":8192,"max_output_tokens":2048},
+    {"id":"combined","max_input_tokens":10000,"context_length":8192,"max_output_tokens":2048},
+    {"id":"invalid","inputTokenLimit":0,"outputTokenLimit":4096}] }|} in
+  check "input-only limits reserve estimator headroom but not output twice"
+    (List.map model_input_budget_tokens input_limits = [Some 7372; Some 7372; Some 2700; Some 5529; None]);
+  check "malformed metadata catalogs are rejected"
+    (extract_model_catalog {|{"data":[{"id":"x","context_length":1,"context_length":2}]}|}=[]);
 
   (* Laccolith_verify: positive, planted negative failure, planted timeout *)
-  let digest = Types.Content_digest.of_string "snap-1" in
+  let cwd = Filename.temp_dir "laccolith-verify-" "" in
+  let digest = Laccolith_verify.workspace_tree_digest ~root:cwd in
   let p_ok : Laccolith_verify.profile =
     {
       name = "true-check";
@@ -820,7 +1043,7 @@ let test_request_builders_and_verify () =
     }
   in
   check "verify passing profile satisfies Evidence.reduce"
-    (match Laccolith_verify.run_profile ~cwd:"/tmp" ~postimage_digest:digest ~profile:p_ok () with
+    (match Laccolith_verify.run_profile ~cwd ~postimage_digest:digest ~profile:p_ok () with
     | Ok r -> r.decision.status = Satisfied && r.receipt.cleanup_observed
     | Error _ -> false);
 
@@ -828,7 +1051,7 @@ let test_request_builders_and_verify () =
     { p_ok with name = "false-check"; engine = "false"; argv = [| "false" |] }
   in
   check "verify failing profile returns Blocked"
-    (match Laccolith_verify.run_profile ~cwd:"/tmp" ~postimage_digest:digest ~profile:p_fail () with
+    (match Laccolith_verify.run_profile ~cwd ~postimage_digest:digest ~profile:p_fail () with
     | Ok r -> r.decision.status = Blocked
     | Error _ -> false);
 
@@ -842,11 +1065,29 @@ let test_request_builders_and_verify () =
   in
   check "verify missing tool returns Unavailable"
     (match
-       Laccolith_verify.run_profile ~cwd:"/tmp" ~postimage_digest:digest
+       Laccolith_verify.run_profile ~cwd ~postimage_digest:digest
          ~profile:p_missing ()
      with
     | Ok r -> r.decision.status = Unavailable
     | Error _ -> false);
+
+  let input = Filename.concat cwd "input" in
+  Out_channel.with_open_bin input (fun oc -> output_string oc (String.make 300000 'a'));
+  let before = Laccolith_verify.workspace_tree_digest ~root:cwd in
+  let changing = { p_ok with argv = [|"/bin/sh"; "-c"; "echo changed >> input"|] } in
+  check "a successful check changing bytes beyond 256 KiB becomes stale"
+    (match Laccolith_verify.run_profile ~cwd ~postimage_digest:before ~profile:changing () with
+     | Ok r -> r.decision.status = Stale
+     | _ -> false);
+  Unix.unlink input;
+  Unix.mkfifo input 0o600;
+  let partial = Laccolith_verify.workspace_tree_digest ~root:cwd in
+  check "omitted non-regular input blocks verification"
+    (match Laccolith_verify.run_profile ~cwd ~postimage_digest:partial ~profile:p_ok () with
+     | Ok r -> r.decision.status = Incomplete && r.receipt.skipped_inputs > 0
+     | _ -> false);
+  Unix.unlink input;
+  Unix.rmdir cwd;
 
   (* Isolated Git worktree lifecycle test in /tmp *)
   let repo_dir =
@@ -882,22 +1123,15 @@ let test_request_builders_and_verify () =
         (match Laccolith_verify.Worktree.diff lease with
         | Ok d -> has_sub d "+isolated change"
         | Error _ -> false);
-      check "verify worktree remove cleans up"
-        (Laccolith_verify.Worktree.remove lease = Ok () && not (Sys.file_exists wt_dir)));
+      check "dirty worktree cannot be removed without explicit approval"
+        (Result.is_error (Laccolith_verify.Worktree.remove lease) && Sys.file_exists wt_dir);
+      let approved_patch = Result.get_ok (Laccolith_verify.Worktree.diff lease) in
+      check "discarding a reviewed worktree cleans up"
+        (Laccolith_verify.Worktree.discard lease ~approved_patch = Ok () && not (Sys.file_exists wt_dir)));
   run_in "/tmp" [| "rm"; "-rf"; repo_dir |]
 
 (* --- 14. Index, Agentic Tool Dispatch, Multi-chunk Tool Calls & TUI Polish --- *)
 let test_index_tools_and_tui_polish () =
-  let has_sub hay needle =
-    let hlen = String.length hay in
-    let nlen = String.length needle in
-    let rec loop i =
-      if i + nlen > hlen then false
-      else if String.sub hay i nlen = needle then true
-      else loop (i + 1)
-    in
-    loop 0
-  in
   (* 1. Laccolith_index: .gitignore-aware glob, bounded grep, OCaml + Zig outline *)
   let tmp_dir =
     Printf.sprintf "/tmp/laccolith-idx-%d-%d" (Unix.getpid ())
@@ -992,6 +1226,23 @@ let test_index_tools_and_tui_polish () =
     && has_sub body_tools {|"role":"tool"|}
     && has_sub body_tools {|"tool_call_id":"call_1"|});
 
+  let transaction_schema = List.find_opt (fun (s : Laccolith_core.Tool_registry.schema) -> s.name="edit_files_transaction")
+      Laccolith_core.Tool_registry.schemas in
+  check "multi-file transaction declares typed edit objects"
+    (match transaction_schema with
+     | Some {fields=[{key="edits";kind=Object_array [
+         {key="path";kind=String;required=true};
+         {key="old_text";kind=String;required=true};
+         {key="new_text";kind=String;required=true}];required=true}];_} -> true
+     | _ -> false);
+  let schema_route dialect = Request_builder.route_of_user_config ~name:"schema" ~dialect
+      ~base_url:"http://127.0.0.1:11434/v1" ~model:"test" ~credential_ref:"none" in
+  let bodies = List.map (fun route_dialect ->
+      Request_builder.build_request_body ~include_tools:true (schema_route route_dialect) ~compiled)
+      ["openai_chat_completions"; "anthropic_messages"; "google_gemini"] in
+  check "all native provider schemas expose a typed transaction array"
+    (List.for_all (fun body -> has_sub body {|"edits":{"type":"array"|}) bodies);
+
   let dec0 = Providers.create_decoder Openai_chat_completions in
   let dec1, evs1 =
     Providers.feed_chunk dec0
@@ -1035,29 +1286,70 @@ let test_index_tools_and_tui_polish () =
     }
   in
   let r_out =
-    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"read_file"
+    Tool_dispatch.execute_read ctx ~name:"read_file"
       ~arguments_json:{|{"path":"src/core.ml"}|}
   in
   check "tool_dispatch read_file ok"
     (r_out.ok && has_sub r_out.output_for_model "find_needle");
 
+  let denied = Tool_dispatch.execute_read ctx ~name:"delete_file"
+      ~arguments_json:{|{"path":"src/core.ml"}|} in
+  check "dispatch refuses unapproved writes without changing the target"
+    (not denied.ok && Sys.file_exists (Filename.concat tmp_dir "src/core.ml"));
   let e_out =
-    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"edit_file"
+    apply_proposal ctx ~name:"edit_file"
       ~arguments_json:
         {|{"path":"src/core.ml","old_text":"second_needle = 2","new_text":"second_needle = 42"}|}
   in
   check "tool_dispatch edit_file ok with receipt"
     (e_out.ok && has_sub e_out.output_for_model "Receipt:");
 
+  let fixture rel = Filename.concat tmp_dir rel in
+  Unix.link (fixture "src/core.ml") (fixture "alias");
+  check "hardlinked file refuses read and replacement"
+    (Result.is_error (Workspace_tools.read_file ctx ~rel_path:"alias" ~max_bytes:4096)
+     && Result.is_error (Laccolith_sys.write_atomic_nofollow ws_handle ~rel_path:"alias" ~data:"x"));
+  Unix.unlink (fixture "alias");
+  Unix.symlink "src" (fixture "dir-link");
+  let listed = Tool_dispatch.execute_read ctx ~name:"list_dir"
+    ~arguments_json:{|{"path":"dir-link"}|} in
+  check "symlink parent refuses directory read and mkdir"
+    (not listed.ok && Result.is_error (Workspace_tools.create_file ctx
+       ~rel_path:"dir-link/subdir/file" ~content:"x") && not (Sys.file_exists (fixture "src/subdir")));
+  check "protected paths rejected"
+    (List.for_all (fun rel_path -> Result.is_error
+      (Workspace_tools.create_file ctx ~rel_path ~content:"x"))
+      [".git/config";".env";"src/.env.local";".laccolith/journal.db"]);
+  let write name data = Out_channel.with_open_bin (fixture name) (fun oc -> output_string oc data) in
+  write "src/.gitignore" "private.txt";
+  write "src/private.txt" "hidden_example";
+  check "nested ignore rules apply to search"
+    ((Laccolith_index.grep_handle ws_handle ~query:"hidden_example" ~max_matches:2).matches=[]);
+  write "discard" "before";
+  let proposal = Result.get_ok (Tool_dispatch.prepare ctx ~name:"delete_file"
+    ~arguments_json:{|{"path":"discard"}|}) in
+  write "discard" "after";
+  check "delete binds approved bytes" (not (proposal.apply ()).ok && Sys.file_exists (fixture "discard"));
+  write "discard" "before";
+  check "consumed approval cannot be repeated" (not (proposal.apply ()).ok && Sys.file_exists (fixture "discard"));
+
   let c_blocked =
-    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"run_command"
+    Tool_dispatch.execute_read ctx ~name:"run_command"
       ~arguments_json:{|{"command":"echo hi"}|}
   in
   check "tool_dispatch run_command fail-closed without approval" (not c_blocked.ok);
 
+  check "invalid process modes and incomplete commands never reach review"
+    (List.for_all (fun arguments_json -> Result.is_error
+       (Tool_dispatch.prepare ctx ~name:"run_command" ~arguments_json))
+       [{|{"command":"echo hi","mode":"typo"}|}; {|{"command":"echo hi","mode":false}|};
+        {|{"command":""}|}; {|{"command":"echo 'oops"}|}]);
+  let shell = apply_proposal ctx ~name:"run_command"
+    ~arguments_json:{|{"command":"printf left; printf right","mode":"pty"}|} in
+  check "one-shot shell uses the same supervised process path"
+    (shell.ok && has_sub shell.output_for_model "leftright");
   let c_ok =
-    Tool_dispatch.execute ~explicitly_approved:true ctx ~allow_rules:[]
-      ~name:"run_command" ~arguments_json:{|{"command":"echo hi"}|}
+    apply_proposal ctx ~name:"run_command" ~arguments_json:{|{"command":"echo hi"}|}
   in
   check "tool_dispatch run_command succeeds when explicitly approved"
     (c_ok.ok && has_sub c_ok.output_for_model "hi");
@@ -1101,6 +1393,8 @@ let test_index_tools_and_tui_polish () =
       m0 with
       available_models =
         [ "claude-sonnet-5-6"; "claude-opus-5-6"; "gpt-6-astra"; "gemini-4-neon" ];
+      model_limits = ["gpt-6-astra", Context_window 256000; "claude-opus-5-6", Input_limit 8192];
+      model_details = ["gpt-6-astra", "ctx 256k · out 16k"];
       models_picker_open = true;
     }
   in
@@ -1110,7 +1404,8 @@ let test_index_tools_and_tui_polish () =
   in
   let m_picked = Tui_model.handle_event m_filt Key_enter in
   check "tui /models picker filters and switches model on Enter"
-    (m_picked.model_label = "gpt-6-astra" && not m_picked.models_picker_open);
+    (m_picked.model_label = "gpt-6-astra" && Tui_model.selected_limit m_picked = Some (Context_window 256000) &&
+     not m_picked.models_picker_open);
 
   let m_mrend, _ = Tui_model.render m_models in
   let opus_hb =
@@ -1123,8 +1418,9 @@ let test_index_tools_and_tui_polish () =
       (Mouse
          { kind = Press; button = Left; col = opus_hb.col_start; row = opus_hb.row })
   in
-  check "tui /models picker mouse click switches model"
-    (m_mclicked.model_label = "claude-opus-5-6"
+  let _, input_frame = Tui_model.render m_mclicked in
+  check "tui /models picker mouse click switches to an exact input-only limit"
+    (m_mclicked.model_label = "claude-opus-5-6" && has_sub input_frame "input ?/8192"
     && not m_mclicked.models_picker_open);
 
   ignore
@@ -1133,16 +1429,6 @@ let test_index_tools_and_tui_polish () =
 
 (* --- 15. Milestone 1 close-out: file tools, config+AGENTS.md, journal fork/replay, TUI drawer/!cmd --- *)
 let test_milestone1_closeout () =
-  let has_sub hay needle =
-    let hlen = String.length hay in
-    let nlen = String.length needle in
-    let rec loop i =
-      if i + nlen > hlen then false
-      else if String.sub hay i nlen = needle then true
-      else loop (i + 1)
-    in
-    loop 0
-  in
   let tmp_dir =
     Printf.sprintf "/tmp/laccolith-m1-%d-%d" (Unix.getpid ())
       (int_of_float (Unix.gettimeofday () *. 1000.0))
@@ -1156,10 +1442,18 @@ let test_milestone1_closeout () =
 
   (* 1. Config file loading + AGENTS.md discovery + untrusted repo rejection *)
   let user_cfg = Filename.concat tmp_dir "user_config.toml" in
-  write_raw user_cfg
-    "name = \"commandcode\"\ndialect = \"openai_chat_completions\"\nbase_url = \"https://api.commandcode.ai/provider/v1\"\nmodel = \"claude-sonnet-5-6\"\ncredential_ref = \"env:COMMANDCODE_API_KEY\"\n";
-  (match Laccolith_host.Config_trust.load_user_route_file ~path:user_cfg () with
-  | Ok (Some ur) ->
+  let flat = "name = \"commandcode\"\ndialect = \"openai_chat_completions\"\nbase_url = \"https://api.commandcode.ai/provider/v1\"\nmodel = \"claude-sonnet-5-6\"\ncredential_ref = \"env:COMMANDCODE_API_KEY\"\n" in
+  let header = "registry_version = 1\n[[routes]]\ntls_verify = true\n" in
+  List.iter (fun bad ->
+    write_raw user_cfg bad;
+    check "reject unsupported or incomplete registry without rewriting it"
+      (Result.is_error (Laccolith_host.Config_trust.load_routes ~path:user_cfg ()) &&
+       In_channel.with_open_bin user_cfg In_channel.input_all = bad))
+    [flat; header ^ "name = x"; header ^ flat ^ "tls_verify = false";
+     "registry_version = 2\n[[routes]]\n" ^ flat];
+  write_raw user_cfg (header ^ flat);
+  (match Laccolith_host.Config_trust.load_routes ~path:user_cfg () with
+  | Ok [ur] ->
       check "config_trust loads user_route file"
         (ur.name = "commandcode" && ur.model = "claude-sonnet-5-6");
       let route =
@@ -1183,7 +1477,7 @@ let test_milestone1_closeout () =
   check "load_project_config_file blocks untrusted base_url override"
     (match
        Laccolith_host.Config_trust.load_project_config_file
-         ~workspace_root:tmp_dir ~pinned_trusted_digests:[]
+         ~workspace_root:tmp_dir
      with
     | Error (Untrusted_override_rejected "base_url") -> true
     | _ -> false);
@@ -1205,40 +1499,124 @@ let test_milestone1_closeout () =
   in
   let open Laccolith_host in
   let cr =
-    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"create_file"
+    apply_proposal ctx ~name:"create_file"
       ~arguments_json:{|{"path":"nested/hello.txt","content":"line1\nline2\n"}|}
   in
   check "tool_dispatch create_file creates nested file with receipt"
     (cr.ok && Sys.file_exists (Filename.concat tmp_dir "nested/hello.txt"));
 
+  check "cooperating writer refuses mutation during lock contention"
+    (Laccolith_sys.with_workspace_lock ctx.ws_handle ~unavailable:false (fun () ->
+       Workspace_tools.delete_file ctx ~rel_path:"nested/hello.txt" =
+         Error (Sys_error Laccolith_sys.Unavailable)));
+  check "undo new file restores absence"
+    (Result.is_ok (Workspace_tools.create_file ctx ~rel_path:"undo-me" ~content:"new")
+     && Result.is_ok (Workspace_tools.undo_last_edit ctx ~rel_path:"undo-me")
+     && not (Sys.file_exists (Filename.concat tmp_dir "undo-me")));
+  check "create and move refuse to replace existing files, including self"
+    (let path = "nested/hello.txt" in
+     Result.is_error (Workspace_tools.create_file ctx ~rel_path:path ~content:"overwrite")
+     && Result.is_error (Workspace_tools.move_file ctx ~src_rel:path ~dst_rel:path)
+     && Laccolith_sys.read_file_nofollow ctx.ws_handle ~rel_path:path ~max_bytes:128
+        = Ok "line1\nline2\n");
   let ld =
-    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"list_dir"
+    Tool_dispatch.execute_read ctx ~name:"list_dir"
       ~arguments_json:{|{"path":"nested"}|}
   in
   check "tool_dispatch list_dir lists created file"
     (ld.ok && has_sub ld.output_for_model "hello.txt");
 
   let mv =
-    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"move_file"
+    apply_proposal ctx ~name:"move_file"
       ~arguments_json:{|{"src":"nested/hello.txt","dst":"nested/moved.txt"}|}
   in
-  check "tool_dispatch move_file moves atomically"
+  check "tool_dispatch move_file transfers content"
     (mv.ok
     && (not (Sys.file_exists (Filename.concat tmp_dir "nested/hello.txt")))
     && Sys.file_exists (Filename.concat tmp_dir "nested/moved.txt"));
 
+  check "undo move restores the source and removes the unchanged destination"
+    (Result.is_ok (Workspace_tools.undo_last_edit ctx ~rel_path:"nested/hello.txt")
+    && not (Sys.file_exists (Filename.concat tmp_dir "nested/moved.txt"))
+    && Laccolith_sys.read_file_nofollow ctx.ws_handle ~rel_path:"nested/hello.txt"
+         ~max_bytes:128 = Ok "line1\nline2\n");
+
+  let mv_again = apply_proposal ctx ~name:"move_file"
+      ~arguments_json:{|{"src":"nested/hello.txt","dst":"nested/moved.txt"}|} in
+  check "move can be repeated after undo" mv_again.ok;
+
   let dl =
-    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"delete_file"
+    apply_proposal ctx ~name:"delete_file"
       ~arguments_json:{|{"path":"nested/moved.txt"}|}
   in
-  check "tool_dispatch delete_file removes file and archives CAS preimage"
+  check "tool_dispatch delete_file removes file and pins recovery image"
     (dl.ok && not (Sys.file_exists (Filename.concat tmp_dir "nested/moved.txt")));
+  check "undo delete recreates the exact archived preimage"
+    (Result.is_ok (Workspace_tools.undo_last_edit ctx ~rel_path:"nested/moved.txt")
+    && Laccolith_sys.read_file_nofollow ctx.ws_handle ~rel_path:"nested/moved.txt"
+         ~max_bytes:128 = Ok "line1\nline2\n");
+
+  let absent_digest = Types.Content_digest.of_string "laccolith-absent-v1" in
+  let recovery_source = "recover-delete" in
+  let recovery_content = "delete preimage" in
+  write_raw (Filename.concat tmp_dir recovery_source) recovery_content;
+  let delete_id = "delete-recovery-fixture" in
+  let delete_pre = Types.Content_digest.of_string recovery_content in
+  let delete_admission = admission ctx recovery_source [
+    "id", `String delete_id; "kind", `String "delete";
+    "path", `String recovery_source;
+    "preimage", `String (Types.Content_digest.to_hex delete_pre);
+    "postimage", `String (Types.Content_digest.to_hex absent_digest);
+    "operation_id", `Null
+  ] in
+  Laccolith_store.admit_edits store ~session_id:ctx.session_id
+    ~events:["edit_admission.v1", delete_admission]
+    [delete_id,Result.get_ok (Types.Rel_path.of_string recovery_source),recovery_content];
+  ignore (Laccolith_sys.unlink_nofollow ws_handle ~rel_path:recovery_source);
+  Workspace_tools.reconcile_interrupted_edits ctx;
+  check "interrupted delete settles from observed absence and archived preimage"
+    (Laccolith_store.latest_edit_receipt store ~session_id:ctx.session_id
+      ~rel_path:(Types.Rel_path.of_string recovery_source |> Result.get_ok)
+      |> Option.map (fun (receipt : Laccolith_store.edit_receipt) -> receipt.id) = Some delete_id);
+  check "recovered delete receipt supports exact undo"
+    (Result.is_ok (Workspace_tools.undo_last_edit ctx ~rel_path:recovery_source)
+    && Laccolith_sys.read_file_nofollow ws_handle ~rel_path:recovery_source
+         ~max_bytes:128 = Ok recovery_content);
+
+  let move_source = "recover-move-source" in
+  let move_destination = "recover-move-destination" in
+  let move_content = "move preimage" in
+  write_raw (Filename.concat tmp_dir move_source) move_content;
+  let move_id = "move-recovery-fixture" in
+  let move_digest = Types.Content_digest.of_string move_content in
+  let move_admission = admission ctx move_source [
+    "id", `String move_id; "kind", `String "move";
+    "path", `String move_source; "destination", `String move_destination;
+    "preimage", `String (Types.Content_digest.to_hex move_digest);
+    "postimage", `String (Types.Content_digest.to_hex absent_digest);
+    "operation_id", `Null
+  ] in
+  Laccolith_store.admit_edits store ~session_id:ctx.session_id
+    ~events:["edit_admission.v1", move_admission]
+    [move_id,Result.get_ok (Types.Rel_path.of_string move_source),move_content];
+  ignore (Result.get_ok (Laccolith_sys.move_nofollow ws_handle ~src_rel:move_source
+    ~dst_rel:move_destination));
+  Workspace_tools.reconcile_interrupted_edits ctx;
+  check "interrupted move settles from destination and missing source"
+    (Laccolith_store.latest_edit_receipt store ~session_id:ctx.session_id
+      ~rel_path:(Types.Rel_path.of_string move_source |> Result.get_ok)
+      |> Option.map (fun (receipt : Laccolith_store.edit_receipt) -> receipt.id) = Some move_id);
+  check "recovered move receipt supports undo to its source"
+    (Result.is_ok (Workspace_tools.undo_last_edit ctx ~rel_path:move_source)
+    && not (Sys.file_exists (Filename.concat tmp_dir move_destination))
+    && Laccolith_sys.read_file_nofollow ws_handle ~rel_path:move_source
+         ~max_bytes:128 = Ok move_content);
 
   let bad_create =
-    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"create_file"
+    Tool_dispatch.prepare ctx ~name:"create_file"
       ~arguments_json:{|{"path":"../escape.txt","content":"nope"}|}
   in
-  check "tool_dispatch create_file rejects parent traversal" (not bad_create.ok);
+  check "tool_dispatch create_file rejects parent traversal" (Result.is_error bad_create);
 
   (* 3. Session list, latest_session_id, fork_session, list_edit_receipts *)
   Laccolith_store.append_event store ~session_id:"s-m1" ~kind:"user_prompt"
@@ -1303,16 +1681,6 @@ let test_milestone1_closeout () =
 (* --- 16. Phase 5: OS Sandbox, Baseline-vs-Candidate Comparison, Worktree Publish --- *)
 let test_phase5_verify_sandbox_worktree () =
   let open Laccolith_verify in
-  let has_sub hay needle =
-    let hlen = String.length hay in
-    let nlen = String.length needle in
-    let rec loop i =
-      if i + nlen > hlen then false
-      else if String.sub hay i nlen = needle then true
-      else loop (i + 1)
-    in
-    loop 0
-  in
 
   (* 1. Sandbox argv wrapping (bwrap, Seatbelt, and fail-closed Unavailable) *)
   let policy : Sandbox.policy =
@@ -1402,9 +1770,21 @@ let test_phase5_verify_sandbox_worktree () =
       level = Evidence.Verified;
     }
   in
-  check "compare_baseline_candidate detects Improved (base fail -> cand pass)"
+  check "changed checker cannot turn a failure into an improvement"
     (match
        compare_baseline_candidate ~baseline_cwd:base_dir
+         ~candidate_cwd:cand_dir ~profile:p_check ()
+     with
+    | Ok {same_scope=false; verdict=Inconclusive _; _} -> true
+    | _ -> false);
+  List.iter (fun dir ->
+      write_f (Filename.concat dir "check.sh") "#!/bin/sh\ngrep -qx 'let x = 42' main.ml\n")
+    [base_dir; cand_dir];
+  write_f (Filename.concat base_dir "main.ml") "let x = 0\n";
+  write_f (Filename.concat cand_dir "main.ml") "let x = 42\n";
+  check "compare_baseline_candidate detects Improved (base fail -> cand pass)"
+    (match
+       compare_baseline_candidate ~implementation_paths:["main.ml"] ~baseline_cwd:base_dir
          ~candidate_cwd:cand_dir ~profile:p_check ()
      with
     | Ok cmp ->
@@ -1415,7 +1795,7 @@ let test_phase5_verify_sandbox_worktree () =
 
   check "compare_baseline_candidate detects Regressed (base pass -> cand fail)"
     (match
-       compare_baseline_candidate ~baseline_cwd:cand_dir
+       compare_baseline_candidate ~implementation_paths:["main.ml"] ~baseline_cwd:cand_dir
          ~candidate_cwd:base_dir ~profile:p_check ()
      with
     | Ok cmp -> cmp.same_scope && cmp.verdict = Regressed
@@ -1447,18 +1827,35 @@ let test_phase5_verify_sandbox_worktree () =
         (match Worktree.status lease with
         | Ok xs -> List.length xs >= 2
         | Error _ -> false);
+      let reviewed = Result.get_ok (Worktree.diff lease) in
+      write_f (Filename.concat wt_dir "new_file.ml") "let y = 10\n";
+      check "worktree publication refuses changes after approval"
+        (Result.is_error (Worktree.publish ~admit:(fun _ -> Ok (fun () -> Ok ())) lease ~approved_patch:reviewed)
+         && not (Sys.file_exists (Filename.concat repo_dir "new_file.ml")));
+      run_in wt_dir [| "git"; "add"; "main.ml" |];
+      let publish () =
+        Worktree.publish ~admit:(fun _ -> Ok (fun () -> Ok ())) lease ~approved_patch:(Result.get_ok (Worktree.diff lease))
+      in
       check "p5 worktree publish applies diff cleanly to base repo"
-        (match Worktree.publish lease with
+        (match publish () with
         | Ok pr ->
-            pr.applied && pr.files_changed >= 1
-            && Sys.file_exists (Filename.concat repo_dir "new_file.ml")
+            pr.applied && pr.files_changed = 2
+            && In_channel.with_open_bin (Filename.concat repo_dir "main.ml") In_channel.input_all
+               = "let x = 42\n"
+            && In_channel.with_open_bin (Filename.concat repo_dir "new_file.ml") In_channel.input_all
+               = "let y = 10\n"
         | Error _ -> false);
       (* Planted negative: conflicting base repo edit blocks publish preflight *)
       write_f (Filename.concat repo_dir "main.ml") "let x = 999 (* conflict *)\n";
       write_f (Filename.concat wt_dir "main.ml") "let x = 777\n";
+      run_in wt_dir [| "git"; "add"; "main.ml" |];
       check "p5 worktree publish rejects conflicting base repo preflight"
-        (Result.is_error (Worktree.publish lease));
-      ignore (Worktree.remove lease));
+        (Result.is_error (publish ()));
+      check "ordinary cleanup refuses to lose dirty files"
+        (Result.is_error (Worktree.remove lease) && Sys.file_exists wt_dir);
+      let approved_patch = Result.get_ok (Worktree.diff lease) in
+      check "explicit discard accepts the exact reviewed patch"
+        (Worktree.discard lease ~approved_patch = Ok () && not (Sys.file_exists wt_dir)));
 
   (* 5. TUI /worktree, /publish, /discard actions *)
   let open Laccolith_tui in
@@ -1483,16 +1880,6 @@ let test_phase5_verify_sandbox_worktree () =
 
 (* --- 17. Phase 6: Gemini/Ollama/Azure BYOK Dialects, Feature-Loss, Config Save & Multi-file Transactions --- *)
 let test_phase6_byok_and_transactions () =
-  let has_sub hay needle =
-    let hlen = String.length hay in
-    let nlen = String.length needle in
-    let rec loop i =
-      if i + nlen > hlen then false
-      else if String.sub hay i nlen = needle then true
-      else loop (i + 1)
-    in
-    loop 0
-  in
   let open Laccolith_provider in
   let open Laccolith_agents.Context_compiler in
 
@@ -1544,7 +1931,7 @@ let test_phase6_byok_and_transactions () =
     && List.exists (function Providers.Text_delta "Hello" -> true | _ -> false) gevs
     && List.exists
          (function
-           | Providers.Usage { input_tokens = 120; output_tokens = 30; cache_read_tokens = 80; _ } ->
+           | Providers.Usage { input_tokens = Some 120; output_tokens = Some 30; cache_read_tokens = Some 80; _ } ->
                true
            | _ -> false)
          gevs
@@ -1553,6 +1940,9 @@ let test_phase6_byok_and_transactions () =
     | [ tc ] -> tc.name = "read_file" && has_sub tc.arguments_json "README.md"
     | _ -> false);
 
+  let updated = Request_builder.with_model gem_route "selected-model" in
+  check "model selection updates Gemini's request endpoint"
+    (has_sub updated.url "/models/selected-model:streamGenerateContent" && updated.model="selected-model");
   check "gemini model catalog extracts models/<id>"
     (Request_builder.extract_model_ids
        {|{"models":[{"name":"models/gemini-2.5-pro"},{"name":"models/gemini-2.5-flash"}]}|}
@@ -1590,7 +1980,21 @@ let test_phase6_byok_and_transactions () =
   in
   check "azure headers use api-key header"
     (List.mem "api-key: az-key"
-       (Array.to_list (Request_builder.build_headers azure_route)));
+       (Array.to_list (Request_builder.build_headers azure_route))
+     && azure_route.url="https://myres.openai.azure.com/openai/v1/chat/completions");
+  let router = Request_builder.route_of_user_config ~name:"openrouter" ~dialect:"openai_responses"
+      ~base_url:"https://openrouter.ai/api/v1" ~model:"openai/gpt-test"
+      ~credential_ref:"env:OPENROUTER_API_KEY" in
+  let router = {router with api_key=Some "router-key"} in
+  let router_body = Request_builder.build_request_body router ~compiled in
+  check "OpenRouter keeps gateway model and never sends provider store state"
+    (router.url="https://openrouter.ai/api/v1/responses" && router.model="openai/gpt-test"
+     && not (has_sub router_body {|"store":|})
+     && List.mem "Authorization: Bearer router-key" (Array.to_list (Request_builder.build_headers router)));
+  check "native LM Studio is not misrepresented as a qualified adapter"
+    (Option.is_none (Request_builder.find_preset "lmstudio-native")
+     && Option.is_none (Request_builder.find_preset "bedrock")
+     && Option.is_none (Request_builder.find_preset "vertex"));
 
   check "provider presets catalog includes commandcode, gemini, ollama"
     (Option.is_some (Request_builder.find_preset "commandcode")
@@ -1604,29 +2008,22 @@ let test_phase6_byok_and_transactions () =
   in
   Unix.mkdir tmp_dir 0o700;
   let cfg_path = Filename.concat tmp_dir "config.toml" in
-  let bad_toml =
-    Request_builder.render_user_config_toml ~name:"bad"
-      ~dialect:"openai_responses" ~base_url:"https://api.openai.com/v1"
-      ~model:"gpt-5" ~credential_ref:"sk-proj-RAWSECRET"
-  in
-  check "save_user_route_file refuses raw secret with zero file writes"
-    (Result.is_error
-       (Laccolith_host.Config_trust.save_user_route_file ~path:cfg_path bad_toml)
-    && not (Sys.file_exists cfg_path));
-
-  let good_toml =
-    Request_builder.render_user_config_toml ~name:"gemini"
-      ~dialect:"google_gemini"
-      ~base_url:"https://generativelanguage.googleapis.com/v1beta"
-      ~model:"gemini-2.5-pro" ~credential_ref:"env:GEMINI_API_KEY"
-  in
-  check "save_user_route_file writes valid config and remove deletes it"
-    (Result.is_ok
-       (Laccolith_host.Config_trust.save_user_route_file ~path:cfg_path good_toml)
-    && Sys.file_exists cfg_path
-    && Laccolith_host.Config_trust.remove_user_route_file ~path:cfg_path ()
-       = Ok true
-    && not (Sys.file_exists cfg_path));
+  let module Config = Laccolith_host.Config_trust in
+  let good : Config.user_route = { name="gemini"; dialect="google_gemini";
+    base_url="https://generativelanguage.googleapis.com/v1beta";
+    model="gemini-2.5-pro"; credential_ref="env:GEMINI_API_KEY" } in
+  let add = Config.add_route ~path:cfg_path in
+  check "route insertion refuses raw secret with zero file writes"
+    (Result.is_error (add {good with credential_ref="sk-proj-RAWSECRET"})
+     && not (Sys.file_exists cfg_path));
+  check "rotation rejects a stale credential reference"
+    (Result.is_ok (add good) && Config.load_routes ~path:cfg_path () = Ok [good]
+     && Result.is_ok (Config.rotate_reference ~path:cfg_path good ~credential_ref:"env:NEW_KEY")
+     && Result.is_error (Config.rotate_reference ~path:cfg_path good ~credential_ref:"env:STALE")
+     && Config.load_routes ~path:cfg_path () = Ok [{good with credential_ref="env:NEW_KEY"}]);
+  check "named removal deletes the last route"
+    (Result.is_ok (Config.remove_route ~path:cfg_path good.name)
+     && not (Sys.file_exists cfg_path));
 
   (* 4. Multi-file atomic edit transaction: commit, preflight fail, duplicate reject, mid-commit rollback *)
   let open Laccolith_host.Workspace_tools in
@@ -1648,10 +2045,7 @@ let test_phase6_byok_and_transactions () =
   in
   let mint_lease rel =
     let r = Result.get_ok (read_file ctx ~rel_path:rel ~max_bytes:4096) in
-    Types.Capability.Host_mint.issue_edit_lease ~workspace:ctx.workspace_id
-      ~path:(Types.Capability.read_path r.cap)
-      ~basis:(Types.Capability.read_digest r.cap)
-      ~run:(Types.Id.run "r-tx") ~generation:ctx.generation
+    lease_from_read ctx r.cap
   in
 
   (* Positive: 2-file atomic commit *)
@@ -1732,11 +2126,11 @@ let test_phase6_byok_and_transactions () =
     | Error (Duplicate_target_path "a.ml") -> true
     | _ -> false);
 
-  (* Planted negative: mid-commit fault on file #2 rolls back file #1 to exact CAS preimage *)
+  (* Planted negative: mid-commit fault on file #2 rolls back file #1 to exact private preimage *)
   let la3 = mint_lease "a.ml" in
   let lb3 = mint_lease "b.ml" in
   let tx_rb =
-    edit_files_transaction ~inject_fail_at_index:1 ctx
+    For_testing.edit_files_transaction ~on_boundary:ignore ~inject_fail_at_index:1 ctx
       [
         {
           lease = la3;
@@ -1767,7 +2161,8 @@ let test_phase6_byok_and_transactions () =
     (Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:[| "rm"; "-rf"; tmp_dir |]
        ~timeout_ms:5000 ~max_output_bytes:1024)
 
-let () =
+let () = Eio_main.run @@ fun env ->
+  Laccolith_store.with_runtime env#domain_mgr @@ fun () ->
   test_rel_path ();
   test_shell_policy ();
   test_edit_patch ();

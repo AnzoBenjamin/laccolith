@@ -10,6 +10,7 @@ type session_prefix = {
 type transcript_item =
   | User_msg of string
   | Assistant_msg of string
+  | Step_boundary
   | Tool_exchange of {
       call_id : Id.call Id.t;
       tool_name : string;
@@ -56,9 +57,8 @@ let render_prefix p =
     p.tool_schemas;
   Buffer.contents buf
 
-let prefix_digest p = Content_digest.of_string (render_prefix p)
-
 let item_tokens = function
+  | Step_boundary -> 0
   | User_msg s | Assistant_msg s -> estimate_tokens s + 4
   | Tool_exchange { tool_name; arguments; result; _ } ->
       estimate_tokens tool_name + estimate_tokens arguments
@@ -75,30 +75,32 @@ let render_suffix s =
   | None -> ());
   String.concat "\n" (List.rev !parts)
 
-(* Compact oldest whole items (never splitting a Tool_exchange pair) until within budget *)
+(* Drop only entire prior turns. If the current prompt and its tool batches
+   cannot fit, return the actual estimate so dispatch can refuse the request. *)
 let compact_to_budget ~budget ~fixed_tokens transcript =
-  let total_items =
-    List.fold_left (fun acc it -> acc + item_tokens it) 0 transcript
+  let total = List.fold_left (fun n item -> n + item_tokens item) fixed_tokens transcript in
+  let rec drop tokens dropped kept =
+    if tokens <= budget then kept, dropped, tokens
+    else
+      let rec next cost count = function
+        | [] -> kept, dropped, tokens
+        | (User_msg _ :: _ as rest) when count > 0 ->
+            drop (tokens - cost) (dropped + count) rest
+        | item :: rest -> next (cost + item_tokens item) (count + 1) rest
+      in
+      next 0 0 kept
   in
-  if fixed_tokens + total_items <= budget then (transcript, 0, fixed_tokens + total_items)
-  else
-    let rec drop cur_tokens dropped = function
-      | [] -> ([], dropped, cur_tokens)
-      | [ last ] -> ([ last ], dropped, cur_tokens)
-      | it :: rest ->
-          if cur_tokens <= budget then (it :: rest, dropped, cur_tokens)
-          else drop (cur_tokens - item_tokens it) (dropped + 1) rest
-    in
-    drop (fixed_tokens + total_items) 0 transcript
+  drop total 0 transcript
 
-let compile ~prefix ~transcript ~suffix ~token_budget =
+let compile_with_budget ~token_budget ~prefix ~transcript ~suffix =
   let prefix_text = render_prefix prefix in
   let p_digest = Content_digest.of_string prefix_text in
   let suffix_text = render_suffix suffix in
   let fixed_tokens = estimate_tokens prefix_text + estimate_tokens suffix_text in
-  let kept, compacted_count, estimated_tokens =
-    compact_to_budget ~budget:token_budget ~fixed_tokens transcript
-  in
+  let total = fixed_tokens + List.fold_left (fun n item -> n + item_tokens item) 0 transcript in
+  let kept, compacted_count, estimated_tokens = match token_budget with
+    | None -> transcript, 0, total
+    | Some token_budget -> compact_to_budget ~budget:token_budget ~fixed_tokens transcript in
   {
     prefix_digest = p_digest;
     prefix_text;
@@ -107,3 +109,6 @@ let compile ~prefix ~transcript ~suffix ~token_budget =
     estimated_tokens;
     compacted_count;
   }
+
+let compile ~prefix ~transcript ~suffix ~token_budget =
+  compile_with_budget ~token_budget:(Some token_budget) ~prefix ~transcript ~suffix

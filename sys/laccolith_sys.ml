@@ -33,12 +33,22 @@ external raw_open_workspace :
 external raw_close_workspace : int -> int = "caml_laccolith_sys_close_workspace"
 
 external raw_read_file_nofollow :
-  int -> string -> int -> int * string
+  int -> string -> int -> int * string * int
   = "caml_laccolith_sys_read_file_nofollow"
+
+external raw_move_nofollow : int -> string -> string -> int
+  = "caml_laccolith_sys_move_nofollow"
+
+external raw_create_atomic_mode : int -> string -> string -> int -> int
+  = "caml_laccolith_sys_create_atomic_mode"
 
 external raw_write_atomic_nofollow :
   int -> string -> string -> int
   = "caml_laccolith_sys_write_atomic_nofollow"
+
+external raw_create_atomic_nofollow :
+  int -> string -> string -> int
+  = "caml_laccolith_sys_create_atomic_nofollow"
 
 let decode_err = function
   | 1 -> Invalid_path
@@ -93,14 +103,51 @@ let close_workspace dirfd =
   let rc = raw_close_workspace dirfd in
   if rc = 0 then Ok () else Error (decode_err rc)
 
-let read_file_nofollow dirfd ~rel_path ~max_bytes =
-  if max_bytes < 0 then Error Invalid_path
+let read_file_with_mode_nofollow dirfd ~rel_path ~max_bytes =
+  if max_bytes < 0 || String.contains rel_path '\000' then Error Invalid_path
   else
-    let rc, data = raw_read_file_nofollow dirfd rel_path max_bytes in
-    if rc = 0 then Ok data else Error (decode_err rc)
+    let rc, data, mode = raw_read_file_nofollow dirfd rel_path max_bytes in
+    if rc = 0 then Ok (data, mode) else Error (decode_err rc)
+
+let read_file_nofollow dirfd ~rel_path ~max_bytes =
+  Result.map fst (read_file_with_mode_nofollow dirfd ~rel_path ~max_bytes)
+
+let move_nofollow dirfd ~src_rel ~dst_rel =
+  if String.contains src_rel '\000' || String.contains dst_rel '\000' then Error Invalid_path
+  else
+    let rc = raw_move_nofollow dirfd src_rel dst_rel in
+    if rc = 0 then Ok () else Error (decode_err rc)
+
+let create_atomic_with_mode_nofollow dirfd ~rel_path ~data ~mode =
+  if mode < 0 || mode > 0o777 || String.contains rel_path '\000' then Error Invalid_path
+  else
+    let rc = raw_create_atomic_mode dirfd rel_path data mode in
+    if rc = 0 then Ok () else Error (decode_err rc)
+
+external raw_try_lock : int -> int = "caml_laccolith_sys_try_lock"
+external raw_unlink : int -> string -> int = "caml_laccolith_sys_unlink_nofollow"
+
+type workspace_lock = int option ref
+
+let with_install_lock dirfd ~unavailable f =
+  let lock = raw_try_lock dirfd in
+  if lock < 0 then unavailable else
+  let live = ref (Some lock) in
+  Fun.protect ~finally:(fun () -> live := None; ignore (raw_close_workspace lock)) (fun () -> f live)
+
+let with_workspace_lock dirfd ~unavailable f =
+  with_install_lock dirfd ~unavailable (fun _ -> f ())
+
+let unlink_nofollow dirfd ~rel_path =
+  let rc = raw_unlink dirfd rel_path in
+  if rc = 0 then Ok () else Error (decode_err rc)
 
 let write_atomic_nofollow dirfd ~rel_path ~data =
   let rc = raw_write_atomic_nofollow dirfd rel_path data in
+  if rc = 0 then Ok () else Error (decode_err rc)
+
+let create_atomic_nofollow dirfd ~rel_path ~data =
+  let rc = raw_create_atomic_nofollow dirfd rel_path data in
   if rc = 0 then Ok () else Error (decode_err rc)
 
 module Proc = struct
@@ -118,12 +165,34 @@ module Proc = struct
     string array ->
     int ->
     int ->
+    (bool * string array * int) ->
     int * int * bool * bool * bool * string * string
     = "caml_laccolith_sys_run_process"
 
-  let run ~cwd ~argv ~timeout_ms ~max_output_bytes =
-    if Array.length argv = 0 || max_output_bytes < 0 then Error Invalid_path
+  let search_path () =
+    Option.value ~default:"/usr/bin:/bin" (Sys.getenv_opt "PATH")
+    |> String.split_on_char ':' |> List.filter (fun p -> not (Filename.is_relative p))
+
+  let executable name =
+    if String.contains name '/' then name
     else
+      search_path () |> List.map (fun dir -> Filename.concat dir name)
+      |> List.find_opt (fun path ->
+        try Unix.access path [Unix.X_OK]; (Unix.stat path).st_kind = Unix.S_REG
+        with Unix.Unix_error _ -> false)
+      |> Option.value ~default:"/dev/null/unavailable"
+
+  let environment () = [| "PATH=" ^ String.concat ":" (search_path ()); "LANG=C";
+    "CI=1"; "NO_COLOR=1"; "GIT_PAGER=cat"; "GIT_TERMINAL_PROMPT=0"; "TERM=dumb" |]
+
+  let run_mode lock_fd pty ~cwd ~argv ~timeout_ms ~max_output_bytes =
+    if Array.length argv = 0 || max_output_bytes < 0 || timeout_ms <= 0
+       || String.contains cwd '\000' || Array.exists (fun s -> String.contains s '\000') argv
+    then Error Invalid_path
+    else
+      let argv = Array.copy argv in
+      argv.(0) <- executable argv.(0);
+      let env = environment () in
       let ( rc,
             exit_code,
             timed_out,
@@ -131,7 +200,7 @@ module Proc = struct
             cleanup_observed,
             stdout,
             stderr ) =
-        raw_run cwd argv timeout_ms max_output_bytes
+        raw_run cwd argv timeout_ms max_output_bytes (pty, env, lock_fd)
       in
       if rc = 0 then
         Ok
@@ -144,6 +213,13 @@ module Proc = struct
             stderr;
           }
       else Error (decode_err rc)
+
+  let run = run_mode (-1) false
+  let run_pty = run_mode (-1) true
+  let run_installer lock ~cwd ~argv ~timeout_ms ~max_output_bytes =
+    match !lock with
+    | None -> Error Unavailable
+    | Some fd -> run_mode fd false ~cwd ~argv ~timeout_ms ~max_output_bytes
 end
 
 module Sqlite = struct
@@ -223,3 +299,19 @@ module Term = struct
 
   let read_input ~timeout_ms = raw_read_input timeout_ms
 end
+
+type entry_kind = Other | Directory | Regular | Executable
+external directory : workspace_handle -> string -> bool -> int * (string * int) list
+  = "caml_laccolith_sys_directory"
+
+let mkdirs_nofollow ws ~rel_path =
+  match directory ws rel_path true with
+  | 0, _ -> Ok ()
+  | rc, _ -> Error (decode_err rc)
+
+let list_nofollow ws ~rel_path =
+  match directory ws rel_path false with
+  | 0, entries ->
+      let kind = function 1 -> Directory | 2 -> Regular | 3 -> Executable | _ -> Other in
+      Ok (List.map (fun (name,k) -> name, kind k) entries |> List.sort compare)
+  | rc, _ -> Error (decode_err rc)

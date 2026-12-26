@@ -1,27 +1,25 @@
 (rule
  (targets liblaccolith_sys.a)
  (deps laccolith_sys.zig laccolith_sys.h)
+ ; Keep both caches inside this build context (or its Dune sandbox).
  (action
-  (setenv
-   ZIG_GLOBAL_CACHE_DIR
-   /tmp/laccolith-zig-cache
-   (setenv
-    ZIG_LOCAL_CACHE_DIR
-    /tmp/laccolith-zig-local
-    (run
-     zig
-     build-lib
-     -OReleaseSafe
-     -fPIC
-     -fcompiler-rt
-     -lc
-     -femit-bin=liblaccolith_sys.a
-     laccolith_sys.zig)))))
+  (run
+   zig
+   build-lib
+   --global-cache-dir .zig-global-cache
+   --cache-dir .zig-cache
+   -OReleaseSafe
+   -fPIC
+   -fcompiler-rt
+   -lc
+   -femit-bin=liblaccolith_sys.a
+   laccolith_sys.zig)))
 
 (library
  (name laccolith_sys)
  (public_name laccolith.sys)
  (modes native)
+ (libraries unix)
  (foreign_stubs
   (language c)
   (names laccolith_sys_stubs))

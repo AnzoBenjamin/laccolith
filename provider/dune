@@ -2,4 +2,4 @@
  (name laccolith_provider)
  (public_name laccolith.provider)
  (modes native)
- (libraries laccolith_core laccolith_sys laccolith_agents))
+ (libraries laccolith_core laccolith_sys laccolith_agents yojson angstrom))

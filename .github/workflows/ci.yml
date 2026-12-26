@@ -1,0 +1,72 @@
+name: Native validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: ${{ matrix.os }} / ${{ matrix.profile }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        profile: [dev, release]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils git python3 opam pkg-config \
+            rsync unzip m4 libzstd-dev libcurl4-openssl-dev libsqlite3-dev bubblewrap
+
+      - name: macOS native dependencies
+        if: runner.os == 'macOS'
+        # Use the SDK's curl and SQLite together, not a mix of keg-only
+        # Homebrew headers and libraries from /usr/lib.
+        run: |
+          brew install opam pkgconf
+          xcrun --sdk macosx --show-sdk-path
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+          use-cache: false
+
+      - name: Resolve dependencies in a fresh compiler switch
+        env:
+          OPAMROOT: ${{ runner.temp }}/opam
+        run: |
+          opam init --bare --no-setup --disable-sandboxing --yes
+          opam switch create validation ocaml-base-compiler.5.5.2 --yes
+          opam install --switch=validation --yes dune.3.25.0
+          # laccolith.opam.locked describes a local ocaml-system switch
+          # and unconditionally includes eio_linux and uring. Let eio_main
+          # select its platform dependencies; validation logs the resolution.
+          opam install --switch=validation --yes --deps-only --with-test ./laccolith.opam
+          opam install --switch=validation --yes dune.3.25.0 eio_main.1.7 angstrom.0.16.1 yojson.3.0.0
+
+      - name: Build, inspect native linkage and force all fixtures
+        id: validate
+        env:
+          OPAMROOT: ${{ runner.temp }}/opam
+        run: |
+          opam exec --switch=validation -- scripts/validate.sh "$RUNNER_TEMP/laccolith-ci" "${{ matrix.profile }}"
+
+      - name: Preserve validation evidence even on failure
+        if: always() && steps.validate.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.os }}-${{ matrix.profile }}
+          path: ${{ runner.temp }}/laccolith-ci/evidence/
+          if-no-files-found: error

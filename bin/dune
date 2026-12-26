@@ -1,8 +1,20 @@
+(library
+ (name laccolith_runtime)
+ (wrapped false)
+ (modules (:standard \ laccolith verification_log cli_common provider_cli session_cli
+                       verify_cli headless terminal_session terminal_worktree))
+ (modes native)
+ (libraries laccolith_core laccolith_host laccolith_store laccolith_sys
+            laccolith_agents laccolith_provider laccolith_tui laccolith_verify yojson unix))
+
 (executable
  (name laccolith)
+ (modules laccolith verification_log cli_common provider_cli session_cli
+          verify_cli headless terminal_session terminal_worktree)
  (public_name laccolith)
  (modes native)
  (libraries
+  laccolith_runtime
   laccolith_core
   laccolith_sys
   laccolith_store
@@ -12,4 +24,6 @@
   laccolith_agents
   laccolith_verify
   laccolith_tui
+  yojson
+  eio_main
   unix))

@@ -26,30 +26,27 @@ type outline_result = {
 }
 
 let default_ignored_dirs =
-  [ ".git"; "_build"; "node_modules"; ".zig-cache"; "target"; ".omx" ]
+  [ ".git"; ".laccolith"; "_build"; "node_modules"; ".zig-cache"; "target"; ".omx" ]
 
-let load_gitignore root =
-  let p = Filename.concat root ".gitignore" in
-  if not (Sys.file_exists p) then []
-  else
-    try
-      let ic = open_in p in
-      let lines = ref [] in
-      (try
-         while true do
-           let l = String.trim (input_line ic) in
-           if l <> "" && l.[0] <> '#' && l.[0] <> '!' then
-             let clean =
-               if l.[String.length l - 1] = '/' then
-                 String.sub l 0 (String.length l - 1)
-               else l
-             in
-             lines := clean :: !lines
-         done
-       with End_of_file -> ());
-      close_in ic;
-      !lines
-    with _ -> []
+let protected_path path =
+  String.split_on_char '/' path |> List.exists (fun segment ->
+    let key = String.lowercase_ascii segment in
+    List.mem key [".git"; ".laccolith"; ".ssh"; ".aws"; ".env"; ".gnupg"]
+    || String.starts_with ~prefix:".env." key)
+
+let load_gitignore ws prefix =
+  let rel_path = if prefix = "" then ".gitignore" else prefix ^ "/.gitignore" in
+  match Laccolith_sys.read_file_nofollow ws ~rel_path ~max_bytes:65536 with
+  | Error _ -> []
+  | Ok bytes ->
+      String.split_on_char '\n' bytes |> List.filter_map (fun line ->
+        let line = String.trim line in
+        if line = "" || line.[0] = '#' || line.[0] = '!' then None
+        else
+          let line = if String.ends_with ~suffix:"/" line then
+            String.sub line 0 (String.length line - 1) else line in
+          if String.contains line '/' && prefix <> "" then Some (prefix ^ "/" ^ line)
+          else Some line)
 
 let ends_with ~suffix s =
   let sl = String.length s in
@@ -85,94 +82,68 @@ let glob_matches ~pattern rel =
       (String.lowercase_ascii rel)
   else contains_sub ~needle:pat (String.lowercase_ascii rel)
 
-let list_files ~root ?(pattern = "") ~max_files () =
-  let gi_rules = load_gitignore root in
-  let results = ref [] in
-  let count = ref 0 in
-  let truncated = ref false in
-  let rec walk dir rel_prefix =
-    if !count >= max_files then truncated := true
-    else
-      let entries =
-        try
-          let arr = Sys.readdir dir in
-          Array.sort String.compare arr;
-          Array.to_list arr
-        with _ -> []
-      in
-      List.iter
-        (fun name ->
-          if !count >= max_files then truncated := true
-          else
-            let rel =
-              if rel_prefix = "" then name else rel_prefix ^ "/" ^ name
-            in
-            if not (is_ignored ~gi_rules name rel) then
-              let full = Filename.concat dir name in
-              match (try Some (Unix.lstat full) with _ -> None) with
-              | Some { st_kind = Unix.S_DIR; _ } -> walk full rel
-              | Some { st_kind = Unix.S_REG; _ } ->
+let discover ws ?(pattern = "") ?(strict = false) ~max_files () =
+  let results = ref [] and count = ref 0 and visited = ref 0 and partial = ref false in
+  let rec walk inherited prefix depth =
+    if depth > 64 || !visited > 50000 then partial := true else
+    let rules = if strict then [] else load_gitignore ws prefix @ inherited in
+    match Laccolith_sys.list_nofollow ws ~rel_path:prefix with
+    | Error _ -> partial := true
+    | Ok entries ->
+        List.iter (fun (name,kind) ->
+          incr visited;
+          let rel = if prefix = "" then name else prefix ^ "/" ^ name in
+          if !count >= max_files || !visited > 50000 then partial := true
+          else if not (is_ignored ~gi_rules:rules name rel) then
+            if protected_path rel then (if strict then partial := true)
+            else match kind with
+              | Laccolith_sys.Directory -> walk rules rel (depth + 1)
+              | Regular | Executable ->
                   if glob_matches ~pattern rel then (
-                    results := rel :: !results;
+                    results := (rel, kind = Executable) :: !results;
                     incr count)
-              | _ -> ())
-        entries
+              | Other -> if strict then partial := true) entries
   in
-  walk root "";
-  (List.rev !results, !truncated)
+  walk [] "" 0;
+  (List.rev !results, !partial)
+
+let with_root root fallback f =
+  match Laccolith_sys.open_workspace root with
+  | Error _ -> fallback
+  | Ok ws -> Fun.protect ~finally:(fun () -> ignore (Laccolith_sys.close_workspace ws))
+      (fun () -> f ws)
+
+let list_files ~root ?pattern ?strict ~max_files () =
+  with_root root ([],true) (fun ws ->
+    let files,partial = discover ws ?pattern ?strict ~max_files () in
+    List.map fst files, partial)
+
+let grep_handle ws ~query ~max_matches =
+  let files, partial = discover ws ~max_files:2000 () in
+  let matches = ref [] and count = ref 0 and scanned = ref 0 and truncated = ref partial in
+  let generation = Buffer.create 1024 and remaining = ref (64 * 1024 * 1024) in
+  let needle = String.lowercase_ascii query in
+  List.iter (fun (rel_path,_) ->
+    if !count >= max_matches || !remaining <= 0 then truncated := true
+    else match Laccolith_sys.read_file_nofollow ws ~rel_path ~max_bytes:(512 * 1024) with
+    | Error _ -> truncated := true
+    | Ok bytes ->
+        remaining := !remaining - String.length bytes;
+        incr scanned;
+        Printf.bprintf generation "%S:%s" rel_path (Content_digest.to_hex (Content_digest.of_string bytes));
+        if not (String.contains bytes '\000') then
+          String.split_on_char '\n' bytes |> List.iteri (fun i line ->
+            if !count >= max_matches then truncated := true
+            else if contains_sub ~needle (String.lowercase_ascii line) then (
+              let line_text = if String.length line > 180 then String.sub line 0 180 ^ "..." else line in
+              matches := {rel_path; line_no=i+1; line_text} :: !matches;
+              incr count))) files;
+  { matches=List.rev !matches; truncated= !truncated; files_scanned= !scanned;
+    generation_digest=Content_digest.of_string (Buffer.contents generation) }
 
 let grep ~root ~query ~max_matches =
-  let files, _ = list_files ~root ~max_files:2000 () in
-  let matches = ref [] in
-  let mcount = ref 0 in
-  let truncated = ref false in
-  let scanned = ref 0 in
-  let q_lower = String.lowercase_ascii query in
-  let gen_buf = Buffer.create 1024 in
-  List.iter
-    (fun rel ->
-      Buffer.add_string gen_buf rel;
-      Buffer.add_char gen_buf '\n';
-      if !mcount >= max_matches then truncated := true
-      else
-        let full = Filename.concat root rel in
-        match (try Some (Unix.lstat full) with _ -> None) with
-        | Some { st_size; _ } when st_size <= 512 * 1024 -> (
-            incr scanned;
-            try
-              let ic = open_in full in
-              let line_no = ref 0 in
-              (try
-                 while !mcount < max_matches do
-                   let line = input_line ic in
-                   incr line_no;
-                   if
-                     not (String.contains line '\x00')
-                     && contains_sub ~needle:q_lower
-                          (String.lowercase_ascii line)
-                   then (
-                     let trimmed =
-                       if String.length line > 180 then
-                         String.sub line 0 180 ^ "..."
-                       else line
-                     in
-                     matches :=
-                       { rel_path = rel; line_no = !line_no; line_text = trimmed }
-                       :: !matches;
-                     incr mcount)
-                 done;
-                 if !mcount >= max_matches then truncated := true
-               with End_of_file -> ());
-              close_in ic
-            with _ -> ())
-        | _ -> ())
-    files;
-  {
-    matches = List.rev !matches;
-    truncated = !truncated;
-    files_scanned = !scanned;
-    generation_digest = Content_digest.of_string (Buffer.contents gen_buf);
-  }
+  with_root root {matches=[];truncated=true;files_scanned=0;generation_digest=Content_digest.of_string ""}
+    (fun ws -> grep_handle ws ~query ~max_matches)
 
 let first_ident s =
   let len = String.length s in

@@ -1,5 +1,3 @@
-open Laccolith_core.Types
-
 type config_error =
   | Raw_secret_in_config of string
   | Untrusted_override_rejected of string
@@ -11,7 +9,6 @@ type user_route = {
   base_url : string;
   model : string;
   credential_ref : string;
-  tls_verify : bool;
 }
 
 type project_config = {
@@ -31,11 +28,10 @@ let starts_with ~prefix s =
   let plen = String.length prefix in
   String.length s >= plen && String.sub s 0 plen = prefix
 
-let looks_like_raw_secret v =
-  starts_with ~prefix:"sk-" v
-  || starts_with ~prefix:"sk-ant-" v
-  || starts_with ~prefix:"AIza" v
+let looks_like_raw_secret v = Laccolith_core.Disclosure.redact v <> v
 
+(* This permissive key/value reader is only for untrusted project hints.
+   The user registry has its own grammar below. *)
 let unquote s =
   let s = String.trim s in
   let len = String.length s in
@@ -45,7 +41,7 @@ let unquote s =
     String.sub s 1 (len - 2)
   else s
 
-let parse_kv_lines text =
+let parse_project_lines text =
   let lines = String.split_on_char '\n' text in
   let rec loop acc = function
     | [] -> Ok (List.rev acc)
@@ -54,7 +50,7 @@ let parse_kv_lines text =
         if line = "" || line.[0] = '#' || line.[0] = '[' then loop acc rest
         else
           match String.index_opt line '=' with
-          | None -> Error (Parse_error line)
+          | None -> Error (Parse_error "expected key = value")
           | Some idx ->
               let k = String.trim (String.sub line 0 idx) in
               let v =
@@ -65,47 +61,66 @@ let parse_kv_lines text =
   in
   loop [] lines
 
-let parse_user_route text =
-  match parse_kv_lines text with
-  | Error e -> Error e
-  | Ok kvs -> (
-      match List.find_opt (fun (_, v) -> looks_like_raw_secret v) kvs with
-      | Some (k, _) -> Error (Raw_secret_in_config k)
-      | None ->
-          let get k default =
-            match List.assoc_opt k kvs with Some v -> v | None -> default
-          in
-          Ok
-            {
-              name = get "name" "default";
-              dialect = get "dialect" "openai_responses";
-              base_url = get "base_url" "https://api.openai.com/v1";
-              model = get "model" "gpt-5";
-              credential_ref = get "credential_ref" "env:OPENAI_API_KEY";
-              tls_verify = get "tls_verify" "true" <> "false";
-            })
+let valid_reference s =
+  let letter = function 'A'..'Z' | 'a'..'z' | '_' -> true | _ -> false in
+  let identifier c = letter c || ('0' <= c && c <= '9') in
+  s = "none"
+  || (starts_with ~prefix:"env:" s && String.length s > 4 && letter s.[4]
+      && String.for_all identifier (String.sub s 4 (String.length s - 4)))
+  || (starts_with ~prefix:"keychain:" s && String.length s > 9)
 
-let forbidden_in_untrusted_project =
+let valid_endpoint s =
+  let local =
+    match String.split_on_char '/' s with
+    | "http:" :: "" :: host :: _ ->
+        List.exists (fun name ->
+          host = name ||
+          (starts_with ~prefix:(name ^ ":") host &&
+           let port = String.sub host (String.length name + 1)
+             (String.length host - String.length name - 1) in
+           String.for_all (function '0'..'9' -> true | _ -> false) port &&
+           match int_of_string_opt port with Some n -> n >= 1 && n <= 65535 | None -> false))
+          ["localhost"; "127.0.0.1"; "[::1]"]
+    | _ -> false
+  in
+  (local || (starts_with ~prefix:"https://" s && String.length s > 8 && s.[8] <> '/'))
+  && String.for_all (fun c -> c > ' ' && not (String.contains "@?#\\" c)) s
+
+let ascii_control c = c < ' ' || c = '\127'
+
+(* The registry has no escape syntax. Check the same literal alphabet for
+   records from the CLI and records read from disk. *)
+let valid_literal v =
+  String.is_valid_utf_8 v && String.trim v <> ""
+  && not (String.exists (fun c -> ascii_control c || c = '"' || c = '\\') v)
+
+let validate_route route =
+  let kvs = ["name",route.name; "dialect",route.dialect; "model",route.model;
+             "base_url",route.base_url; "credential_ref",route.credential_ref] in
+  if List.exists (fun (_, v) -> not (valid_literal v)) kvs then
+    Error (Parse_error "invalid route field")
+  else if not (valid_reference route.credential_ref) then
+    Error (Raw_secret_in_config "credential_ref")
+  else if not (valid_endpoint route.base_url) then
+    Error (Parse_error "expected HTTPS or a loopback HTTP endpoint without credentials, query or fragment")
+  else if not (List.mem route.dialect
+    ["openai_responses"; "openai_chat_completions"; "anthropic_messages"; "google_gemini"]) then
+    Error (Parse_error "unsupported provider dialect")
+  else match List.find_opt (fun (_, v) -> looks_like_raw_secret v) kvs with
+    | Some (k, _) -> Error (Raw_secret_in_config k)
+    | None -> Ok route
+
+let forbidden_in_project =
   [ "base_url"; "credential_ref"; "api_key"; "tls_verify"; "cli_bridge"; "proxy" ]
 
-let parse_project_config ~pinned_trusted_digests text =
-  let digest = Content_digest.of_string text in
-  let is_pinned =
-    List.exists (Content_digest.equal digest) pinned_trusted_digests
-  in
-  match parse_kv_lines text with
+let parse_project_config text =
+  match parse_project_lines text with
   | Error e -> Error e
   | Ok kvs -> (
       match List.find_opt (fun (_, v) -> looks_like_raw_secret v) kvs with
       | Some (k, _) -> Error (Raw_secret_in_config k)
       | None -> (
-          let bad =
-            if is_pinned then None
-            else
-              List.find_opt
-                (fun (k, _) -> List.mem k forbidden_in_untrusted_project)
-                kvs
-          in
+          let bad = List.find_opt (fun (k, _) -> List.mem k forbidden_in_project) kvs in
           match bad with
           | Some (k, _) -> Error (Untrusted_override_rejected k)
           | None ->
@@ -125,39 +140,115 @@ let parse_project_config ~pinned_trusted_digests text =
                   ignored_paths = ignored;
                 }))
 
-let read_file_bounded ~max_bytes path =
-  try
-    let ic = open_in_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_in_noerr ic)
-      (fun () ->
-        let len = min max_bytes (in_channel_length ic) in
-        really_input_string ic len)
-    |> Option.some
-  with _ -> None
-
 let default_user_config_path () =
-  match Sys.getenv_opt "XDG_CONFIG_HOME" with
-  | Some d when String.trim d <> "" ->
-      Filename.concat (Filename.concat d "laccolith") "config.toml"
-  | _ -> (
-      match Sys.getenv_opt "HOME" with
-      | Some h when String.trim h <> "" ->
-          Filename.concat
-            (Filename.concat (Filename.concat h ".config") "laccolith")
-            "config.toml"
-      | _ -> ".laccolith-user.toml")
+  let absolute var =
+    Option.bind (Sys.getenv_opt var)
+      (fun dir -> if Filename.is_relative dir then None else Some dir)
+  in
+  let root =
+    match absolute "XDG_CONFIG_HOME" with
+    | Some dir -> Some dir
+    | None -> Option.map (fun home -> Filename.concat home ".config") (absolute "HOME")
+  in
+  Option.map (fun dir -> Filename.concat dir "laccolith/config.toml") root
 
-let load_user_route_file ?path () =
-  let p = match path with Some s -> s | None -> default_user_config_path () in
-  if not (Sys.file_exists p) then Ok None
-  else
-    match read_file_bounded ~max_bytes:(64 * 1024) p with
-    | None -> Error (Parse_error ("unable to read " ^ p))
-    | Some text -> (
-        match parse_user_route text with
-        | Ok r -> Ok (Some r)
-        | Error e -> Error e)
+let config_path = function
+  | Some _ as path -> path
+  | None -> default_user_config_path ()
+
+let registry_limit = 64 * 1024
+let ( let* ) = Result.bind
+
+(* Strip CR only as part of CRLF. Check controls before trimming, even in
+   comments, so the only whitespace accepted within a line is SP and HT. *)
+let registry_lines text =
+  let rec loop acc = function
+    | [] -> Ok (List.rev acc)
+    | raw :: rest ->
+        let line =
+          if rest <> [] && String.ends_with ~suffix:"\r" raw then
+            String.sub raw 0 (String.length raw - 1)
+          else raw
+        in
+        if String.exists (fun c -> ascii_control c && c <> '\t') line then
+          Error (Parse_error "control character in provider registry")
+        else
+          let line = String.trim line in
+          if line = "" || line.[0] = '#' then loop acc rest
+          else loop (line :: acc) rest
+  in
+  if String.is_valid_utf_8 text then loop [] (String.split_on_char '\n' text)
+  else Error (Parse_error "invalid UTF-8 in provider registry")
+
+let assignment line =
+  match String.index_opt line '=' with
+  | None -> None
+  | Some i ->
+      let key = String.trim (String.sub line 0 i) in
+      let value = String.trim (String.sub line (i + 1) (String.length line - i - 1)) in
+      Some (key, value)
+
+let registry_field line =
+  match assignment line with
+  | Some (("tls_verify", "true") as field) -> Ok field
+  | Some ("tls_verify", _) -> Error (Parse_error "expected tls_verify = true")
+  | Some (key, value) ->
+      let n = String.length value in
+      if n >= 2 && value.[0] = '"' && value.[n - 1] = '"' then
+        Ok (key, String.sub value 1 (n - 2))
+      else Error (Parse_error "expected double-quoted route field")
+  | None -> Error (Parse_error "expected route field assignment")
+
+(* Match the complete field set, not a first- or last-wins lookup. *)
+let finish_route routes fields =
+  match List.sort compare fields with
+  | ["base_url",base_url; "credential_ref",credential_ref; "dialect",dialect;
+     "model",model; "name",name; "tls_verify","true"] ->
+      let* route = validate_route {name; dialect; base_url; model; credential_ref} in
+      if List.exists (fun r -> r.name = name) routes then
+        Error (Parse_error "duplicate provider route")
+      else Ok (route :: routes)
+  | _ -> Error (Parse_error "incomplete, duplicate or unknown registry fields")
+
+let parse_registry text =
+  let rec loop routes fields = function
+    | [] -> Result.map List.rev (finish_route routes fields)
+    | "[[routes]]" :: rest ->
+        let* routes = finish_route routes fields in
+        loop routes [] rest
+    | line :: rest ->
+        let* field = registry_field line in
+        loop routes (field :: fields) rest
+  in
+  let* lines = registry_lines text in
+  match lines with
+  | version :: "[[routes]]" :: rest when assignment version = Some ("registry_version", "1") ->
+      loop [] [] rest
+  | _ -> Error (Parse_error "expected registry_version = 1 and [[routes]]")
+
+let with_config_dir path f =
+  match Laccolith_sys.open_workspace (Filename.dirname path) with
+  | Error _ -> Error (Parse_error "unable to open provider config directory")
+  | Ok dir ->
+      Fun.protect ~finally:(fun () -> ignore (Laccolith_sys.close_workspace dir))
+        (fun () -> f dir)
+
+let snapshot dir path =
+  match Laccolith_sys.read_file_nofollow dir ~rel_path:(Filename.basename path)
+          ~max_bytes:registry_limit with
+  | Error Not_found -> Ok None
+  | Error _ -> Error (Parse_error ("unable to read " ^ path))
+  | Ok text -> Ok (Some text)
+
+let routes_of_snapshot = function None -> Ok [] | Some text -> parse_registry text
+
+let load_routes ?path () =
+  match config_path path with
+  | None -> Ok []
+  | Some p when not (Sys.file_exists (Filename.dirname p)) -> Ok []
+  | Some p -> with_config_dir p (fun dir ->
+      let* text = snapshot dir p in
+      routes_of_snapshot text)
 
 let rec mkdir_p dir =
   if dir = "" || dir = "/" || dir = "." || Sys.file_exists dir then ()
@@ -165,46 +256,112 @@ let rec mkdir_p dir =
     mkdir_p (Filename.dirname dir);
     try Unix.mkdir dir 0o700 with _ -> ())
 
-let save_user_route_file ?path text =
-  match parse_user_route text with
+(* Lock the stable parent directory, not the config inode replaced by rename.
+   Use the same OS lock across processes and domains, with a bounded wait. *)
+let with_registry_lock path f =
+  with_config_dir path (fun dir ->
+    let rec lock retries =
+      match Laccolith_sys.with_workspace_lock dir ~unavailable:None
+              (fun () -> Some (f dir)) with
+      | Some result -> result
+      | None when retries > 0 -> Unix.sleepf 0.01; lock (retries - 1)
+      | None -> Error (Parse_error "provider registry busy or lock unavailable")
+    in lock 200)
+
+let render_routes routes =
+  (* Validated fields are literal UTF-8, not OCaml-escaped strings. *)
+  let render r =
+    Printf.sprintf {|[[routes]]
+name = "%s"
+dialect = "%s"
+base_url = "%s"
+model = "%s"
+credential_ref = "%s"
+tls_verify = true
+|}
+      r.name r.dialect r.base_url r.model r.credential_ref in
+  "registry_version = 1\n" ^ String.concat "\n" (List.map render routes)
+
+let update_registry ?path transform =
+  match config_path path with
+  | None -> Error (Parse_error "no absolute user config directory")
+  | Some path ->
+      let dir = Filename.dirname path in
+      mkdir_p dir;
+      try with_registry_lock path (fun handle ->
+        let* prior = snapshot handle path in
+        let* routes = routes_of_snapshot prior in
+        let* next = transform routes in
+        let unchanged () =
+          let* latest = snapshot handle path in
+          if latest = prior then Ok () else Error (Parse_error "provider registry changed") in
+        match next with
+        | [] ->
+            let* () = unchanged () in
+            Unix.unlink path;
+            Ok path
+        | _ ->
+            let text = render_routes next in
+            if String.length text > registry_limit then Error (Parse_error "config too large")
+            else
+              let* parsed = parse_registry text in
+              if parsed <> next then Error (Parse_error "route fields did not round trip") else
+              let tmp, oc = Filename.open_temp_file ~temp_dir:dir ~perms:0o600
+                  ".laccolith-" ".tmp" in
+              Fun.protect
+                ~finally:(fun () ->
+                  close_out_noerr oc;
+                  try Unix.unlink tmp with Unix.Unix_error _ -> ())
+                (fun () ->
+                  output_string oc text;
+                  flush oc;
+                  Unix.fsync (Unix.descr_of_out_channel oc);
+                  close_out oc;
+                  let* () = unchanged () in
+                  Unix.rename tmp path;
+                  Ok path))
+      with Unix.Unix_error _ | Stdlib.Sys_error _ -> Error (Parse_error "registry write failed")
+
+let add_route ?path route =
+  let* route = validate_route route in
+  update_registry ?path (fun routes ->
+    if List.exists (fun t -> t.name = route.name) routes then Error (Parse_error "route already exists")
+    else Ok (routes @ [route]))
+
+let rotate_reference ?path expected ~credential_ref =
+  let* replacement = validate_route {expected with credential_ref} in
+  update_registry ?path (fun routes ->
+    if not (List.mem expected routes) then Error (Parse_error "route changed during credential rotation")
+    else Ok (List.map (fun r -> if r = expected then replacement else r) routes))
+
+let set_default name =
+  update_registry (fun routes ->
+    match List.partition (fun r -> r.name = name) routes with
+    | [r], others -> Ok (r::others)
+    | _ -> Error (Parse_error "unknown route"))
+
+let remove_route ?path name =
+  update_registry ?path (function
+    | first :: _ :: _ when name = first.name ->
+        Error (Parse_error "select another default before removing this route")
+    | routes ->
+        let keep = List.filter (fun r -> r.name <> name) routes in
+        if routes = keep then Error (Parse_error "unknown route") else Ok keep)
+
+let read_workspace_file ~workspace_root ~rel_path ~max_bytes =
+  match Laccolith_sys.open_workspace workspace_root with
   | Error e -> Error e
-  | Ok _ ->
-      let p =
-        match path with Some s -> s | None -> default_user_config_path ()
-      in
-      mkdir_p (Filename.dirname p);
-      let tmp = Printf.sprintf "%s.tmp.%d" p (Unix.getpid ()) in
-      (try
-         let oc = open_out_bin tmp in
-         Fun.protect
-           ~finally:(fun () -> close_out_noerr oc)
-           (fun () -> output_string oc text);
-         Unix.chmod tmp 0o600;
-         Unix.rename tmp p;
-         Ok p
-       with exn ->
-         if Sys.file_exists tmp then (try Unix.unlink tmp with _ -> ());
-         Error (Parse_error ("write failed: " ^ Printexc.to_string exn)))
+  | Ok handle ->
+      Fun.protect
+        ~finally:(fun () -> ignore (Laccolith_sys.close_workspace handle))
+        (fun () -> Laccolith_sys.read_file_nofollow handle ~rel_path ~max_bytes)
 
-let remove_user_route_file ?path () =
-  let p = match path with Some s -> s | None -> default_user_config_path () in
-  if not (Sys.file_exists p) then Ok false
-  else
-    try
-      Unix.unlink p;
-      Ok true
-    with exn -> Error (Printexc.to_string exn)
-
-let load_project_config_file ~workspace_root ~pinned_trusted_digests =
-  let p = Filename.concat workspace_root "laccolith.toml" in
-  if not (Sys.file_exists p) then Ok None
-  else
-    match read_file_bounded ~max_bytes:(64 * 1024) p with
-    | None -> Error (Parse_error ("unable to read " ^ p))
-    | Some text -> (
-        match parse_project_config ~pinned_trusted_digests text with
-        | Ok cfg -> Ok (Some cfg)
-        | Error e -> Error e)
+let load_project_config_file ~workspace_root =
+  match read_workspace_file ~workspace_root ~rel_path:"laccolith.toml"
+          ~max_bytes:(64 * 1024) with
+  | Error Not_found -> Ok None
+  | Error e -> Error (Parse_error (Laccolith_sys.error_to_string e))
+  | Ok text -> Result.map Option.some (parse_project_config text)
 
 let discover_instructions ~workspace_root =
   let candidates =
@@ -216,10 +373,7 @@ let discover_instructions ~workspace_root =
   in
   List.filter_map
     (fun rel ->
-      let full = Filename.concat workspace_root rel in
-      if Sys.file_exists full then
-        match read_file_bounded ~max_bytes:(32 * 1024) full with
-        | Some text when String.trim text <> "" -> Some (rel, text)
-        | _ -> None
-      else None)
+      match read_workspace_file ~workspace_root ~rel_path:rel ~max_bytes:(32 * 1024) with
+      | Ok text when String.trim text <> "" -> Some (rel, text)
+      | _ -> None)
     candidates

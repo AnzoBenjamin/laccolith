@@ -1,0 +1,150 @@
+open Cli_common
+
+let read_all_stdin () =
+  let buf = Buffer.create 1024 in
+  (try
+     while true do
+       Buffer.add_string buf (input_line stdin);
+       Buffer.add_char buf '\n'
+     done
+   with End_of_file -> ());
+  String.trim (Buffer.contents buf)
+
+let run_headless ?(review=false) ?reexecution_scope ?resume ~prompt ~json () =
+  let open Laccolith_core in
+  let open Laccolith_agents in
+  let open Laccolith_provider in
+  let open Laccolith_host in
+  let prompt = if prompt = "-" then read_all_stdin () else prompt in
+  let cwd = Sys.getcwd () in
+  let selection = resolve_model (active_route ()) in
+  (match selection.selection_error with
+   | Some msg -> raise (Configuration_error ("model selection failed: " ^ msg))
+   | None -> ());
+  let route = selection.route in
+  let token_budget = Request_builder.request_input_budget_tokens route selection.selected in
+  let context_tokens = Option.bind selection.selected (fun m -> m.context_window_tokens) in
+  let input_tokens = Option.bind selection.selected (fun m -> m.max_input_tokens) in
+  let output_tokens = Option.bind selection.selected (fun m -> m.max_output_tokens) in
+  let tool_calling = Option.bind selection.selected (fun m -> m.tool_calling) in
+  let session_id = match resume with Some sid -> sid | None -> Workspace_state.fresh_session "headless" in
+  let owner = open_session ~session_id in
+  let ctx = owner.ctx in
+  Fun.protect ~finally:(fun () -> Session_owner.close owner) (fun () ->
+      if Request_builder.route_is_ready route then
+        Workspace_state.trust_on_launch ~workspace_root:cwd
+          ~workspace_id:(Types.Id.to_string ctx.workspace_id);
+      let scope = Disclosure_policy.scope ~workspace_root:cwd route in
+      let prefix, _ = build_session_prefix ~workspace_root:cwd in
+      let expanded_prompt = match reexecution_scope with
+        | Some prior when prior = scope -> Disclosure_policy.text prompt
+        | Some _ -> refuse_disclosure ~json "Destination or trust changed"
+        | None -> (match Disclosure_policy.mentions ctx prompt with
+          | Ok (content,_) -> content | Error reason -> refuse_disclosure ~json reason) in
+      let view = Session_view.create () in
+      let previous = match Session_view.load view ctx with
+        | Ok p -> Session_history.items ~scope p.history
+        | Error msg -> raise (Configuration_error msg) in
+      let transcript = previous @ [ Context_compiler.User_msg expanded_prompt ] in
+      let initial_compiled =
+        Context_compiler.compile_with_budget ~token_budget ~prefix ~transcript
+          ~suffix:
+            {
+              dirty_paths = [];
+              index_freshness = "baseline";
+              evidence_note = None;
+            }
+      in
+      if json then (
+        Printf.printf
+          {|{"schema_version":1,"event":"turn_started","session_id":"%s","route":"%s","model":"%s","prefix_digest":"%s","estimated_tokens":%d,"context_window_tokens":%s,"max_input_tokens":%s,"max_output_tokens":%s,"input_budget_tokens":%s,"tool_calling":%s,"metadata_status":"%s","commands":%d}|}
+          session_id (Request_builder.json_escape route.name) (Request_builder.json_escape route.model)
+          (Types.Content_digest.to_hex initial_compiled.prefix_digest)
+          initial_compiled.estimated_tokens
+          (Option.fold ~none:"null" ~some:string_of_int context_tokens)
+          (Option.fold ~none:"null" ~some:string_of_int input_tokens)
+          (Option.fold ~none:"null" ~some:string_of_int output_tokens)
+          (Option.fold ~none:"null" ~some:string_of_int token_budget)
+          (Option.fold ~none:"null" ~some:(fun value -> string_of_bool value) tool_calling)
+          (Request_builder.json_escape (Option.value ~default:"available" selection.catalog_warning))
+          (if Request_builder.route_is_ready route then 1 else 0);
+        print_newline ());
+
+      if not json then Option.iter (fun warning ->
+        prerr_endline (plain ("Model context metadata unavailable: " ^ warning))) selection.catalog_warning;
+      if not (Request_builder.route_is_ready route) then (
+        if json then (
+          Printf.printf
+            {|{"schema_version":1,"event":"turn_completed","status":"unconfigured","evidence_level":"unverified","exit_code":2}|};
+          print_newline ())
+        else
+          Printf.printf
+            "◆ laccolith headless · prefix=%s · est_tokens=%d · route=unconfigured\n  hint: run `laccolith init --provider NAME` or check the saved credential reference\n  queued prompt: %s\n"
+            (String.sub
+               (Types.Content_digest.to_hex initial_compiled.prefix_digest)
+               0 12)
+            initial_compiled.estimated_tokens (plain (Disclosure_policy.text prompt));
+        exit 2)
+      else (
+          let esc = Request_builder.json_escape in
+          let pending_text = Buffer.create 128 in
+          let release_text () =
+            if Buffer.length pending_text > 0 then (
+              let d = Disclosure_policy.text (Buffer.contents pending_text) in
+              Buffer.clear pending_text;
+              if json then Printf.printf {|{"schema_version":1,"event":"text_delta","delta":"%s"}%s%!|} (esc d) "\n"
+              else (print_string (plain d); flush stdout)) in
+          let stream (ev : Providers.normalized_event) =
+            (match ev with
+            | Text_delta d -> Buffer.add_string pending_text d
+            | Completed _ -> release_text ()
+            | Usage u when json ->
+                print_endline (Yojson.Basic.to_string (`Assoc [
+                  "schema_version", `Int 1; "event", `String "usage";
+                  "input_tokens", Engine.counter u.input_tokens;
+                  "output_tokens", Engine.counter u.output_tokens;
+                  "cache_read_tokens", Engine.counter u.cache_read_tokens;
+                  "cache_write_tokens", Engine.counter u.cache_write_tokens]))
+            | Provider_error msg | Uncertain_disconnect msg ->
+                if json then Printf.printf {|{"schema_version":1,"event":"%s","message":"%s"}%s%!|}
+                  (match ev with Provider_error _ -> "provider_error" | _ -> "uncertain_disconnect") (esc (Disclosure_policy.text msg)) "\n"
+                else prerr_endline (plain msg)
+            | _ -> ());
+            true
+          in
+          let rules = Approval_rules.create () in
+          let reused digest origin =
+            if json then print_endline (Yojson.Basic.to_string (`Assoc [
+              "schema_version", `Int 1; "event", `String "approval_reused";
+              "digest", `String digest; "origin", `String origin])) in
+          let approve digest title lines always_scope =
+            if json then (
+              let event = Yojson.Basic.to_string (`Assoc [
+                "schema_version", `Int 1; "event", `String "approval_required";
+                "title", `String title; "digest", `String digest;
+                "always_scope", (match always_scope with Some s when review -> `String s | _ -> `Null);
+                "preview", `List (List.map (fun s -> `String s) lines);
+                "exit_code", `Int 3]) in
+              print_endline event; flush stdout)
+            else Printf.eprintf "Approval required: %s\n" title;
+            if not review then Engine.Block
+            else match read_line () with
+              | response when always_scope <> None && response = "always " ^ digest -> Engine.Always
+              | response when response = "approve " ^ digest -> Engine.Allow
+              | "cancel" -> Engine.Cancel
+              | response when String.starts_with ~prefix:"deny " response ->
+                  Engine.Deny (String.sub response 5 (String.length response - 5))
+              | _ | exception End_of_file -> Engine.Block
+          in
+          let tool name (out : Tool_dispatch.dispatch_outcome) =
+            if json then Printf.printf {|{"schema_version":1,"event":"tool_executed","tool":"%s","ok":%b,"summary":"%s"}%s%!|}
+              (esc name) out.ok (esc (Disclosure_policy.text out.summary)) "\n"
+            else prerr_endline (plain (Disclosure_policy.text out.summary))
+          in
+          let result = Engine.run ~metadata:selection.selected ~view ~ctx ~route ~scope ~prefix ~rules ~prompt:expanded_prompt
+            {stream;approve;reused;tool;reply=(fun _ -> release_text ())} in
+          if json then Printf.printf {|{"schema_version":1,"event":"%s","session_id":"%s","status":"%s","evidence_level":"unverified","exit_code":%d}%s%!|}
+              (if result = Complete then "turn_completed" else "turn_incomplete")
+              session_id (esc (Disclosure_policy.text (Engine.label result))) (Engine.code result) "\n"
+          else (print_newline (); if result <> Complete then prerr_endline (plain (Engine.label result)));
+          exit (Engine.code result)))

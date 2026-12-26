@@ -12,7 +12,15 @@ type verdict =
   | Failed
   | Skipped
   | Unavailable
+  | Cancelled
   | Uncertain
+
+type claim = {
+  claim_id : Id.claim Id.t;
+  required_level : level;
+  required_engine : string;
+  required_scope : string;
+}
 
 type receipt = {
   id : Id.receipt Id.t;
@@ -33,6 +41,7 @@ type status =
   | Unavailable
   | Stale
   | Contradicted
+  | Cancelled
   | Uncertain
 
 type decision = {
@@ -48,6 +57,14 @@ val status_to_string : status -> string
 
 val reduce :
   required_level:level ->
+  current_postimage_digest:Content_digest.t ->
+  receipts:receipt list ->
+  decision
+
+(** Only host-authenticated receipts for the declared engine and scope
+    may support a claim. A matching revoked ID invalidates its older rows. *)
+val reduce_claim :
+  claim:claim ->
   current_postimage_digest:Content_digest.t ->
   receipts:receipt list ->
   decision

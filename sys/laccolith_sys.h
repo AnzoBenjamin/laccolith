@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define LACCOLITH_SYS_ABI_VERSION 1
+#define LACCOLITH_SYS_ABI_VERSION 3
 
 typedef enum {
     LACCOLITH_OK = 0,
@@ -58,6 +58,17 @@ int32_t laccolith_sys_read_file_nofollow(
     size_t *out_len
 );
 
+/* Additive ABI v2 operations. Permission values contain only rwx bits. */
+int32_t laccolith_sys_read_file_mode_nofollow_v2(
+    int32_t dirfd, const char *rel_path, size_t max_bytes,
+    uint8_t **out_buf, size_t *out_len, uint32_t *out_mode
+);
+int32_t laccolith_sys_create_atomic_mode_nofollow_v2(
+    int32_t dirfd, const char *rel_path, const uint8_t *data,
+    size_t len, uint32_t mode
+);
+int32_t laccolith_sys_move_nofollow_v2(int32_t dirfd, const char *src, const char *dst);
+
 int32_t laccolith_sys_write_atomic_nofollow(
     int32_t dirfd,
     const char *rel_path,
@@ -65,11 +76,23 @@ int32_t laccolith_sys_write_atomic_nofollow(
     size_t len
 );
 
-int32_t laccolith_sys_run_process(
+int32_t laccolith_sys_unlink_nofollow(int32_t dirfd, const char *rel_path);
+
+int32_t laccolith_sys_create_atomic_nofollow(
+    int32_t dirfd,
+    const char *rel_path,
+    const uint8_t *data,
+    size_t len
+);
+
+int32_t laccolith_sys_run_process_v3(
     const char *cwd,
     const char *const *argv,
     uint32_t timeout_ms,
     size_t max_output_bytes,
+    const char *const *envp,
+    int32_t pty,
+    int32_t retained_lock_fd, /* -1 unless a supervised installer holds a lock */
     laccolith_sys_proc_result_t *out_res
 );
 

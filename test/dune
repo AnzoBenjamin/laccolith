@@ -1,5 +1,6 @@
 (test
  (name test_laccolith)
+ (modules test_laccolith)
  (modes native)
  (libraries
   laccolith_core
@@ -11,4 +12,83 @@
   laccolith_agents
   laccolith_verify
   laccolith_tui
+  eio_main
+  yojson
   unix))
+
+(rule
+ (alias runtest)
+ (deps cli_smoke.sh)
+ (action (run sh %{dep:cli_smoke.sh} %{exe:../bin/laccolith.exe})))
+
+(test
+ (name tui_regressions)
+ (modules tui_regressions)
+ (modes native)
+ (libraries laccolith_tui))
+
+(test
+ (name disclosure_regressions)
+ (modules disclosure_regressions)
+ (modes native)
+ (libraries laccolith_core))
+
+(test
+ (name publication_regressions)
+ (modules publication_regressions)
+ (modes native)
+ (libraries laccolith_runtime laccolith_core laccolith_sys laccolith_verify laccolith_host
+            laccolith_store eio_main yojson unix))
+
+(test
+ (name registry_regressions)
+ (modules registry_regressions)
+ (modes native)
+ (libraries laccolith_host laccolith_core laccolith_sys unix eio_main))
+
+(test
+ (name projection_regressions)
+ (modules projection_regressions)
+ (modes native)
+ (libraries laccolith_runtime laccolith_core laccolith_sys laccolith_store laccolith_host
+            laccolith_agents unix eio_main))
+
+(test
+ (name runtime_regressions)
+ (modules runtime_regressions)
+ (modes native)
+ (libraries laccolith_runtime laccolith_core laccolith_sys laccolith_host
+            laccolith_store laccolith_agents laccolith_provider eio_main yojson unix))
+
+(test
+ (name mutation_regressions)
+ (modules mutation_regressions)
+ (modes native)
+ (libraries laccolith_core laccolith_sys laccolith_store laccolith_host yojson unix eio_main))
+
+(test
+ (name verification_regressions)
+ (modules verification_regressions)
+ (modes native)
+ (libraries laccolith_core laccolith_sys laccolith_verify unix))
+
+(test
+ (name core_properties)
+ (modules core_properties)
+ (modes native)
+ (libraries laccolith_core))
+
+(rule
+ (alias runtest)
+ (deps evidence_fixture.py)
+ (action (run python3 %{dep:evidence_fixture.py} %{exe:../bin/laccolith.exe})))
+
+(rule
+ (alias runtest)
+ (deps session_fixture.py)
+ (action (run python3 %{dep:session_fixture.py} %{exe:../bin/laccolith.exe})))
+
+(rule
+ (alias runtest)
+ (deps provider_fixture.py)
+ (action (run python3 %{dep:provider_fixture.py} %{exe:../bin/laccolith.exe})))

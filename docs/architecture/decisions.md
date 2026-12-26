@@ -142,10 +142,11 @@ the boundary between pure run logic and the host.
 
 **Consequences**
 
-- The core has explicit protocol types and migration tests.
+- Test codec round trips and reject unsupported versions. Pre-release
+  formats carry no implicit migration promise (ADR-017).
 - Replay, resume, and reexecute are separate operations.
 
-## ADR-006 — Evidence has levels and strict verification is opt-in
+## ADR-006 — Evidence requirements follow the claim
 
 **Decision**
 
@@ -263,9 +264,9 @@ scheduler.
 - Resuming a crashed direct-style effect loop requires deterministic
   event-sourced replay from turn 0, which breaks on binary upgrades, prompt
   changes, or map reordering.
-- An explicit state machine resumes cleanly from a journal snapshot + unsettled
-  admission reconciliation, survives upgrades via schema migrations, and is
-  trivially property-testable.
+- An explicit state machine can be replayed and property-tested. The current
+  implementation replays the journal, not a snapshot. Checkpointing and
+  upgrades are separate qualification tasks.
 - Synchronous C `sqlite3` calls (`fsync`, lock waits) on the main Eio domain
   would stall TUI input, SSE streaming, and cancellation timers.
 
@@ -290,8 +291,8 @@ Repository-local `laccolith.toml` is treated as **untrusted input** by default.
 It may declare workspace hints, preferred model *aliases* (resolved against
 user-configured routes), verification profiles, and ignored paths. It must
 **never** override `base_url`, bind credential references, relax TLS/proxy rules,
-or register executable CLI bridges or hooks unless the exact file digest is
-explicitly approved and pinned in user-global trust state.
+or register executable CLI bridges or hooks. Granting workspace trust pins
+instructions and enables workspace tools; it does not change this boundary.
 
 **Drivers**
 
@@ -303,8 +304,8 @@ explicitly approved and pinned in user-global trust state.
 
 - Config precedence is split into two domains: **trusted host/provider config**
   and **workspace project config**.
-- Any untrusted project file requesting executable profiles, hooks, or route
-  overrides triggers an explicit trust prompt showing the exact diff and digest.
+- Reject project provider overrides rather than offering to upgrade their
+  authority. The selected user route owns its endpoint and credential reference.
 
 ## ADR-012 — Prefix-stable context compilation for BYOK prompt caching
 
@@ -363,19 +364,18 @@ select **isolated worktree** mode.
 
 **Consequences**
 
-- Every direct edit records exact preimage and postimage receipts, enabling
-  safe `/undo` and `/rewind` with conflict detection if the file changed later.
+- `/undo` uses an eligible receipt and checks for intervening file changes.
+  `/rewind` changes only the conversation projection. Neither erases history.
 
 ## ADR-014 — Shell command permission parsing and core tool/loop contracts
 
 **Decision**
 
-- **Shell approval safety:** Persistent "always allow" rules for shell commands
-  must never use naive string prefix matching. Commands run either in explicit
-  **argv-only mode** (no shell) or pass through a **shell AST parser/validator**
-  that refuses auto-approval whenever compound operators (`;`, `&&`, `||`, `|`),
-  command substitutions (`$(...)`, backticks), subshells, or redirections are
-  present.
+- **Shell approval safety:** A prepared command captures its exact argv and
+  execution mode. The host executes simple vectors directly; reviewed shell
+  expressions use `/bin/sh -c` once. Both paths use the same host process
+  supervisor. Neither text prefixes nor argv prefixes grant permission.
+  Malformed command modes and incomplete quotes fail before review.
 - **Multi-step run hierarchy:** Model runs explicitly as
   `Session -> Turn -> Step -> Command/Attempt`. A single turn may execute many
   steps and parallel tool batches.
@@ -383,9 +383,8 @@ select **isolated worktree** mode.
   read-only calls may run while write/process calls await approval. Denied calls
   emit explicit structured denial tool results so every `tool_call_id` receives
   a paired response.
-- **Bounded tool output with spill-to-CAS:** Large `run_command` or `grep`
-  outputs are truncated in the LLM context and spilled to content-addressed
-  artifact storage with a handle the agent can read in slices.
+- **Bounded command output:** The host retains a bounded capture and spills
+  large output to redacted CAS. This does not implement model-side CAS slicing.
 
 ## ADR-015 — Craft-grade TUI design system (single-column + drawer, custom glyphs, mouse + keyboard)
 
@@ -406,3 +405,141 @@ Build `laccolith-tui` as a pure OCaml layout/diff engine rendered through
   adaptive light/dark themes (`obsidian`, `chalk`, `native` ANSI-16, `NO_COLOR`).
 
 See [tui-design.md](tui-design.md) for the complete specification.
+
+## ADR-016 — Cooperative locking and evidence limits during qualification
+
+**Decision**
+
+Direct file tools acquire a nonblocking exclusive advisory lock on a fresh
+descriptor for the pinned workspace directory. The lock covers the basis
+check, write and receipt or rollback. Contention and unsupported locking
+refuse the mutation. Creation installs a fully written file only when the
+destination is absent. Publication requires a patch identical to the one
+presented for approval.
+
+The current CLI records arbitrary commands at the observed level and its
+built-in Dune test profile at most at the validated level. A changed manifest
+invalidates a result. A partial scan prevents a passing receipt from satisfying
+the check. Missing usage or pricing stays unknown.
+
+**Consequences**
+
+Cooperating writers serialize within the same root. Publication locks the base
+and checkout, rechecks the approved patch, revision, staged paths and target
+preimages, and checks the installed postimages. Locks do not constrain arbitrary
+commands or other editors. A process crash can expose mixed target images. A
+journaled plan and child-retained base lock let recovery inspect exact before
+and after states without reapplying. Conflicts remain pending and the checkout
+stays available for inspection. Publication never authorizes deleting the
+checkout. Exact edit preimages live in private recovery storage separate from
+redacted CAS. Releasing database rows does not promise secure disk erasure. See
+the [gate audit](../roadmap/implementation-audit.md).
+
+## ADR-017 — One development format per authority boundary
+
+**Decision**
+
+Use the current registry, trust and mutation formats directly. Do not add a
+second decoder or a feature flag to keep a pre-release path alive. Preserve
+version tags to **reject** unsupported inputs, not to infer missing authority.
+This is separate from supporting real upstream API dialects or the native ABI.
+
+- Use the first named entry in `registry_version = 1` as the default. The
+  CLI passes typed route records to the host. Registry updates lock the
+  directory and atomically replace the file; rotation checks the prior route.
+  Removal requires a name. No route means unconfigured, even with ambient keys.
+- Trust requires both the current policy digest and a fresh grant nonce.
+  Direct recovery needs a typed operation, workspace and session scopes, and
+  the original mode for existing files. A transaction receipt must match its
+  structured intent. An ID prefix or unscoped record supplies no authority.
+- Commit edit receipts with their settlement or roll back the SQLite batch.
+  A file receipt alone cannot settle the enclosing model call. Unresolved
+  admissions block automatic continuation; never infer ownership of an
+  interrupted create from equal bytes.
+
+**Consequences**
+
+Unsupported configuration is not rewritten. Recreate development configuration
+explicitly and grant trust again. Preserve unresolved journals for inspection;
+do not discard or migrate them silently. Establish an upgrade policy before
+promising a stable release format.
+
+## ADR-018 — Reuse a scoped decision, never a proposal
+
+**Decision**
+
+Every write or process call still needs a freshly prepared, five-minute,
+single-use proposal. `Always` is a live host rule installed after success.
+Bind it to workspace identity, session, trust epoch, route name, endpoint and
+model. It expires one hour after the original choice; reuse does not extend it.
+
+- Eligible commands require exact parsed argv, pipe/PTY mode, resolved
+  executable path and file digest. Project scripts and dependencies can still
+  change. Interpreters, compound shell syntax and unrecognized commands do not
+  get repeat approval.
+- An eligible create/edit permits further edits to that path only when the
+  new basis equals the last installed digest. Policy files, deletes, moves,
+  publication and discard are never repeatable. A move invalidates both paths.
+- Clear on `/revoke`, context switches, fork, undo, rewind or `!cmd`. Journal
+  the choice and reuse link for inspection, never as restart authority.
+
+**Consequences**
+
+TUI and JSON review use the same decision path. Headless execution does not
+read approvals from arbitrary stdin. Retain explicit consent for billable probes
+and live reexecution; workspace trust authorizes disclosure and file access,
+and a fresh single-use proposal authorizes a specific mutation. These govern
+different operations.
+
+## ADR-019 — Record unknown effects and make publication observable
+
+**Decision**
+
+Journal typed process admission, argv fingerprint, session/workspace scope,
+mode and limits before execution. Retain terminal exit, timeout, truncation and
+process-group cleanup. If the host stops before a terminal record, keep the
+effect pending. An explicit unknown-outcome acknowledgement cancels its old
+continuation, clears its future provider context, and never retries the command
+or request.
+
+Persist the reviewed publication plan before installing a patch, including its
+base revision, checkout identity and every target's exact digest/mode preimage
+and postimage. Hold cooperative locks for the base and checkout, and retain the
+base lock in the installer child. After restart, compare both trees under lock.
+Settle only exact all-before or all-after images; keep mixed, conflicting or
+unowned states pending for inspection without reapplying or removing the
+checkout.
+
+**Consequences**
+
+A local verification bundle can establish consistency of stored scope, outcome
+and artifacts, not cryptographic authenticity or remote provider completion.
+Built-in Dune validation has an enforced Linux read-only source boundary and
+separate scratch output. Local and arbitrary commands remain observations.
+Private exact recovery images stay outside redacted CAS; retention does not
+promise secure erasure of old database pages, backups or storage blocks. See
+the [implementation audit](../roadmap/implementation-audit.md).
+
+## ADR-020 — First-launch workspace trust and model catalog limits
+
+Starting the CLI in a workspace with no prior decision pins the current policy
+and creates a revocable workspace trust epoch. Opening a raw session, reading
+status, or changing provider settings does not admit workspace tools. Explicit
+revocation persists across launches. An existing stale grant is not renewed
+automatically. TUI regrant presents the workspace and current policy digest for
+approval; writes and commands still require their separate review.
+
+The selected route’s catalog provides optional model limits and capabilities.
+Catalog IDs are opaque; only Gemini resource names lose the `models/` prefix.
+A separate input ceiling is not a combined window. Reserve output only against
+a combined window, then apply 10% estimation headroom to the tighter known
+input bound. The reservation is at most half the window. For Anthropic it
+matches the explicit `max_tokens` sent, capped at 4,096 and any lower reported
+output limit. Other dialects retain their own output defaults. Unreported
+limits remain unknown; a separate local request byte limit still applies.
+Catalog claims are not model qualification, and prices are not measured costs.
+
+Rejecting a tool batch from a model that declares tools unsupported does not
+undo receipt of the completed provider response. Journal its settlement and
+usage with the refusal, without admitting any tool effect. Interrupted
+responses still follow the unknown-outcome policy in ADR-019.

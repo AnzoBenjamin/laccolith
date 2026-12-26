@@ -29,6 +29,54 @@ capability report, and failure fixtures. The roadmap qualifies the routes in
 dependency order (starting with native OpenAI Responses and Anthropic Messages
 in Milestone 1), while all remain part of the product contract.
 
+## Route qualification matrix
+
+Use the [protocol research](../research/provider-protocols.md) to design
+fixtures and record the API version and selected dialect in each fixture.
+These are test requirements. Current support is tracked in the
+[implementation audit](implementation-audit.md#provider-fixture-coverage).
+
+| Route | Distinguishing round trip | Planted failure |
+|---|---|---|
+| OpenAI Responses | Carry typed items, call IDs, outputs and required reasoning across two stateless requests | Missing function name, mismatched ID or incomplete terminal item |
+| Anthropic Messages | Reassemble indexed tool blocks, preserve signatures and send all results in one user message | Missing block stop, invalid partial JSON or error after text |
+| Chat Completions | Correlate interleaved tool deltas by choice and call index, then submit grouped assistant calls and matching results | Duplicate ID or finish before all arguments arrive |
+| Anthropic compatibility | Show feature losses before dispatch and validate arguments locally | Request a required native-only feature and check refusal before sending |
+| Gemini | Preserve ordered parts, function responses, usage and thought signatures where required | Malformed part, blocked candidate or missing completion |
+| Bedrock | Bind region, model and signing identity to a request and decode the chosen binary event stream | Corrupt frame, expired credentials or partial exception stream |
+| Vertex AI | Bind project, location and model to the selected credential identity | Wrong project, token expiry or unavailable endpoint |
+| Azure OpenAI | Resolve resource, deployment, API version and authentication mode explicitly | Unknown deployment or accidental header selection by URL substring |
+| OpenRouter Responses | Replay full local history, omit unsupported state fields and report router and upstream identities separately | Unapproved upstream or unsupported retention requirement |
+| LM Studio native | Exercise the explicitly selected native model and state lifecycle | Native API absent while a compatibility API still responds |
+| vLLM and Ollama | Run separate fixtures per server build, model, tool template and selected dialect | Missing usage or tool support, invalid template or unavailable local service |
+| Supervised CLI bridges | Pin executable and protocol versions, bound the environment, parse structured output and reap descendants | Changed executable, malformed output, interactive login prompt or hung child |
+
+The implemented native dialect set is currently OpenAI Responses, OpenAI
+Chat Completions, Anthropic Messages and Gemini. Azure OpenAI shares the Chat
+Completions encoder and uses the narrowly recognized Azure key header;
+OpenRouter shares Responses while omitting `store`; Anthropic compatibility
+shares Chat Completions and reports its cache-control feature loss. Their route
+identity/protocol coverage is not equivalent to a full service qualification.
+Ollama, vLLM and LM Studio compatibility endpoints can be selected as custom
+OpenAI-compatible URLs. There is no native LM Studio adapter.
+
+Bedrock SigV4, Vertex token/project/location identity, native LM Studio and
+supervised CLI bridge adapters are unavailable and deliberately absent from
+presets. They must not be described as configured merely because a generic
+endpoint accepts a URL. Retry behavior is conservative: no request is retried
+automatically after dispatch, including HTTP 429; `Retry-After`, rate
+reservations and rate/cost budgets are not yet implemented. The setup wizard
+supports provider presets and validated custom endpoints, but not managed
+keychain credentials or OAuth/CLI login.
+
+For every native tool route, capture the outgoing continuation in a local
+fixture server. Feed the first response in chunks split inside UTF-8,
+framing delimiters and escaped arguments. Interleave independent requests.
+Verify no tool is admitted from partial or invalid input, including after
+an HTTP error with a valid-looking body. Require one correlated success,
+denial or error per admitted batch member. Preserve unknown optional fields
+without using them for authority. Reject unsupported mandatory semantics.
+
 ## Protocol fixtures
 
 Record redacted fixtures for every route covering:
@@ -54,12 +102,12 @@ classification, privacy classification, and whether a second request is safe.
 ```text
 laccolith init
 laccolith provider add
-laccolith provider probe <route>
+laccolith provider probe <route> [--allow-billable]
 laccolith provider list
 laccolith provider show --effective <route>
 laccolith provider capabilities <route>
 laccolith provider set-default <route>
-laccolith provider rotate <route>
+laccolith provider rotate <route> --credential-ref <reference>
 laccolith provider remove <route>
 laccolith doctor provider <route>
 ```
@@ -83,6 +131,25 @@ The first-run wizard follows a goal-oriented flow.
    `~/.config/laccolith/config.toml` (never raw credentials, and never putting
    provider endpoints or credential references in untrusted repository files).
 
+### Registry lifecycle
+
+- Support a non-interactive path through the same validators. A missing
+  required value reports the field and exits without prompting, reading
+  repository instructions, consuming piped task input or sending a request.
+- Use one versioned registry even for a single route. `init` and `provider add`
+  write the same format. Do not import flat development configurations or
+  infer missing credential references. Fail without rewriting unsupported
+  files. Lock concurrent mutations, compare the loaded revision and replace
+  the file atomically. Test concurrent saves and interrupted replacement.
+- Reject duplicate route names, unknown dialects and unknown requested
+  routes. Adding a route does not change the active destination implicitly.
+  Removing a default needs a replacement or an explicit unconfigured state.
+  Distinguish deleting a route from deleting a managed credential. Report
+  other references before deleting a shared credential.
+- Invalidate probes on a change of endpoint, deployment, model, API version,
+  credential scope, proxy policy or adapter. A resumed attempt retains its
+  recorded destination. Require a new admission before changing destinations.
+
 ## Credential and configuration rules
 
 Configuration is split into two distinct trust domains (ADR-011) so cloning an
@@ -90,11 +157,18 @@ untrusted repository can never exfiltrate API keys or redirect inference:
 
 ### Trusted host & provider config (owns `base_url`, credentials, TLS/proxy, CLI bridges)
 
-1. Command-line override
-2. Process environment reference
-3. User-global `~/.config/laccolith/config.toml`
-4. OS credential store reference (via `laccolith-sys`)
-5. Safe default
+The current registry uses `registry_version = 1`, one `[[routes]]` table
+per named route, and `tls_verify = true`. The first route is the default.
+`provider remove NAME` never deletes an unnamed route. Rotation checks the
+previous selection including its credential reference. An environment key
+resolves the reference for a route selected explicitly with `init --provider
+NAME` or `provider add NAME --credential-ref REF`. `init` does not select a
+destination from ambient keys. `LACCOLITH_MODEL` can change the model within a
+route. Catalog selection updates model-dependent URLs.
+
+The intended precedence **within a selected route** is CLI overrides, process
+environment references, user configuration, credential store and safe defaults.
+Managed credential storage is not implemented.
 
 ### Workspace project config (repo `laccolith.toml` — untrusted by default)
 
@@ -102,14 +176,23 @@ Project `laccolith.toml` may declare preferred model *aliases* (resolved
 against user-configured routes), workspace hints, ignored paths, and
 verification profiles. It **cannot** override `base_url`, bind credential
 references (`env:...`, `keychain:...`), weaken TLS/proxy/redirect policy, or
-enable executable CLI bridges/hooks unless the exact file digest is explicitly
-approved and pinned in user-global trust state.
+enable executable CLI bridges/hooks. Trusting project instructions does not
+make the repository a provider configuration source.
 
 User config may contain `env:OPENAI_API_KEY`, `keychain:...`, or a
 short-lived token reference. Neither user nor project files may contain raw
 keys. Laccolith does not accept raw keys in ordinary command-line flags because
 process listings and shell history can expose them. A one-off hidden prompt or
 stdin value is held only for the process lifetime.
+
+Apply precedence **within** an explicitly selected route. A new endpoint
+cannot silently inherit an unrelated credential. Bind the reference to the
+approved origin, reject URL userinfo, credential-bearing queries and header
+control characters, and refuse credential forwarding across redirects.
+Allow loopback development transports only under the selected local policy.
+Use independent network grants for provider traffic, model-requested fetches
+and remote extensions. Test an origin change with a planted credential and
+assert the unapproved server receives no request.
 
 Redaction covers authorization headers, common OpenAI, Anthropic, Google, and
 cloud key prefixes, cookies, OAuth/SigV4 tokens, credential-like JSON fields,
@@ -128,7 +211,9 @@ The probe runs bounded checks in sequence.
 1. Parse and canonicalize the route URL and credential reference.
 2. Check DNS, TLS, proxy, response content type, redirect policy, and endpoint
    allowlist.
-3. Call a model catalog endpoint when available.
+3. Call a model catalog endpoint when available. Report unavailable discovery
+   separately from inference. A user-specified model can be tested without
+   discovery when the route supports that flow.
 4. Send a small, user-approved generation request only for capabilities that
    metadata cannot establish. Never send repository context during setup.
 5. Validate stream framing, terminal events, tool-call assembly, structured
@@ -143,6 +228,11 @@ includes an observed fact, the policy consequence, and a safe next action.
 Probe results are not permission. They never grant workspace reads, process
 execution, network access, mutation, or publication authority.
 
+An HTTP success with a malformed catalog, HTML login page or wrong content
+type fails the metadata check. A generation probe needs a valid terminal
+event and the expected response. Show unsupported, untested and observed
+capabilities separately. A probe must never dispatch returned tool calls.
+
 ## Reliability and cost controls
 
 One admission owner controls retries, failover, descendant requests, and
@@ -155,6 +245,15 @@ Every route has explicit timeout, concurrency, backoff, `retry-after`, circuit
 breaking, and cancellation rules. Cost is shown as provider-reported, estimated,
 or unknown. A route with no trustworthy cost signal must still enforce local
 request and token budgets.
+
+Persist budget reservations in the same transaction as the admission.
+Settle usage once per attempt, including cancelled attempts with reported
+usage. Keep an unresolved reservation on an ambiguous disconnect. Retry only
+when the route establishes safety, within bounded wait and request limits.
+Test cancellation during backoff, duplicate completion, restart before
+settlement and a second worker competing for the final reservation.
+Failover to another destination requires an explicit disclosure policy and
+fresh capability checks. Missing prices and missing token counts stay unknown.
 
 ## Acceptance gates
 

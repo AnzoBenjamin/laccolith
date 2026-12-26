@@ -1,0 +1,272 @@
+open Laccolith_core
+open Types
+
+let checks = ref 0
+let check label condition =
+  if not condition then failwith label;
+  incr checks
+
+let current = Content_digest.of_string "current"
+let stale = Content_digest.of_string "stale"
+let receipt : Evidence.receipt =
+  { id = Id.receipt "r1"; engine = "compiler"; scope = "project";
+    level = Verified; verdict = Passed; postimage_digest = current;
+    skipped_inputs = 0; revoked = false; cleanup_observed = true }
+
+let evidence_table () =
+  let open Evidence in
+  let decide receipts =
+    reduce ~required_level:Verified ~current_postimage_digest:current ~receipts
+  in
+  (* The rows and columns use the same ordered list of verdicts. The table
+     is independent of the reducer's branches, including precedence ties. *)
+  let verdicts : verdict array =
+    [| Passed; Failed; Skipped; Unavailable; Cancelled; Uncertain |]
+  in
+  let table : status array array =
+    [| [| Satisfied; Contradicted; Incomplete; Unavailable; Cancelled; Uncertain |];
+       [| Contradicted; Blocked; Blocked; Blocked; Blocked; Blocked |];
+       [| Incomplete; Blocked; Incomplete; Unavailable; Cancelled; Uncertain |];
+       [| Unavailable; Blocked; Unavailable; Unavailable; Cancelled; Uncertain |];
+       [| Cancelled; Blocked; Cancelled; Cancelled; Cancelled; Uncertain |];
+       [| Uncertain; Blocked; Uncertain; Uncertain; Uncertain; Uncertain |] |]
+  in
+  Array.iteri
+    (fun i a ->
+      Array.iteri
+        (fun j b ->
+          let ra = { receipt with verdict = a } in
+          let rb = { receipt with id = Id.receipt "r2"; verdict = b } in
+          let result = decide [ra; rb] in
+          check (Printf.sprintf "decision table row %d column %d" i j)
+            (result.status = table.(i).(j));
+          check "receipt permutation invariant" (result = decide [rb; ra]);
+          check "duplicate rows add no support" (result = decide [ra; rb; ra]))
+        verdicts)
+    verdicts;
+  let levels = [Unverified; Observed; Validated; Reviewed; Verified] in
+  let bits = [true; false] in
+  let each list f = List.iter f list in
+  let ( let* ) = each in
+  let* level = levels in
+  let* verdict = Array.to_list verdicts in
+  let* postimage_digest = [current; stale] in
+  let* cleanup_observed = bits in
+  let* revoked = bits in
+  let* skipped_inputs = [-1; 0; 1] in
+  let r = {receipt with level; verdict; postimage_digest; cleanup_observed;
+                        revoked; skipped_inputs} in
+  let result = decide [r] in
+  let supports =
+    level = Verified && verdict = Passed && cleanup_observed
+    && not revoked && skipped_inputs = 0 && Content_digest.equal postimage_digest current
+  in
+  check "only a complete and current pass can verify"
+    ((result.status = Satisfied) = supports
+     && (result.achieved_level = Verified) = supports
+     && (result.supporting_receipts <> []) = supports);
+  if skipped_inputs >= 0 then
+    check "receipt codec round trip"
+      (Journal_codec.decode_receipt (Journal_codec.encode_receipt r) = Ok r)
+
+let scoped_claim () =
+  let open Evidence in
+  let claim = {claim_id = Id.claim "build"; required_level = Verified;
+               required_engine = "compiler"; required_scope = "project"} in
+  let status receipts =
+    (reduce_claim ~claim ~current_postimage_digest:current ~receipts).status
+  in
+  check "matching scope and engine" (status [receipt] = Satisfied);
+  check "wrong engine" (status [{receipt with engine = "formatter"}] = Incomplete);
+  check "wrong scope" (status [{receipt with scope = "other"}] = Incomplete);
+  check "revocation invalidates old row"
+    (status [receipt; {receipt with revoked = true}] = Incomplete);
+  check "empty ID cannot provide support"
+    (status [{receipt with id = Id.receipt ""}] = Incomplete);
+  check "missing engine is unavailable"
+    (status [{receipt with verdict = Unavailable}] = Unavailable)
+
+let check_codec encode decode value =
+  let encoded = encode value in
+  check "round trip" (decode encoded = Ok value);
+  check "trailing bytes" (Result.is_error (decode (encoded ^ "extra")));
+  for i = 0 to String.length encoded - 1 do
+    check "truncated record" (Result.is_error (decode (String.sub encoded 0 i)))
+  done
+
+let request id risk : State_machine.tool_request =
+  { call_id = Id.call id; risk; name = "tool"; summary = "a|b\000\n" }
+
+let codec () =
+  let open State_machine in
+  let open Journal_codec in
+  let bytes = String.init 256 Char.chr in
+  let call_id = Id.call bytes in
+  let read = request "1" Read_only in
+  let batch = [read; request "2" Write_workspace; request "3" Process_exec] in
+  let result outcome = Tool_completed {call_id; outcome} in
+  List.iter (check_codec (fun e -> encode_event e) decode_event)
+    [User_prompt bytes; Model_text_completed ""; Model_tool_batch batch;
+     result (Tool_ok bytes); result (Tool_error ""); result (Tool_uncertain "eof");
+     result (Tool_denied {feedback=None}); Approval_granted {call_id};
+     Approval_denied {call_id; feedback = Some ""}; Cancel_requested;
+     Turn_stopped Cancelled; Turn_stopped Approval_required; Turn_stopped Runtime_error];
+  List.iter (check_codec (fun c -> encode_command c) decode_command)
+    [Dispatch_model {turn=3; step=5; note=bytes}; Execute_tool read;
+     Prompt_approval batch; Record_uncertain {call_id; reason="late"};
+     Emit_final_response bytes];
+  check_codec (fun r -> encode_receipt r) decode_receipt receipt;
+  check "redact before encoding"
+    (decode_event (encode_event ~redact:(fun _ -> "safe") (User_prompt bytes))
+     = Ok (User_prompt "safe"));
+  check "canonical v1 fixture" (decode_event "lc1|event|prompt|6162|" = Ok (User_prompt "ab"));
+  List.iter (fun wire -> check "malformed event" (Result.is_error (decode_event wire)))
+    ["lc2|event|cancel|"; "lc1|event|unknown|"; "lc1|event|prompt|zz|";
+     "lc1|event|batch|999999999999999999999999|"; "lc1|event|batch|01|";
+     "lc1|event|batch|1|bad|61|61|61|"; encode_receipt receipt]
+
+let transitions () =
+  let open State_machine in
+  let run_id = Id.run "run" in
+  let start = init ~run_id in
+  let read = request "r" Read_only in
+  let write = request "w" Write_workspace in
+  let prompt = User_prompt "prompt" in
+  let batch = Model_tool_batch [write; read] in
+  let done_read = Tool_completed {call_id=read.call_id; outcome=Tool_ok "done"} in
+  let deny = Approval_denied {call_id=write.call_id; feedback=Some "avoid"} in
+  let done_model = Model_text_completed "done" in
+  let ignore_event state event =
+    check "invalid event produces no commands or state change" (step state event = (state, []))
+  in
+  List.iter (ignore_event start) [Cancel_requested; done_model; done_read; deny; batch];
+  let streaming, _ = step start prompt in
+  List.iter (ignore_event streaming)
+    [prompt; Model_tool_batch [read; read]; Model_tool_batch []; done_read; deny];
+  let waiting, _ = step streaming batch in
+  List.iter (ignore_event waiting)
+    [done_model; batch; prompt; Tool_completed {call_id=write.call_id; outcome=Tool_ok "forged"}];
+  ignore_event waiting (Turn_stopped Cancelled);
+  let completed, _ = step waiting done_read in
+  let cancelled, cmds = step completed (Turn_stopped Cancelled) in
+  check "settled cancellation cannot restore a pending grant on replay"
+    (cancelled.phase = Stopped Cancelled && cancelled.pending_approvals = [] && cmds = [] &&
+     replay ~run_id [prompt; batch; done_read; Turn_stopped Cancelled] = Ok cancelled);
+  ignore_event cancelled (Approval_granted {call_id=write.call_id});
+  ignore_event completed done_read;
+  let next, commands = step completed deny in
+  check "one dispatch after last settlement"
+    (match commands with [Dispatch_model {step=2; _}] -> true | _ -> false);
+  let fresh, _ = step next batch in
+  check "late result for reused call ID blocked"
+    (step_for_attempt ~attempt_id:(attempt_id waiting) fresh done_read = (fresh, []));
+  let uncertain, commands =
+    step waiting (Tool_completed {call_id=read.call_id; outcome=Tool_uncertain "timeout"})
+  in
+  check "uncertain effect halts dispatch"
+    (uncertain.phase = Cancelled_uncertain &&
+     match commands with [Record_uncertain _] -> true | _ -> false);
+  ignore_event uncertain done_read;
+  let event_log = [prompt; batch; done_read; deny; done_model] in
+  let live = List.fold_left (fun state event -> fst (step state event)) start event_log in
+  let recovered =
+    List.map (fun e -> Result.get_ok (Journal_codec.decode_event
+                    (Journal_codec.encode_event e))) event_log
+  in
+  check "replay matches live" (replay ~run_id recovered = Ok live);
+  check "invalid history refused" (Result.is_error (replay ~run_id (deny :: event_log)))
+
+let shell_and_patch () =
+  let open Shell_policy in
+  check "repeatable command retains all arguments"
+    (repeatable_argv "git diff -- 'a b'" = Some ["git";"diff";"--";"a b"]);
+  List.iter (fun cmd -> check "one-shot only" (repeatable_argv cmd = None))
+    ["sh -c 'echo hi'"; "./script"; "git reset --hard"; "echo a;echo b";
+     "echo $(pwd)"; "echo hi >file"; "echo hi | wc"; "A=x echo hi"];
+  List.iter (fun syntax ->
+      check "unsafe syntax cannot be remembered" (repeatable_argv ("echo " ^ syntax) = None))
+    ["a;b"; "a&&b"; "a||b"; "a|b"; "a&b"; "a\nb"; "a\rb"; "a\000b";
+     "$(id)"; "`id`"; "\"$(id)\""; "<in"; ">out"; ">>out"; "(id)"; "x\\";
+     "'unfinished"];
+  for i = 1 to 64 do
+    let prefix = String.make i 'p' and suffix = String.make i 's' in
+    let snapshot = prefix ^ "\nold\n" ^ suffix in
+    let apply patch = Result.get_ok (Edit_patch.apply ~snapshot ~patch) in
+    let search = apply (Search_replace {old_text="old";new_text="new";expected_occurrences=1}) in
+    let anchored = apply (Anchored_lines {start_line=2;end_line=2;
+      expected_lines=["old"];replacement_lines=["new"]}) in
+    check "resolvers agree and preserve surrounding bytes"
+      (search = anchored && search.postimage = prefix ^ "\nnew\n" ^ suffix
+       && Content_digest.equal search.preimage_digest (Content_digest.of_string snapshot)
+       && Content_digest.equal search.postimage_digest (Content_digest.of_string search.postimage))
+  done
+
+let tool_registry () =
+  let open State_machine in
+  let open Tool_registry in
+  let path = Result.get_ok (Rel_path.of_string "src/a.ml") in
+  let dst = Result.get_ok (Rel_path.of_string "b.ml") in
+  let file = "path", Text "src/a.ml" in
+  let cases = [
+    "read_file", Read_only, [file], Read (Read_file path);
+    "list_dir", Read_only, [file], Read (List_dir (Some path));
+    "glob", Read_only, ["pattern", Text "*.ml"], Read (Glob (Some "*.ml"));
+    "grep", Read_only, ["query", Text "λ"], Read (Grep "λ");
+    "outline", Read_only, [file], Read (Outline path);
+    "edit_file", Write_workspace, [file; "old_text", Text "a"; "new_text", Text ""],
+      Write (Edit_file {path; old_text="a"; new_text=""});
+    "create_file", Write_workspace, [file; "content", Text "a\nb"],
+      Write (Create_file {path; content="a\nb"});
+    "delete_file", Write_workspace, [file], Write (Delete_file path);
+    "move_file", Write_workspace, ["src", Text "src/a.ml"; "dst", Text "b.ml"],
+      Write (Move_file {src=path; dst});
+    "edit_files_transaction", Write_workspace,
+      ["edits", Structured_json {|[{"path":"src/a.ml","old_text":"a","new_text":"b"}]|}],
+      Write (Edit_files_transaction {|[{"path":"src/a.ml","old_text":"a","new_text":"b"}]|});
+    "run_command", Process_exec, ["command", Text "pwd"; "mode", Text "pty"],
+      Run_command {command="pwd"; mode=Pty}
+  ] in
+  check "prompt has exactly the declared tools"
+    (names = List.map (fun (name,_,_,_) -> name) cases && names = List.map (fun s -> s.name) schemas);
+  List.iter2 (fun schema (name, risk, args, expected) ->
+    let parse = decode ~name in
+    let reject label args = check (name ^ ": " ^ label) (Result.is_error (parse args)) in
+    check (name ^ ": risk") (schema.risk = risk && classify_risk name = risk);
+    check (name ^ ": typed call") (parse (List.rev args) = Ok expected);
+    check (name ^ ": exactly the declared keys")
+      (List.map (fun field -> field.key) schema.fields = List.map fst args);
+    reject "extra" (("unrecognized", Text "") :: args);
+    List.iter (fun field ->
+      let key = field.key in
+      let others = List.remove_assoc key args in
+      check (name ^ ": omission of " ^ key) (Result.is_error (parse others) = field.required);
+      reject ("duplicate " ^ key) ((key, List.assoc key args) :: args);
+      List.iter (fun value -> reject ("invalid " ^ key) ((key, value) :: others))
+        [Other; Text "a\000b"; Text "\255"];
+      match field.kind with
+      | String -> ()
+      | Enum choices ->
+          List.iter (fun choice -> check (name ^ ": valid " ^ choice)
+            (Result.is_ok (parse ((key, Text choice) :: others)))) choices;
+          reject "invalid enum" ((key, Text "PTY") :: others)
+      | Object_array _ ->
+          reject "missing structured array" ((key, Text "not an array") :: others)) schema.fields)
+    schemas cases;
+  check "optional arguments have safe defaults"
+    (decode ~name:"list_dir" [] = Ok (Read (List_dir None)) &&
+     decode ~name:"list_dir" ["path",Text "."] = Ok (Read (List_dir None)) &&
+     decode ~name:"glob" [] = Ok (Read (Glob None)) &&
+     decode ~name:"run_command" ["command",Text "pwd"] = Ok (Run_command {command="pwd";mode=Pipe}));
+  check "invalid relative paths refused"
+    (Result.is_error (decode ~name:"move_file" ["src",Text "a"; "dst",Text "../outside"]));
+  check "unknown tool cannot be read or prepared"
+    (classify_risk "other" = Process_exec && Result.is_error (decode ~name:"other" []))
+
+let () =
+  tool_registry ();
+  evidence_table ();
+  scoped_claim ();
+  codec ();
+  transitions ();
+  shell_and_patch ();
+  Printf.printf "core properties: %d checks passed\n" !checks

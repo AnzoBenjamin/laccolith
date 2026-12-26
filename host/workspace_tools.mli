@@ -1,6 +1,13 @@
 open Laccolith_core
 open Laccolith_core.Types
 
+module Capability : sig
+  type read_cap
+  type edit_lease
+  val read_digest : read_cap -> Content_digest.t
+  val revoke_lease : edit_lease -> edit_lease
+end
+
 type tool_error =
   | Sys_error of Laccolith_sys.sys_error
   | Path_error of Rel_path.error
@@ -9,8 +16,7 @@ type tool_error =
   | Revoked_lease
   | No_edit_to_undo
   | External_modification_conflict
-  | Missing_cas_preimage
-  | Approval_required of string
+  | Missing_recovery_image
 
 type host_ctx = {
   workspace_id : Id.workspace Id.t;
@@ -43,19 +49,24 @@ type cmd_result = {
   spilled_cas : Content_digest.t option;
 }
 
+val lease_from_read : host_ctx -> Capability.read_cap -> Capability.edit_lease
+
 val read_file :
   host_ctx -> rel_path:string -> max_bytes:int -> (read_result, tool_error) result
 
 val create_file :
+  ?operation_id:string ->
   host_ctx ->
   rel_path:string ->
   content:string ->
   (edit_result, tool_error) result
 
-val delete_file :
+val delete_file : ?expected:string ->
+  ?operation_id:string ->
   host_ctx -> rel_path:string -> (Content_digest.t, tool_error) result
 
-val move_file :
+val move_file : ?expected:string ->
+  ?operation_id:string ->
   host_ctx ->
   src_rel:string ->
   dst_rel:string ->
@@ -72,6 +83,7 @@ type tx_result = {
 }
 
 type tx_error =
+  | Lock_unavailable
   | Empty_transaction
   | Duplicate_target_path of string
   | Preflight_failed of { rel_path : string; error : tool_error }
@@ -83,13 +95,38 @@ type tx_error =
   | Rollback_conflict of { failed_path : string; rollback_errors : string list }
 
 val edit_file :
+  ?operation_id:string ->
   host_ctx ->
   lease:Capability.edit_lease ->
   patch:Edit_patch.patch ->
   (edit_result, tool_error) result
 
+(** Includes unrecognized unsettled transactions. The result is
+    suitable for the session pending-operation projection. *)
+val pending_transactions : Laccolith_store.journal_entry list -> string list
+val transaction_effect_outcome : Laccolith_store.journal_entry list -> string -> bool option
+
+(** Reconcile direct edits, undo attempts and transactions under one exclusive
+    workspace lock. Contention leaves the admissions pending for a later retry. *)
+val reconcile_interrupted_edits : host_ctx -> unit
+
+(** In-process fault boundaries for the native crash/restart regression suite.
+    The callbacks cannot be enabled by workspace configuration or tool input. *)
+module For_testing : sig
+  type boundary = Before_write of int | After_write of int
+                | Before_rollback of int | After_rollback of int
+  val edit_files_transaction :
+    ?operation_id:string ->
+    on_boundary:(boundary -> unit) -> ?inject_fail_at_index:int -> host_ctx ->
+    tx_edit list -> (tx_result, tx_error) result
+  val reconcile_interrupted_edits : host_ctx -> on_boundary:(boundary -> unit) -> unit
+  val create_file :
+    after_admission:(unit -> unit) -> ?operation_id:string -> host_ctx ->
+    rel_path:string -> content:string -> (edit_result, tool_error) result
+end
+
 val edit_files_transaction :
-  ?inject_fail_at_index:int ->
+  ?operation_id:string ->
   host_ctx ->
   tx_edit list ->
   (tx_result, tx_error) result
@@ -97,10 +134,13 @@ val edit_files_transaction :
 val undo_last_edit :
   host_ctx -> rel_path:string -> (Content_digest.t, tool_error) result
 
-val run_command :
+(** Host process primitive for a reviewed, fully resolved vector. Never
+    interprets shell syntax or grants permission to additional commands. *)
+val run_approved_argv :
+  ?operation_id:string ->
+  ?pty:bool ->
   host_ctx ->
-  allow_rules:Shell_policy.allow_rule list ->
-  command:string ->
+  argv:string list ->
   timeout_ms:int ->
   inline_limit_bytes:int ->
   max_output_bytes:int ->

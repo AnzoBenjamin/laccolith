@@ -34,7 +34,30 @@ val read_file_nofollow :
   max_bytes:int ->
   (string, sys_error) result
 
+(** Ordinary permission bits from the same descriptor as the file content. *)
+val read_file_with_mode_nofollow :
+  workspace_handle -> rel_path:string -> max_bytes:int -> (string * int, sys_error) result
+
+(** Restore exact ordinary permissions (0o000..0o777), without replacing a file. *)
+val create_atomic_with_mode_nofollow :
+  workspace_handle -> rel_path:string -> data:string -> mode:int -> (unit, sys_error) result
+
+(** Atomic no-replace rename. Unavailable on cross-device moves. *)
+val move_nofollow :
+  workspace_handle -> src_rel:string -> dst_rel:string -> (unit, sys_error) result
+
+type workspace_lock
+val with_install_lock : workspace_handle -> unavailable:'a -> (workspace_lock -> 'a) -> 'a
+val with_workspace_lock : workspace_handle -> unavailable:'a -> (unit -> 'a) -> 'a
+val unlink_nofollow : workspace_handle -> rel_path:string -> (unit, sys_error) result
+
 val write_atomic_nofollow :
+  workspace_handle ->
+  rel_path:string ->
+  data:string ->
+  (unit, sys_error) result
+
+val create_atomic_nofollow :
   workspace_handle ->
   rel_path:string ->
   data:string ->
@@ -51,6 +74,19 @@ module Proc : sig
   }
 
   val run :
+    cwd:string ->
+    argv:string array ->
+    timeout_ms:int ->
+    max_output_bytes:int ->
+    (outcome, sys_error) result
+
+  (** Trusted installer only. The child retains the directory lock across exec. *)
+  val run_installer : workspace_lock -> cwd:string -> argv:string array ->
+    timeout_ms:int -> max_output_bytes:int -> (outcome, sys_error) result
+
+  val environment : unit -> string array
+  val executable : string -> string
+  val run_pty :
     cwd:string ->
     argv:string array ->
     timeout_ms:int ->
@@ -103,3 +139,7 @@ module Term : sig
   val write_sync : string -> (unit, sys_error) result
   val read_input : timeout_ms:int -> string
 end
+
+type entry_kind = Other | Directory | Regular | Executable
+val mkdirs_nofollow : workspace_handle -> rel_path:string -> (unit, sys_error) result
+val list_nofollow : workspace_handle -> rel_path:string -> ((string * entry_kind) list, sys_error) result

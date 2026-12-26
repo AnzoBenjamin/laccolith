@@ -2,6 +2,14 @@
 
 ## Runtime shape
 
+The diagram and library inventory describe the target architecture. See the
+[implementation audit](../roadmap/implementation-audit.md) for tested scope.
+The current native build links system curl and SQLite through C bindings.
+`bin/engine.ml` drives synchronous host effects for both clients; SQLite work
+runs on a dedicated Eio domain per open store. The TUI renders text frames,
+not a Zig cell buffer. Neither a managed keychain nor vendored tree-sitter is
+part of this build.
+
 ```text
                          ┌──────────────────────────┐
                          │ laccolith TUI / headless │
@@ -48,8 +56,8 @@ executable**.
   and `zig cc`-vendored `sqlite3`, `libcurl`, and `tree-sitter`. Contains zero
   policy, agent, or evidence logic.
 - `laccolith-host` (OCaml + Eio): workspace identity, trust separation, policy
-  enforcement, capability leases, mutation transactions, process supervision,
-  network admission, and the Eio command interpreter.
+  enforcement, capability leases, mutation transactions, typed process and
+  publication journals, network admission, and the Eio command interpreter.
 - `laccolith-store` (OCaml): SQLite schema migrations, append-only event
   journal, content-addressed artifact store (CAS), projections, retention, and
   recovery running on a **dedicated single-writer Eio domain** so blocking C
@@ -69,7 +77,8 @@ executable**.
 - `laccolith-tui` (OCaml): pure terminal layout, diff/evidence/timeline views,
   and input state machine rendering through `laccolith-sys` VT cell buffers.
 - `bin/laccolith` (OCaml): the only user-facing executable (TUI + headless JSON
-  + setup/doctor/session subcommands).
+  + setup/doctor/session subcommands). Focused provider, session, verification,
+  headless, live TUI and worktree modules share this entry point and engine.
 
 Private, versioned helper processes (such as `bwrap`, `sandbox-exec`, or
 documented provider CLI bridges) may be launched and supervised by
@@ -91,31 +100,38 @@ process-local OCaml effect continuations (ADR-010); Eio uses OCaml 5 effects
 strictly at the host I/O edge.
 
 - **Replay** consumes recorded results without running live external effects.
-- **Resume** loads the latest journal snapshot + tail events, reconciles any
-  unsettled admissions, and continues the state machine.
-- **Reexecute** creates a new attempt identity and performs a new live request.
+- **Inspect** reports reducer phase and pending effects without applying them.
+- **Resume** acquires exclusive session ownership, replays the full journal,
+  drops unconsumed grants and reconciles file edits and durable publication
+  plans. Command cleanup and provider completion cannot always be known after
+  interruption; those outcomes stay pending until acknowledged as unknown.
+  Acknowledgement resets the provider context and never retries.
+- **Reexecute** uses the last retained prompt in a new live session. It is
+  separately confirmed because the request can be billable.
 
-The host journals an **admission** before an external effect and records the
-**observed result** and **settlement** after it. An interrupted effect remains
-`uncertain` until its operation identity is reconciled. UI events are
-projections of this journal and never create execution authority.
+A command admission pins a digest of argv, mode, workspace/session and limits;
+its terminal record captures exit status, timeout, truncation and child-group
+cleanup. No raw command is reconstructed from the journal on restart. If the
+host stops before a terminal record, the effect remains pending. The user may
+acknowledge only that its outcome is unknown; the old continuation is cancelled
+and later prompts start with a reset provider context.
+
+Before publication, the host persists the exact approved patch digest, base
+revision, checkout identity and each target's digest/mode preimage and
+postimage. The installer inherits the base lock, preventing observation while
+`git apply` remains active. After restart, recovery compares both trees and
+records exact all-before or all-after states. It never reapplies the patch;
+mixed or conflicting states remain pending and the checkout remains available.
+
 
 ## Core built-in toolset and parallel batches
 
-The host provides a standard coding toolset under the same capability contract:
-
-- `read_file` (whole or line-range snapshots, line numbers, binary/encoding
-  detection, byte limits)
-- `edit_file` / `create_file` / `delete_file` / `move_file` (structured patches
-  resolved in memory to exact preimage/postimage bytes)
-- `glob` / `list_dir` (`.gitignore`-aware, including nested `.gitignore` and
-  `.git/info/exclude`)
-- `grep` (bounded regex/literal search with match counts and truncation markers)
-- `run_command` (argv-only or shell-validated execution, PTY vs pipe mode,
-  normalized env such as `GIT_PAGER=cat`, `NO_COLOR=1`, `CI=1`, bounded output
-  with **spill-to-CAS** handles for large logs)
-- `ask_user` (structured clarification pause distinct from capability approval)
-- `web_fetch` (bounded read-only HTTP fetch gated by remote-target policy)
+The current host provides bounded whole-file `read_file`, `outline`,
+`glob`, `list_dir`, literal `grep`, search/replace `edit_file`, `create_file`,
+`delete_file`, `move_file` and supervised `run_command` with pipe or PTY capture.
+Read dispatch has no write or process branch. Approved calls use a single-use
+proposal that closes over the reviewed arguments and basis. Scoped reads,
+regex search, interactive child input, `ask_user` and `web_fetch` are targets.
 
 When a model emits a parallel tool batch with mixed risk classes (e.g., reads +
 writes + commands), policy-allowed reads may run while higher-risk calls await
@@ -124,21 +140,20 @@ every `tool_call_id` receives a paired response required by provider APIs.
 
 ## Capability boundary and shell permission parsing
 
-Capabilities are abstract values with private constructors. A read capability
-contains workspace identity, canonical path, scope, observed digest, generation,
-and run. An edit admission carries a host-issued opaque lease with owner,
-expiry, scope, basis, and revocation state.
+The host instantiates a generative capability module and hides its minting
+functions. Read capabilities bind workspace, path, scope, digest and generation.
+Edit leases also bind the session and revocation state. The proposal enforces
+expiry and single consumption; the mutation broker rechecks the basis.
 
-Persistent "always allow" shell rules never use naive string prefix matching.
-Commands either execute in **argv-only mode** or pass through a **shell AST
-parser/validator** in `laccolith-core` that blocks auto-approval whenever
-compound operators (`;`, `&&`, `||`, `|`), command substitutions, subshells, or
-redirections are present.
+`Always` reuses a live decision, not a lease. Only an eligible exact command
+vector, mode and executable identity or a same-path edit on the previous
+successful result can match. There is no prefix rule and no persistent grant.
+See [ADR-018](decisions.md#adr-018--reuse-a-scoped-decision-never-a-proposal).
 
 ## Structured edit protocol and mutation modes
 
-Models propose code changes as structured search/replace blocks or anchored line
-patches (never whole-file rewrites for routine edits). The host resolves the
+The model proposes structured search/replace edits. Anchored line patches
+exist in the pure resolver, not the tool schema. The host resolves the
 patch deterministically in memory against the read capability's snapshot to
 produce an exact `(preimage_digest, postimage_bytes)` pair before approval and
 write-fence checks.
@@ -151,14 +166,24 @@ The host exposes three modes through the same admission and receipt contract:
   target writes** for stale reads, revoked leases, symlink/FIFO targets, and
   cooperating-writer races, and best-effort narrow-window detection against
   uncooperative external editors. Records exact preimage/postimage receipts for
-  safe `/undo` and `/rewind`.
+  guarded `/undo`. `/rewind` only changes the projected transcript.
 - **Isolated edit**: uses a managed Git worktree or overlay for risky,
   multi-file, or external-editor-sensitive work and presents a patch for
   separate publication approval.
-- **Verification candidate**: an internal immutable baseline/candidate pair used
-  by `laccolith-verify`. It never silently replaces the user's working tree.
+- **Verification candidate**: checks run in disposable writable copies. The
+  host compares source and staging manifests and revokes stale receipts.
+  All admitted inputs contribute to comparison scope except the content of
+  explicitly declared, eligible implementation files. This is not immutable
+  execution or proof that an arbitrary checker observed only those inputs.
 
 ## Context compiler and prompt-caching invariant
+
+The selected model can report a combined context window, a separate input
+limit, both, or neither. Only a combined window needs an output reservation.
+The compiler uses 90% of the tighter remaining input bound and estimates
+text at approximately four bytes per token. This is not a tokenizer guarantee.
+With neither bound, it skips token-based compaction. Dispatch independently
+limits the serialized request to 8 MiB. See [ADR-020](decisions.md#adr-020--first-launch-workspace-trust-and-model-catalog-limits).
 
 To keep BYOK inference affordable and fast, the context compiler enforces
 **prefix stability** (ADR-012):
@@ -167,8 +192,8 @@ To keep BYOK inference affordable and fast, the context compiler enforces
    and trusted top-level instructions (`AGENTS.md`).
 2. **Append-only transcript:** turns and tool results are never re-ordered
    mid-session; compaction runs explicitly when token-count estimates approach
-   budget while preserving provider structural invariants (`tool_use`/`tool_result`
-   pairing, thinking signatures, encrypted reasoning items).
+   budget. The compiler drops whole prior turns and preserves per-step tool
+   batches in provider order. Signed reasoning replay is not qualified.
 3. **Volatile suffix only:** dirty file status, index freshness, and evidence
    reminders attach only to the latest step.
 

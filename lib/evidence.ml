@@ -12,7 +12,15 @@ type verdict =
   | Failed
   | Skipped
   | Unavailable
+  | Cancelled
   | Uncertain
+
+type claim = {
+  claim_id : Id.claim Id.t;
+  required_level : level;
+  required_engine : string;
+  required_scope : string;
+}
 
 type receipt = {
   id : Id.receipt Id.t;
@@ -33,6 +41,7 @@ type status =
   | Unavailable
   | Stale
   | Contradicted
+  | Cancelled
   | Uncertain
 
 type decision = {
@@ -63,7 +72,10 @@ let status_to_string = function
   | Unavailable -> "unavailable"
   | Stale -> "stale"
   | Contradicted -> "contradicted"
+  | Cancelled -> "cancelled"
   | Uncertain -> "uncertain"
+
+module Receipt_ids = Set.Make (String)
 
 let reduce ~required_level ~current_postimage_digest ~receipts =
   if required_level = Unverified then
@@ -74,7 +86,17 @@ let reduce ~required_level ~current_postimage_digest ~receipts =
       supporting_receipts = [];
     }
   else
-    let active = List.filter (fun r -> not r.revoked) receipts in
+    let revoked =
+      List.fold_left
+        (fun ids r ->
+          if r.revoked then Receipt_ids.add (Id.to_string r.id) ids else ids)
+        Receipt_ids.empty receipts
+    in
+    let active =
+      List.filter
+        (fun r -> not (Receipt_ids.mem (Id.to_string r.id) revoked))
+        receipts
+    in
     if active = [] then
       {
         status = Incomplete;
@@ -107,7 +129,7 @@ let reduce ~required_level ~current_postimage_digest ~receipts =
         let has_passed = List.exists (fun r -> r.verdict = Passed) fresh in
         let has_skipped =
           List.exists
-            (fun r -> r.verdict = Skipped || r.skipped_inputs > 0)
+            (fun r -> r.verdict = Skipped || r.skipped_inputs <> 0)
             fresh
         in
         let has_missing_cleanup =
@@ -136,11 +158,27 @@ let reduce ~required_level ~current_postimage_digest ~receipts =
             reasons = [ "unsettled_or_interrupted_check" ];
             supporting_receipts = [];
           }
+        else if List.exists (fun r -> r.verdict = Cancelled) fresh then
+          {
+            status = Cancelled;
+            achieved_level = Observed;
+            reasons = [ "check_cancelled" ];
+            supporting_receipts = [];
+          }
         else if has_unavailable then
           {
             status = Unavailable;
             achieved_level = Observed;
             reasons = [ "required_engine_or_capability_unavailable" ];
+            supporting_receipts = [];
+          }
+        else if List.exists (fun r ->
+                  String.trim (Id.to_string r.id) = ""
+                  || String.trim r.engine = "" || String.trim r.scope = "") fresh then
+          {
+            status = Incomplete;
+            achieved_level = Observed;
+            reasons = [ "missing_receipt_identity" ];
             supporting_receipts = [];
           }
         else if has_skipped then
@@ -183,5 +221,20 @@ let reduce ~required_level ~current_postimage_digest ~receipts =
               status = Satisfied;
               achieved_level = max_level;
               reasons = [];
-              supporting_receipts = List.map (fun r -> r.id) eligible;
+              supporting_receipts =
+                List.map (fun r -> r.id) eligible
+                |> List.sort_uniq (fun a b ->
+                       String.compare (Id.to_string a) (Id.to_string b));
             }
+
+let reduce_claim ~claim ~current_postimage_digest ~receipts =
+  let matching =
+    List.filter
+      (fun r ->
+        r.revoked
+        || (String.equal r.engine claim.required_engine
+            && String.equal r.scope claim.required_scope))
+      receipts
+  in
+  reduce ~required_level:claim.required_level ~current_postimage_digest
+    ~receipts:matching

@@ -57,7 +57,11 @@ end
 
 module Id = struct
   type workspace
+  type session
   type run
+  type command
+  type attempt
+  type claim
   type turn
   type step
   type call
@@ -67,6 +71,10 @@ module Id = struct
   type 'a t = string
 
   let workspace s = s
+  let session s = s
+  let command s = s
+  let attempt s = s
+  let claim s = s
   let run s = s
   let turn s = s
   let step s = s
@@ -78,7 +86,7 @@ module Id = struct
   let equal = String.equal
 end
 
-module Capability = struct
+module Make_capability () = struct
   type read_scope =
     | Whole
     | Lines of { start_line : int; end_line : int }

@@ -10,6 +10,32 @@ and keyboard, and visually unmistakable for Laccolith's evidence-first identity.
 
 ---
 
+## Current development controls
+
+`/` starts an exact command; `Ctrl+K` searches the available commands. The
+palette and typed commands share one action table. `/models` opens the model
+picker and `/model NAME` selects directly. Unsupported slash commands stay
+local. `/undo` restores the latest eligible file change, `/rewind` hides the
+last conversation turn, and `/fork` starts a new session without approvals.
+`/verify`, `/worktree`, `/publish`, `/discard` and `/revoke` are local actions.
+
+The model picker shows reported context, input and output limits and tool
+support. The HUD compares total reported input and output against `ctx` for a
+shared window. When only an input ceiling is known, it compares input alone
+against `input`. `?` denotes a missing limit or usage count; changing models
+clears prior usage, cache and cost indicators. `/untrust` disables workspace
+tools across launches; `/trust` opens the workspace and policy digest review.
+
+The approval card offers `y` once, `d` for paged review, `n` for denial with
+feedback and `Esc` to cancel. In review, `j`/`k`, arrows or the mouse wheel
+scroll; Space pages forward and `Esc` returns without deciding. `a` and its
+mouse target appear only with a scope description. `[Always]` marks reuse.
+`/revoke` clears all rules. A model change invalidates them immediately,
+even if the user switches back before submitting another prompt.
+
+The following sections describe **design targets**, not a list of shipped
+shortcuts. See the [gate audit](../roadmap/implementation-audit.md).
+
 ## 1. Layout Geometry & Responsive Breakpoints
 
 Rather than permanently splitting the screen into five cramped panes, the TUI
@@ -39,7 +65,7 @@ Inspector Drawer** and full-screen modals when needed.
 │  ┃   │ +65     recheck_basis cap >>= fun () ->                           │  │
 │  ┃   │ +66     write_atomic_nofollow cap.dirfd cap.path postimage        │  │
 │  ┃   ├───────────────────────────────────────────────────────────────────┤  │
-│  ┃   │ [y] Allow once   [a] Always (workspace)   [d] Full diff   [n] Deny│  │
+│  ┃   │ [y] Allow once  [a] Always (session ≤1h)  [d] Full diff  [n] Deny │  │
 │  ┃   ╰───────────────────────────────────────────────────────────────────╯  │
 │  ┃ ✓ run dune runtest (14/14 passed · 1.2s) · CAS #a9f2                     │
 │                                                                             │
@@ -164,7 +190,7 @@ keyboard shortcuts, with subtle key hints rendered inline on buttons and tabs.
 | Stream / Cards | `j` / `k` or `↑` / `↓` | Move card selection |
 | Stream / Cards | `Enter` / `Space` | Expand / collapse focused tool card or receipt |
 | Stream / Cards | `e` / `d` / `c` | Inspect evidence receipt / open full diff / copy block (OSC 52) |
-| Approval Bar | `y` / `a` / `d` / `n` | Allow once / Always allow (exact AST rule) / Full diff / Deny with feedback |
+| Approval Bar | `y` / `a` / `d` / `n` | Allow once / Always within displayed scope (when eligible) / Full diff / Deny with feedback |
 
 ---
 
@@ -174,14 +200,14 @@ keyboard shortcuts, with subtle key hints rendered inline on buttons and tabs.
   3–5 line live tail; on completion it collapses to a 1-line summary with exit
   status, duration, and CAS handle (`CAS #a9f2`) if output spilled.
 - **Mixed-approval parallel batches:** Policy-allowed reads execute immediately
-  while write/command requests group into a single compact approval queue with
-  batch `[Approve all]` or per-item `[y/a/d/n]` controls.
+  while write/command requests are reviewed individually. No blanket approval
+  applies to an entire model batch. Publication and discard are separate reviews.
 - **Deny with feedback:** Pressing `n` (or clicking `Deny`) opens a 1-line
   inline input so the user can redirect the agent immediately instead of
   triggering blind retries.
-- **Large paste collapsing:** Pasting >10 lines into the composer collapses
-  into a clean chip (`[Pasted 84 lines · Ctrl+E to edit]`) so stack traces
-  never blow up the viewport.
+- **Large paste collapsing:** Pasting >10 lines shows a compact screen-only
+  placeholder. The original bytes, including whitespace and control sequences,
+  remain in the composer, are submitted unchanged, and appear in the transcript.
 - **Non-interactive parity:** `laccolith -p "..."` streams clean plain text for
   Unix pipes; `laccolith -p "..." --json` emits versioned NDJSON events with
   stable exit codes (`0`–`6`).

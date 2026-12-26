@@ -1,0 +1,474 @@
+open Laccolith_core
+open Laccolith_core.Types
+open Laccolith_host.Workspace_tools
+module Store = Laccolith_store
+module Native = Laccolith_sys
+
+let check name condition = if not condition then failwith name
+let path root name = Filename.concat root name
+let write root name data =
+  Out_channel.with_open_bin (path root name) (fun ch -> output_string ch data)
+let read root name = In_channel.with_open_bin (path root name) In_channel.input_all
+let mode root name = (Unix.stat (path root name)).st_perm
+let exists root name = Sys.file_exists (path root name)
+
+let rec cleanup dir =
+  Array.iter (fun file ->
+    let file = path dir file in
+    if (Unix.lstat file).st_kind = Unix.S_DIR then cleanup file else Unix.unlink file)
+    (Sys.readdir dir);
+  Unix.rmdir dir
+
+let fixture test =
+  let dir = Filename.temp_dir "laccolith-mutation-" "" in
+  Fun.protect ~finally:(fun () -> cleanup dir) @@ fun () ->
+  let root = path dir "workspace" in
+  Unix.mkdir root 0o700;
+  test root
+
+let session_id = "recovery"
+let db_path root = path (Filename.dirname root) "journal.db"
+let database root f =
+  let db = Native.Sqlite.open_db (db_path root) in
+  Fun.protect ~finally:(fun () -> Native.Sqlite.close_db db) (fun () -> f db)
+let sql root sql = database root (fun db -> Native.Sqlite.exec db ~sql ~params:[||])
+let private_count root = database root (fun db ->
+  match Native.Sqlite.query db ~sql:"SELECT count(*) FROM recovery_preimages" ~params:[||] with
+  | [[|n|]] -> int_of_string n | _ -> assert false)
+let session root f =
+  let store = Store.open_store ~db_path:(db_path root) in
+  Fun.protect ~finally:(fun () -> Store.close_store store) @@ fun () ->
+  Store.create_session store ~session_id ~workspace_root:root;
+  let ws_handle = Result.get_ok (Native.open_workspace root) in
+  Fun.protect ~finally:(fun () -> ignore (Native.close_workspace ws_handle)) @@ fun () ->
+  f { workspace_id = Id.workspace root; workspace_root = root; ws_handle; store;
+      session_id; generation = 0 }
+
+let entries ctx = Store.read_journal ctx.store ~session_id
+let receipts ctx = Store.list_edit_receipts ctx.store ~session_id
+let append ctx kind payload = Store.append_event ctx.store ~session_id ~kind ~payload
+let count ctx kind = entries ctx |> List.filter (fun (e : Store.journal_entry) -> e.kind = kind)
+                     |> List.length
+let pending ctx = pending_transactions (entries ctx)
+let hex text = Content_digest.to_hex (Content_digest.of_string text)
+let scoped ctx json =
+  let fields = match Yojson.Basic.from_string json with `Assoc fields -> fields | _ -> assert false in
+  Yojson.Basic.to_string (`Assoc (["workspace_scope",`String (hex (Id.to_string ctx.workspace_id));
+                                 "session_scope",`String (hex ctx.session_id)] @ fields))
+let unchanged_on_retry ctx =
+  let before = entries ctx in
+  reconcile_interrupted_edits ctx;
+  check "repeated reconciliation changed the journal" (before = entries ctx)
+let locked ctx f =
+  check "workspace lock" (Native.with_workspace_lock ctx.ws_handle ~unavailable:false
+    (fun () -> f (); true))
+
+let failed_create root =
+  session root (fun ctx ->
+    write root "original" "hello";
+    check "must refuse pre-existing file" (Result.is_error
+      (create_file ctx ~rel_path:"original" ~content:"hello"));
+    check "admission must establish absence" (count ctx "edit_admission.v1" = 0);
+    let after_admission () = write root "collision" "hello" in
+    check "native no-clobber race" (Result.is_error
+      (For_testing.create_file ~after_admission ~operation_id:"op-create" ctx
+        ~rel_path:"collision" ~content:"hello"));
+    check "failed install settled" (count ctx "edit_not_applied.v1" = 1));
+  check "failed installation retained recovery bytes" (private_count root = 0);
+  session root (fun ctx ->
+    unchanged_on_retry ctx;
+    check "refused operations created receipts" (receipts ctx = []);
+    List.iter (fun rel_path ->
+      check "could undo someone else's file"
+        (undo_last_edit ctx ~rel_path = Error No_edit_to_undo && read root rel_path = "hello"))
+      ["original"; "collision"])
+
+let ambiguous_create root =
+  session root (fun ctx ->
+    ignore (Store.put_cas ctx.store ~content:"");
+    append ctx "edit_admission.v1" (scoped ctx (Printf.sprintf
+      {|{"id":"create-new-interrupted","kind":"create","path":"original","preimage":"%s","postimage":"%s"}|}
+      (hex "") (hex "hello")));
+    write root "original" "hello");
+  session root (fun ctx ->
+    locked ctx (fun () -> unchanged_on_retry ctx);
+    reconcile_interrupted_edits ctx;
+    check "postimage equality is not proof of creation"
+      (count ctx "edit_reconcile_conflict.v1" = 1 && receipts ctx = []
+       && undo_last_edit ctx ~rel_path:"original" = Error No_edit_to_undo
+       && read root "original" = "hello");
+    unchanged_on_retry ctx)
+
+let unproven_old_receipt root =
+  write root "original" "hello";
+  session root (fun ctx ->
+    let pre = Store.put_cas ctx.store ~content:"" and post = Content_digest.of_string "hello" in
+    let id = "create-new-old-recovery" in
+    let payload = Printf.sprintf
+      {|{"id":"%s","kind":"create","path":"original","preimage":"%s","postimage":"%s"}|}
+      id (hex "") (hex "hello") in
+    Store.settle_edits ctx.store ~session_id ~event:("edit_settled.v1", scoped ctx payload)
+      [id, Result.get_ok (Rel_path.of_string "original"), pre, post]);
+  session root (fun ctx ->
+    check "old unverifiable receipt could delete original"
+      (undo_last_edit ctx ~rel_path:"original" = Error External_modification_conflict
+       && read root "original" = "hello" && count ctx "undo_admission.v1" = 0))
+
+let modes root =
+  let name = "tool" and dst = "nested/program" in
+  write root name "executable";
+  Unix.chmod (path root name) 0o751;
+  let old_umask = Unix.umask 0o077 in
+  Fun.protect ~finally:(fun () -> ignore (Unix.umask old_umask)) @@ fun () ->
+  session root (fun ctx ->
+    ignore (Result.get_ok (move_file ctx ~src_rel:name ~dst_rel:dst));
+    check "move lost executable mode" (not (exists root name) && mode root dst = 0o751));
+  session root (fun ctx ->
+    Unix.chmod (path root dst) 0o700;
+    check "undo ignored external chmod" (undo_last_edit ctx ~rel_path:name =
+      Error External_modification_conflict && not (exists root name));
+    Unix.chmod (path root dst) 0o751;
+    ignore (Result.get_ok (undo_last_edit ctx ~rel_path:name));
+    check "undo move lost executable mode" (not (exists root dst) && mode root name = 0o751);
+    ignore (Result.get_ok (delete_file ctx ~rel_path:name)));
+  session root (fun ctx ->
+    ignore (Result.get_ok (undo_last_edit ctx ~rel_path:name));
+    check "undo delete lost executable mode"
+      (read root name = "executable" && mode root name = 0o751);
+    check "special mode bits rejected" (Result.is_error
+      (Native.create_atomic_with_mode_nofollow ctx.ws_handle ~rel_path:"special"
+         ~data:"bad" ~mode:0o4755) && not (exists root "special")))
+
+let undo_retry root =
+  session root (fun ctx ->
+    let created = Result.get_ok (create_file ctx ~rel_path:"retry" ~content:"x") in
+    let admission = scoped ctx (Printf.sprintf {|{"id":"%s","path":"retry"}|} created.receipt_id) in
+    append ctx "undo_admission.v1" admission;
+    reconcile_interrupted_edits ctx;
+    check "first undo attempt" (count ctx "undo_not_applied.v1" = 1);
+    append ctx "undo_admission.v1" admission;
+    append ctx "edit_undone" ("receipt=" ^ created.receipt_id ^ " path=retry");
+    check "free text consumed receipt" (Option.is_some (Store.latest_undoable_receipt ctx.store ~session_id));
+    Unix.unlink (path root "retry"));
+  session root (fun ctx ->
+    locked ctx (fun () -> unchanged_on_retry ctx);
+    reconcile_interrupted_edits ctx;
+    check "old outcome suppressed retry" (count ctx "edit_undone.v1" = 1
+      && undo_last_edit ctx ~rel_path:"retry" = Error No_edit_to_undo);
+    unchanged_on_retry ctx)
+
+let member ctx rel_path new_text : tx_edit =
+  let basis = Result.get_ok (read_file ctx ~rel_path ~max_bytes:100) in
+  { lease = lease_from_read ctx basis.cap;
+    patch = Edit_patch.Search_replace {old_text="old"; new_text; expected_occurrences=1} }
+let files = ["a"; "b"; "c"]
+let prepare root = List.iter (fun file -> write root file "old") files
+let edits ctx = List.map (fun file -> member ctx file "new") files
+
+let oversized root =
+  prepare root;
+  session root (fun ctx ->
+    let large = String.make (16 * 1024 * 1024 + 1) 'x' in
+    let first = member ctx "a" large in
+    check "oversize accepted by preflight"
+      (match edit_files_transaction ctx [first; member ctx "b" "new"] with
+       | Error (Preflight_failed {rel_path="a"; error=Sys_error Native.Too_large}) -> true
+       | _ -> false);
+    check "oversize accepted by direct edit" (edit_file ctx ~lease:first.lease ~patch:first.patch
+      = Error (Sys_error Native.Too_large));
+    check "oversize accepted by create" (create_file ctx ~rel_path:"big" ~content:large
+      = Error (Sys_error Native.Too_large));
+    check "oversized edit should produce zero writes"
+      (count ctx "tx_intent.v1" = 0 && receipts ctx = [] && read root "a" = "old"
+       && not (exists root "big")))
+
+let unsupported root =
+  write root "a" "after";
+  session root (fun ctx ->
+    ignore (Store.put_cas ctx.store ~content:"before");
+    append ctx "edit_admission.v1" (Printf.sprintf
+      {|{"id":"edit-unscoped","kind":"edit","mode":%d,"path":"a","preimage":"%s","postimage":"%s"}|}
+      (mode root "a") (hex "before") (hex "after"));
+    reconcile_interrupted_edits ctx;
+    check "unscoped record acquired authority" (receipts ctx = [] && read root "a" = "after"
+      && count ctx "edit_reconcile_conflict.v1" = 1);
+    append ctx "tx_intent.v1" {|{"transaction_id":"tx-legacy"}|};
+    append ctx "tx_rolled_back" "tx=tx-legacy rolled_back=1";
+    check "unsupported transaction cannot settle an intent" (List.mem "tx-legacy" (pending ctx));
+    append ctx "tx_intent.v1" "not JSON";
+    check "malformed transaction dropped" (pending ctx <> []);
+    unchanged_on_retry ctx)
+
+let boundary_name = function
+  | For_testing.Before_write i -> "before-write-" ^ string_of_int i
+  | For_testing.After_write i -> "after-write-" ^ string_of_int i
+  | For_testing.Before_rollback i -> "before-rollback-" ^ string_of_int i
+  | For_testing.After_rollback i -> "after-rollback-" ^ string_of_int i
+
+(* Run against a real SQLite WAL and pin the process death to a specific native
+   write boundary. No cleanup/finalizers in the interrupted process. *)
+let child root target =
+  let on_boundary point =
+    if boundary_name point = target then Unix.kill (Unix.getpid ()) Sys.sigkill in
+  session root (fun ctx ->
+    if String.starts_with ~prefix:"recovery:" target then
+      For_testing.reconcile_interrupted_edits ctx ~on_boundary:(fun point ->
+        if "recovery:" ^ boundary_name point = target then Unix.kill (Unix.getpid ()) Sys.sigkill)
+    else (
+      if not (exists root "a") then prepare root;
+      let inject_fail_at_index =
+        if String.starts_with ~prefix:"before-rollback" target
+           || String.starts_with ~prefix:"after-rollback" target then Some 2 else None in
+      ignore (For_testing.edit_files_transaction ~operation_id:"model-operation"
+        ~on_boundary ?inject_fail_at_index ctx (edits ctx))));
+  failwith ("missed kill point: " ^ target)
+
+let interrupt root target =
+  let exe = Sys.executable_name in
+  let pid = Unix.create_process exe [|exe; "--child"; root; target|] Unix.stdin Unix.stdout Unix.stderr in
+  match snd (Unix.waitpid [] pid) with
+  | Unix.WSIGNALED signal when signal = Sys.sigkill -> ()
+  | _ -> failwith ("expected SIGKILL at " ^ target)
+
+let recover root ~committed =
+  session root (fun ctx ->
+    check "transaction not pending after crash" (List.length (pending ctx) = 1);
+    let state () = List.map (read root) files in
+    let before = state () in
+    locked ctx (fun () ->
+      unchanged_on_retry ctx;
+      check "recovery bypassed lock" (state () = before));
+    reconcile_interrupted_edits ctx;
+    check "transaction still pending" (pending ctx = []);
+    check "multi-file effect settles from transaction recovery"
+      (transaction_effect_outcome (entries ctx) "model-operation" = Some committed);
+    check "partial transaction" (List.for_all ((=) (if committed then "new" else "old")) (state ()));
+    check "wrong recovered receipt set" (List.length (receipts ctx) = (if committed then 3 else 0));
+    unchanged_on_retry ctx);
+  check "wrong restart retention" (private_count root = (if committed then 3 else 0));
+  session root (fun ctx ->
+    unchanged_on_retry ctx;
+    if committed then (
+      ignore (Result.get_ok (undo_last_edit ctx ~rel_path:"a"));
+      check "recovered receipt did not undo" (read root "a" = "old")))
+
+let conflict root =
+  interrupt root "after-write-1";
+  write root "a" "external";
+  session root (fun ctx ->
+    reconcile_interrupted_edits ctx;
+    check "conflicting transaction not pending" (pending ctx <> [] && receipts ctx = []);
+    check "conflict changed unrelated work" (read root "a" = "external" && read root "b" = "new");
+    check "conflict event missing" (count ctx "tx_recovery_conflict.v1" = 1);
+    check "ambiguous transaction cannot settle its model effect"
+      (transaction_effect_outcome (entries ctx) "model-operation" = None);
+    unchanged_on_retry ctx)
+
+let transaction_mode root =
+  prepare root;
+  Unix.chmod (path root "a") 0o751;
+  let old_umask = Unix.umask 0o077 in
+  Fun.protect ~finally:(fun () -> ignore (Unix.umask old_umask)) @@ fun () ->
+  session root (fun ctx ->
+    ignore (Result.get_ok (edit_files_transaction ctx (edits ctx)));
+    check "transaction changed ordinary permissions" (mode root "a" = 0o751 && pending ctx = []));
+  session root (fun ctx ->
+    Unix.chmod (path root "a") 0o700;
+    check "transaction undo ignored external chmod" (undo_last_edit ctx ~rel_path:"a"
+      = Error External_modification_conflict && read root "a" = "new");
+    Unix.chmod (path root "a") 0o751;
+    ignore (Result.get_ok (undo_last_edit ctx ~rel_path:"a"));
+    check "undo transaction changed permissions" (mode root "a" = 0o751 && read root "a" = "old"))
+
+let rollback_conflict root =
+  prepare root;
+  let on_boundary = function
+    | For_testing.Before_rollback 1 -> write root "b" "external"
+    | _ -> () in
+  session root (fun ctx ->
+    check "rollback conflict did not report path"
+      (match For_testing.edit_files_transaction ~on_boundary ~inject_fail_at_index:2 ctx (edits ctx) with
+       | Error (Rollback_conflict {failed_path="c"; rollback_errors=["b"]}) -> true
+       | _ -> false));
+  session root (fun ctx ->
+    check "rollback conflict was silently settled"
+      (pending ctx <> [] && receipts ctx = [] && read root "b" = "external");
+    unchanged_on_retry ctx)
+
+let damage = ["DELETE FROM recovery_preimages WHERE rel_path='a'";
+              "UPDATE recovery_preimages SET content=CAST('bad' AS BLOB) WHERE rel_path='b'"]
+
+let missing_preimage corrupt root =
+  interrupt root "after-write-1";
+  sql root corrupt;
+  session root (fun ctx ->
+    ignore (Store.put_cas ctx.store ~content:"old");
+    reconcile_interrupted_edits ctx;
+    check "recovery guessed a missing preimage"
+      (pending ctx <> [] && receipts ctx = [] && read root "a" = "new" && read root "b" = "new"
+       && count ctx "tx_recovery_conflict.v1" = 1);
+    unchanged_on_retry ctx)
+
+let secret = "sk-proj-planted-private-value"
+let binary = "\255\000old\n" ^ secret ^ "\000\254"
+
+let exact_recovery root =
+  List.iter (fun name -> write root name binary) files;
+  session root (fun ctx ->
+    let e = member ctx "a" "new" in
+    let r = Result.get_ok (edit_file ctx ~lease:e.lease ~patch:e.patch) in
+    check "receipt is for exact bytes" (Content_digest.to_hex r.preimage_digest = hex binary);
+    ignore (Result.get_ok (delete_file ctx ~rel_path:"b"));
+    ignore (Result.get_ok (edit_files_transaction ctx [member ctx "c" "new"])));
+  check "duplicate digest lost a private owner" (private_count root = 3);
+  check "private state file accessible to others" (mode (Filename.dirname root) "journal.db" land 0o077 = 0);
+  session root (fun ctx ->
+    check "preimage in public CAS" (Store.get_cas ctx.store ~digest:(Content_digest.of_string binary) = None);
+    List.iter (fun rel_path ->
+      ignore (Result.get_ok (undo_last_edit ctx ~rel_path));
+      check "inexact undo" (read root rel_path = binary)) files;
+    check "typed undo did not consume all receipts" (Store.latest_undoable_receipt ctx.store ~session_id = None);
+    let undone = entries ctx |> List.filter_map (fun (e : Store.journal_entry) ->
+      if e.kind <> "edit_undone.v1" then None else
+        Some Yojson.Basic.Util.(Yojson.Basic.from_string e.payload |> member "id" |> to_string)) in
+    check "wrong undo ids" (List.rev undone = List.map (fun (r : Store.edit_receipt) -> r.id) (receipts ctx));
+    Store.append_event ctx.store ~session_id:"other" ~kind:"other" ~payload:"other";
+    let last = entries ctx |> List.rev |> List.take 2 |> List.rev in
+    check "journal window order/scope" (Store.recent_journal ctx.store ~session_id ~limit:2 = last);
+    check "journal cursor is exclusive" (Store.read_journal_after ctx.store ~session_id ~seq:(List.hd last).seq = List.tl last);
+    check "receipt window order" (Store.recent_edit_receipts ctx.store ~session_id ~limit:2 = List.take 2 (receipts ctx));
+    check "nonpositive limit should not mean unlimited" (Store.recent_journal ctx.store ~session_id ~limit:(-1) = []
+      && Store.recent_edit_receipts ctx.store ~session_id ~limit:0 = []));
+  check "undo retained private bytes" (private_count root = 0);
+  database root (fun db ->
+    check "secret escaped into journal or public CAS" (Native.Sqlite.query db ~sql:
+      "SELECT 1 FROM journal_events WHERE instr(payload,?) UNION ALL SELECT 1 FROM cas_artifacts"
+      ~params:[|secret|] = []))
+
+let private_rollback root =
+  List.iter (fun name -> write root name binary) files;
+  interrupt root "after-write-1";
+  session root (fun ctx ->
+    reconcile_interrupted_edits ctx;
+    check "inexact crash rollback" (pending ctx = [] && List.for_all (fun p -> read root p = binary) files));
+  check "rollback retained preimages" (private_count root = 0)
+
+let damaged_undo root =
+  prepare root;
+  session root (fun ctx ->
+    ignore (Result.get_ok (edit_files_transaction ctx (edits ctx)));
+    ignore (Store.put_cas ctx.store ~content:"old"));
+  List.iter (sql root) damage;
+  session root (fun ctx ->
+    List.iter (fun rel_path -> check "damaged undo used public CAS or another private owner"
+      (undo_last_edit ctx ~rel_path = Error Missing_recovery_image && read root rel_path = "new")) ["a";"b"];
+    check "admitted undo without preimage" (count ctx "undo_admission.v1" = 0))
+
+let failed_admission root =
+  prepare root;
+  session root ignore;
+  sql root {|CREATE TRIGGER corrupt AFTER INSERT ON recovery_preimages WHEN new.rel_path='b'
+    BEGIN UPDATE recovery_preimages SET content=CAST('bad' AS BLOB) WHERE rel_path='b'; END|};
+  session root (fun ctx ->
+    check "corrupt private write admitted" (match edit_files_transaction ctx (edits ctx) with
+      | Error (Preflight_failed {rel_path="b"; error=Sys_error Native.Io_error}) -> true | _ -> false);
+    check "partial admission" (count ctx "tx_intent.v1" = 0 && receipts ctx = []
+      && List.for_all (fun p -> read root p = "old") files));
+  check "failed admission left orphan private data" (private_count root = 0)
+
+let typed_settlement root =
+  write root "a" binary;
+  session root (fun ctx ->
+    ignore (Result.get_ok (delete_file ctx ~rel_path:"a"));
+    let receipt = List.hd (receipts ctx) in
+    let id = receipt.id in
+    ignore (Store.fork_session ctx.store ~from_session_id:session_id ~new_session_id:"other"
+      ~workspace_root:root ~max_seq:None);
+    let image session_id file = Store.load_preimage ctx.store ~session_id ~id
+      ~path:(Result.get_ok (Rel_path.of_string file)) ~digest:receipt.preimage_digest ~workspace:ctx.ws_handle in
+    check "fork or path acquired foreign recovery bytes" (Option.is_none (image "other" "a")
+      && Option.is_none (image session_id "b"));
+    let refused session_id id =
+      let before = Store.read_journal ctx.store ~session_id in
+      check "invalid undo consumed receipt" (try Store.settle_undo ctx.store ~session_id ~id; false
+        with Failure _ -> before = Store.read_journal ctx.store ~session_id) in
+    refused "other" id;
+    refused session_id (id ^ "0");
+    check "generic journal write bypassed settlement"
+      (try append ctx "edit_undone.v1" (Printf.sprintf {|{"id":"%s"}|} id); false
+       with Invalid_argument _ -> true);
+    ignore (Result.get_ok (undo_last_edit ctx ~rel_path:"a"));
+    refused session_id id;
+    check "settled preimage still available" (Option.is_none (image session_id "a")))
+
+let failed_settlement root =
+  write root "a" binary;
+  session root (fun ctx -> ignore (Result.get_ok (delete_file ctx ~rel_path:"a")));
+  sql root {|CREATE TRIGGER full BEFORE DELETE ON recovery_preimages
+    BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END|};
+  session root (fun ctx ->
+    check "reported success despite failed undo settlement"
+      (try ignore (undo_last_edit ctx ~rel_path:"a"); false with Failure _ -> true);
+    check "partial undo settlement" (read root "a" = binary && count ctx "edit_undone.v1" = 0
+      && Option.is_some (Store.latest_undoable_receipt ctx.store ~session_id)));
+  check "failed settlement released preimage" (private_count root = 1);
+  sql root "DROP TRIGGER full";
+  session root (fun ctx ->
+    reconcile_interrupted_edits ctx;
+    check "undo settlement not recovered" (count ctx "edit_undone.v1" = 1
+      && Store.latest_undoable_receipt ctx.store ~session_id = None);
+    unchanged_on_retry ctx);
+  check "recovered undo did not release preimage" (private_count root = 0)
+
+(* Restrict only a child writer's file size. Force a real SQLite WAL growth
+   failure without consuming all free space on a shared filesystem. *)
+let full_disk root =
+  session root ignore;
+  let bytes = String.make (1024 * 1024) 'x' in
+  write root "large" bytes;
+  let cmd = {|trap '' XFSZ; ulimit -f 512 || exit 1; exec "$@"|} in
+  let pid = Unix.create_process "/bin/sh" [|"sh"; "-c";cmd;"--";Sys.executable_name;"--limited";root|]
+      Unix.stdin Unix.stdout Unix.stderr in
+  check "limited SQLite writer did not refuse" (snd (Unix.waitpid [] pid) = Unix.WEXITED 0);
+  session root (fun ctx ->
+    check "failed storage admitted delete" (entries ctx = [] && read root "large" = bytes));
+  check "partial private write" (private_count root = 0)
+
+let inherited root =
+  interrupt root "after-write-0";
+  session root (fun ctx ->
+    ignore (Store.fork_session ctx.store ~from_session_id:session_id ~new_session_id:"fork"
+      ~workspace_root:root ~max_seq:None);
+    let fork = {ctx with session_id="fork"} in
+    reconcile_interrupted_edits fork;
+    check "fork recovered a parent's transaction"
+      (pending_transactions (Store.read_journal ctx.store ~session_id:"fork") <> [] && read root "a" = "new");
+    reconcile_interrupted_edits ctx;
+    check "original session could not recover" (pending ctx = [] && read root "a" = "old"))
+
+let run () =
+  List.iter fixture [failed_create; ambiguous_create; unproven_old_receipt; modes; undo_retry;
+                     oversized; unsupported; conflict; transaction_mode; rollback_conflict; inherited;
+                     exact_recovery; private_rollback; damaged_undo; failed_admission; typed_settlement;
+                     failed_settlement; full_disk];
+  List.iter (fun fault -> fixture (missing_preimage fault)) damage;
+  List.iter (fun point -> fixture (fun root ->
+    interrupt root (boundary_name point);
+    recover root ~committed:(point = For_testing.After_write 2)))
+    For_testing.[Before_write 0; After_write 0; Before_write 1; After_write 1;
+                 Before_write 2; After_write 2; Before_rollback 1; After_rollback 1;
+                 Before_rollback 0; After_rollback 0];
+  List.iter (fun point -> fixture (fun root ->
+    interrupt root "after-write-1";
+    interrupt root ("recovery:" ^ boundary_name point);
+    recover root ~committed:false))
+    For_testing.[Before_rollback 1; After_rollback 1; Before_rollback 0; After_rollback 0];
+  print_endline "Mutation safety and transaction restart regressions passed"
+
+let () = Eio_main.run @@ fun env ->
+  Store.with_runtime env#domain_mgr @@ fun () ->
+  match Sys.argv with
+  | [|_; "--child"; root; point|] -> child root point
+  | [|_; "--limited"; root|] -> session root (fun ctx ->
+      check "storage exhaustion did not fail closed" (delete_file ctx ~rel_path:"large" = Error (Sys_error Native.Io_error)))
+  | _ -> run ()

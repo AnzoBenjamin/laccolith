@@ -18,12 +18,15 @@ type tool_outcome =
   | Tool_denied of { feedback : string option }
   | Tool_uncertain of string
 
+type stop_reason = Cancelled | Approval_required | Runtime_error
+
 type phase =
   | Idle
   | Streaming_model
   | Executing_tools
   | Waiting_for_approval of { pending : tool_request list }
   | Completed
+  | Stopped of stop_reason
   | Cancelled_uncertain
 
 type run_state = {
@@ -44,6 +47,7 @@ type event =
   | Approval_granted of { call_id : Id.call Id.t }
   | Approval_denied of { call_id : Id.call Id.t; feedback : string option }
   | Cancel_requested
+  | Turn_stopped of stop_reason
 
 type command =
   | Dispatch_model of { turn : int; step : int; note : string }
@@ -58,6 +62,9 @@ let phase_to_string = function
   | Executing_tools -> "executing_tools"
   | Waiting_for_approval _ -> "waiting_for_approval"
   | Completed -> "completed"
+  | Stopped Cancelled -> "cancelled"
+  | Stopped Approval_required -> "approval_required"
+  | Stopped Runtime_error -> "failed"
   | Cancelled_uncertain -> "cancelled_uncertain"
 
 let init ~run_id =
@@ -87,7 +94,62 @@ let maybe_advance_to_model state =
       [] )
   else ({ state with phase = Executing_tools }, [])
 
-let step state event =
+let pending call_id = List.exists (fun r -> Id.equal call_id r.call_id)
+
+module Calls = Set.Make (String)
+
+let valid_batch batch =
+  let rec loop seen = function
+    | [] -> true
+    | r :: rest ->
+        let id = Id.to_string r.call_id in
+        String.trim id <> "" && String.trim r.name <> ""
+        && not (Calls.mem id seen)
+        && loop (Calls.add id seen) rest
+  in
+  batch <> [] && loop Calls.empty batch
+
+(* Reject stale, duplicate and out-of-phase events instead of allowing a
+   late result to reopen a settled turn or bypass a pending approval. *)
+let accepts state = function
+  | User_prompt _ ->
+      (match state.phase with
+      | Idle | Completed | Stopped _ | Cancelled_uncertain -> true
+      | Streaming_model | Waiting_for_approval _ | Executing_tools -> false)
+  | Model_text_completed _ -> state.phase = Streaming_model
+  | Model_tool_batch batch -> state.phase = Streaming_model && valid_batch batch
+  | Tool_completed { call_id; _ } -> pending call_id state.in_flight
+  | Approval_granted { call_id } | Approval_denied { call_id; _ } ->
+      pending call_id state.pending_approvals
+  | (Cancel_requested | Turn_stopped _) as event ->
+      (match state.phase with
+      | Streaming_model | Waiting_for_approval _ | Executing_tools ->
+          event = Cancel_requested || state.in_flight = []
+      | Idle | Completed | Stopped _ | Cancelled_uncertain -> false)
+
+let cancel state =
+  let uncertain_cmds =
+    List.map
+      (fun r ->
+        Record_uncertain
+          { call_id = r.call_id; reason = "cancelled_while_in_flight" })
+      state.in_flight
+  in
+  let uncertain_settled =
+    List.map
+      (fun r -> (r.call_id, Tool_uncertain "cancelled_while_in_flight"))
+      state.in_flight
+  in
+  ( {
+      state with
+      phase = Cancelled_uncertain;
+      in_flight = [];
+      pending_approvals = [];
+      settled_results = uncertain_settled @ state.settled_results;
+    },
+    uncertain_cmds )
+
+let advance state event =
   match event with
   | User_prompt text ->
       let turn = state.turn_index + 1 in
@@ -132,8 +194,14 @@ let step state event =
         List.filter (fun r -> not (Id.equal r.call_id call_id)) state.in_flight
       in
       let settled = (call_id, outcome) :: state.settled_results in
-      maybe_advance_to_model
+      let updated =
         { state with in_flight = remaining; settled_results = settled }
+      in
+      (match outcome with
+      | Tool_uncertain reason ->
+          let stopped, commands = cancel updated in
+          (stopped, Record_uncertain { call_id; reason } :: commands)
+      | Tool_ok _ | Tool_error _ | Tool_denied _ -> maybe_advance_to_model updated)
   | Approval_granted { call_id } -> (
       let matched, rest =
         List.partition
@@ -165,24 +233,29 @@ let step state event =
       in
       maybe_advance_to_model
         { state with pending_approvals = rest; settled_results = settled }
-  | Cancel_requested ->
-      let uncertain_cmds =
-        List.map
-          (fun r ->
-            Record_uncertain
-              { call_id = r.call_id; reason = "cancelled_while_in_flight" })
-          state.in_flight
-      in
-      let uncertain_settled =
-        List.map
-          (fun r -> (r.call_id, Tool_uncertain "cancelled_while_in_flight"))
-          state.in_flight
-      in
-      ( {
-          state with
-          phase = Cancelled_uncertain;
-          in_flight = [];
-          pending_approvals = [];
-          settled_results = uncertain_settled @ state.settled_results;
-        },
-        uncertain_cmds )
+  | Cancel_requested -> cancel state
+  | Turn_stopped reason ->
+      ({state with phase=Stopped reason; pending_approvals=[]}, [])
+
+let step state event =
+  if accepts state event then advance state event else (state, [])
+
+let attempt_id state =
+  Id.attempt
+    (Printf.sprintf "%s/%d/%d" (Id.to_string state.run_id) state.turn_index
+       state.step_index)
+
+let step_for_attempt ~attempt_id:expected state event =
+  if Id.equal expected (attempt_id state) then step state event else (state, [])
+
+let replay ~run_id events =
+  let rec loop state index = function
+    | [] -> Ok state
+    | event :: rest ->
+        if accepts state event then
+          let next, _ = advance state event in
+          loop next (index + 1) rest
+        else Error (Printf.sprintf "invalid event %d in %s" index
+                      (phase_to_string state.phase))
+  in
+  loop (init ~run_id) 0 events

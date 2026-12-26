@@ -122,12 +122,12 @@ WSL2). Every core safety, recovery, and BYOK economic invariant is proven here.
 five `laccolith-sys` probes pass with cancellation and fault cases.
 
 **Current status (2026-12-26):** fresh local Linux dev/release and GitHub Ubuntu
-dev/release pass. GitHub macOS 15 built and linked the native binary, but its
-fixtures exposed `waitpid(EINTR)`, unqualified Seatbelt behavior and PTY drain
-issues. Fixes now pass Linux locally and await the final macOS rerun. The
-source tree is locked to SHA-256 evidence by the validation script; the
-platform package and loader checks are recorded in CI artifacts. M1.0 remains
-open until macOS fixtures pass.
+dev/release pass. GitHub macOS 15 compiled and linked the native binary. Its
+fixture failures identified `waitpid(EINTR)`, unqualified Seatbelt behavior and
+PTY drain issues; commit `221f75d` fixes these locally. A replacement macOS
+matrix is queued in run 52012141533. The source-tree SHA-256 and package/linker
+checks are recorded in validation artifacts. M1.0 remains open pending macOS
+fixture results.
 
 ### Phase 1 — Pure core, state machine & evidence reducer
 

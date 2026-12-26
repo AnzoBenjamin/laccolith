@@ -26,9 +26,9 @@ expect_status 2 provider add ambiguous --base-url http://localhost:8080/v1 --bas
 test -z "$(run provider list)"
 run init --provider ollama >/dev/null
 test "$(run provider list)" = ollama
-run doctor provider ollama | grep -q 'Local configuration ready'
-run doctor | grep -q 'workspace trust: not granted (tools and project instructions withheld)'
-run provider capabilities ollama | grep -q 'requires_auth=false'
+run doctor provider ollama | grep 'Local configuration ready' >/dev/null
+run doctor | grep 'workspace trust: not granted (tools and project instructions withheld)' >/dev/null
+run provider capabilities ollama | grep 'requires_auth=false' >/dev/null
 expect_status 2 provider remove
 expect_status 2 provider remove missing
 expect_status 2 provider remove --bad-flag
@@ -50,7 +50,7 @@ expect_status 2 provider add custom --base-url http://localhost:8080/v1
 test -z "$(run provider list)"
 run init --provider ollama --output .laccolith-user.toml >/dev/null
 test -z "$(env -i PATH="$PATH" XDG_CONFIG_HOME=. "$cli" provider list)"
-run verify --json true | grep -q '"achieved_level":"observed"'
+run verify --json true | grep '"achieved_level":"observed"' >/dev/null
 expect_status 4 verify --json nonexistent_laccolith_engine
 grep -q '"status":"unavailable"' out
 receipt=$(run verify --json true | sed -n 's/.*"receipt_id":"\([^"]*\)".*/\1/p')

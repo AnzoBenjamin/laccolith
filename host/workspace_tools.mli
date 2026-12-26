@@ -46,6 +46,21 @@ type cmd_result = {
 val read_file :
   host_ctx -> rel_path:string -> max_bytes:int -> (read_result, tool_error) result
 
+val create_file :
+  host_ctx ->
+  rel_path:string ->
+  content:string ->
+  (edit_result, tool_error) result
+
+val delete_file :
+  host_ctx -> rel_path:string -> (Content_digest.t, tool_error) result
+
+val move_file :
+  host_ctx ->
+  src_rel:string ->
+  dst_rel:string ->
+  (Content_digest.t, tool_error) result
+
 val edit_file :
   host_ctx ->
   lease:Capability.edit_lease ->

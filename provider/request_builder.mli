@@ -14,6 +14,14 @@ type resolved_route = {
 val json_escape : string -> string
 
 val resolve_default_route : unit -> resolved_route
+
+val route_of_user_config :
+  name:string ->
+  dialect:string ->
+  base_url:string ->
+  model:string ->
+  credential_ref:string ->
+  resolved_route
 val redacted_summary : resolved_route -> string
 val extract_model_ids : string -> string list
 val fetch_models : resolved_route -> (string list, string) result

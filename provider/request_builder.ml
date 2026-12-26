@@ -30,6 +30,41 @@ let strip_trailing_slash s =
   let len = String.length s in
   if len > 0 && s.[len - 1] = '/' then String.sub s 0 (len - 1) else s
 
+let route_of_user_config ~name ~dialect ~base_url ~model ~credential_ref =
+  let dialect_t, path_suffix =
+    match String.lowercase_ascii (String.trim dialect) with
+    | "openai_chat_completions" | "openai-compatible" ->
+        (Providers.Openai_chat_completions, "/chat/completions")
+    | "anthropic_messages" | "anthropic" ->
+        (Providers.Anthropic_messages, "/messages")
+    | _ -> (Providers.Openai_responses, "/responses")
+  in
+  let clean_base = strip_trailing_slash (String.trim base_url) in
+  let api_key =
+    let ref_s = String.trim credential_ref in
+    if String.length ref_s > 4 && String.sub ref_s 0 4 = "env:" then
+      let env_name = String.sub ref_s 4 (String.length ref_s - 4) in
+      match Sys.getenv_opt env_name with
+      | Some v when String.trim v <> "" -> Some (String.trim v)
+      | _ -> None
+    else None
+  in
+  let eff_model =
+    match Sys.getenv_opt "LACCOLITH_MODEL" with
+    | Some m when String.trim m <> "" -> String.trim m
+    | _ -> model
+  in
+  {
+    name;
+    dialect = dialect_t;
+    base_url = clean_base;
+    url = clean_base ^ path_suffix;
+    model = eff_model;
+    credential_source = credential_ref;
+    api_key;
+    store_remote = false;
+  }
+
 let resolve_default_route () =
   match Sys.getenv_opt "COMMANDCODE_API_KEY" with
   | Some key when String.trim key <> "" ->
@@ -212,7 +247,7 @@ let build_openai_responses_body ~model ~store_remote ~compiled =
     input_json
 
 let builtin_tools_json =
-  {|[{"type":"function","function":{"name":"read_file","description":"Read a workspace file via openat/O_NOFOLLOW","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"edit_file","description":"Apply an exact search/replace edit to a workspace file","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}}},{"type":"function","function":{"name":"glob","description":"List workspace files respecting .gitignore","parameters":{"type":"object","properties":{"pattern":{"type":"string"}}}}},{"type":"function","function":{"name":"grep","description":"Search workspace files for a substring","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},{"type":"function","function":{"name":"outline","description":"Extract structural symbols from a workspace file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"run_command","description":"Run a bounded command in the workspace","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]|}
+  {|[{"type":"function","function":{"name":"read_file","description":"Read a workspace file via openat/O_NOFOLLOW","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"list_dir","description":"List entries in a workspace directory","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"edit_file","description":"Apply an exact search/replace edit to a workspace file","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}}},{"type":"function","function":{"name":"create_file","description":"Create or write a new workspace file atomically","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"delete_file","description":"Delete a workspace file (archiving its preimage in CAS)","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"move_file","description":"Move/rename a workspace file atomically","parameters":{"type":"object","properties":{"src":{"type":"string"},"dst":{"type":"string"}},"required":["src","dst"]}}},{"type":"function","function":{"name":"glob","description":"List workspace files respecting .gitignore","parameters":{"type":"object","properties":{"pattern":{"type":"string"}}}}},{"type":"function","function":{"name":"grep","description":"Search workspace files for a substring","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},{"type":"function","function":{"name":"outline","description":"Extract structural symbols from a workspace file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"run_command","description":"Run a bounded command in the workspace","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]|}
 
 let build_openai_chat_body ?(include_tools = false) ~model ~compiled () =
   let msgs = ref [ Printf.sprintf {|{"role":"system","content":"%s"}|} (json_escape compiled.prefix_text) ] in

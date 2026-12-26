@@ -17,6 +17,13 @@ type edit_receipt = {
   created_at : string;
 }
 
+type session_summary = {
+  session_id : string;
+  workspace_root : string;
+  created_at : string;
+  status : string;
+}
+
 let is_token_char = function
   | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '_' | '.' -> true
   | _ -> false
@@ -252,6 +259,37 @@ let create_session store ~session_id ~workspace_root =
       "INSERT OR IGNORE INTO sessions (id, workspace_root, created_at, status) VALUES (?, ?, ?, ?)"
     ~params:[| session_id; workspace_root; now_iso (); "active" |]
 
+let list_sessions store =
+  let rows =
+    send_query store
+      ~sql:
+        "SELECT id, workspace_root, created_at, status FROM sessions ORDER BY rowid DESC LIMIT 30"
+      ~params:[||]
+  in
+  List.filter_map
+    (fun r ->
+      if Array.length r >= 4 then
+        Some
+          {
+            session_id = r.(0);
+            workspace_root = r.(1);
+            created_at = r.(2);
+            status = r.(3);
+          }
+      else None)
+    rows
+
+let latest_session_id store ~workspace_root =
+  let rows =
+    send_query store
+      ~sql:
+        "SELECT id FROM sessions WHERE workspace_root = ? ORDER BY rowid DESC LIMIT 1"
+      ~params:[| workspace_root |]
+  in
+  match rows with
+  | [ r ] when Array.length r >= 1 -> Some r.(0)
+  | _ -> None
+
 let append_event store ~session_id ~kind ~payload =
   let safe_payload = redact_secrets payload in
   send_exec store
@@ -277,6 +315,47 @@ let read_journal store ~session_id =
             payload = r.(3);
             created_at = r.(4);
           }
+      else None)
+    rows
+
+let fork_session store ~from_session_id ~new_session_id ~workspace_root
+    ~max_seq =
+  create_session store ~session_id:new_session_id ~workspace_root;
+  let entries = read_journal store ~session_id:from_session_id in
+  let kept =
+    match max_seq with
+    | None -> entries
+    | Some limit -> List.filter (fun e -> e.seq <= limit) entries
+  in
+  List.iter
+    (fun e ->
+      append_event store ~session_id:new_session_id ~kind:e.kind
+        ~payload:e.payload)
+    kept;
+  List.length kept
+
+let list_edit_receipts store ~session_id =
+  let rows =
+    send_query store
+      ~sql:
+        "SELECT id, session_id, rel_path, preimage_digest, postimage_digest, created_at FROM edit_receipts WHERE session_id = ? ORDER BY rowid DESC LIMIT 50"
+      ~params:[| session_id |]
+  in
+  List.filter_map
+    (fun r ->
+      if Array.length r >= 6 then
+        match (Content_digest.of_hex r.(3), Content_digest.of_hex r.(4)) with
+        | Ok preimage_digest, Ok postimage_digest ->
+            Some
+              {
+                id = r.(0);
+                session_id = r.(1);
+                rel_path = r.(2);
+                preimage_digest;
+                postimage_digest;
+                created_at = r.(5);
+              }
+        | _ -> None
       else None)
     rows
 

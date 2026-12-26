@@ -50,6 +50,9 @@ type pending_action =
   | Action_open_models
   | Action_undo
   | Action_verify
+  | Action_rewind
+  | Action_fork
+  | Action_shell_escape of string
 
 type approval_decision =
   | Decision_allow
@@ -62,6 +65,7 @@ type model = {
   glyph_tier : Glyphs.tier;
   theme_mode : Theme.mode;
   workspace_label : string;
+  session_label : string;
   model_label : string;
   mutation_mode : string;
   ctx_used_k : int;
@@ -70,6 +74,9 @@ type model = {
   cost_usd : float;
   drawer_open : bool;
   active_tab : inspector_tab;
+  timeline_lines : string list;
+  changes_lines : string list;
+  workspace_lines : string list;
   palette_open : bool;
   palette_query : string;
   models_picker_open : bool;
@@ -116,6 +123,7 @@ let create ~cols ~rows ~workspace_label ~model_label =
     glyph_tier = Unicode;
     theme_mode = Obsidian;
     workspace_label;
+    session_label = "live";
     model_label;
     mutation_mode = "direct-guarded";
     ctx_used_k = 12;
@@ -124,6 +132,9 @@ let create ~cols ~rows ~workspace_label ~model_label =
     cost_usd = 0.01;
     drawer_open = cols >= 140;
     active_tab = Tab_timeline;
+    timeline_lines = [];
+    changes_lines = [];
+    workspace_lines = [];
     palette_open = false;
     palette_query = "";
     models_picker_open = false;
@@ -329,6 +340,22 @@ let execute_slash_command m cmd =
         pending_action = Some Action_verify;
         status_flash = Some "Running /verify...";
       }
+  | "/rewind" ->
+      {
+        m with
+        palette_open = false;
+        palette_query = "";
+        pending_action = Some Action_rewind;
+        status_flash = Some "Rewinding last turn...";
+      }
+  | "/fork" ->
+      {
+        m with
+        palette_open = false;
+        palette_query = "";
+        pending_action = Some Action_fork;
+        status_flash = Some "Forking session from current checkpoint...";
+      }
   | other ->
       {
         m with
@@ -505,6 +532,20 @@ let handle_event m (ev : Input_parser.event) =
               execute_slash_command { m with composer = "" } "/undo"
             else if trimmed = "/verify" then
               execute_slash_command { m with composer = "" } "/verify"
+            else if trimmed = "/rewind" then
+              execute_slash_command { m with composer = "" } "/rewind"
+            else if trimmed = "/fork" then
+              execute_slash_command { m with composer = "" } "/fork"
+            else if String.length trimmed > 1 && trimmed.[0] = '!' then
+              let cmd =
+                String.trim (String.sub trimmed 1 (String.length trimmed - 1))
+              in
+              {
+                m with
+                composer = "";
+                pending_action = Some (Action_shell_escape cmd);
+                status_flash = Some ("Running !" ^ cmd);
+              }
             else if
               String.length trimmed > 7 && String.sub trimmed 0 7 = "/model "
             then
@@ -716,7 +757,30 @@ let render m =
          (tab_s Tab_timeline "Timeline")
          (tab_s Tab_changes "Changes")
          (tab_s Tab_evidence "Evidence")
-         (tab_s Tab_workspace "Workspace")));
+         (tab_s Tab_workspace "Workspace"));
+    let tab_body =
+      match m.active_tab with
+      | Tab_timeline ->
+          if m.timeline_lines = [] then [ "(no journal events yet)" ]
+          else m.timeline_lines
+      | Tab_changes ->
+          if m.changes_lines = [] then [ "(no file edit receipts in this session)" ]
+          else m.changes_lines
+      | Tab_evidence -> (
+          match m.evidence with
+          | Some ev -> [ ev.label; ev.receipt_detail ]
+          | None -> [ "(unverified — run /verify to produce a receipt)" ])
+      | Tab_workspace ->
+          if m.workspace_lines = [] then
+            [
+              Printf.sprintf "workspace=%s session=%s mode=%s" m.workspace_label
+                m.session_label m.mutation_mode;
+            ]
+          else m.workspace_lines
+    in
+    List.iter
+      (fun l -> push (Printf.sprintf "  %s│%s %s%s%s" p.border p.reset p.muted l p.reset))
+      tab_body);
 
   (* Interactive /models Picker Overlay *)
   if m.models_picker_open then (

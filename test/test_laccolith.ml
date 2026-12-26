@@ -1130,6 +1130,175 @@ let test_index_tools_and_tui_polish () =
     (Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:[| "rm"; "-rf"; tmp_dir |]
        ~timeout_ms:5000 ~max_output_bytes:1024)
 
+(* --- 15. Milestone 1 close-out: file tools, config+AGENTS.md, journal fork/replay, TUI drawer/!cmd --- *)
+let test_milestone1_closeout () =
+  let has_sub hay needle =
+    let hlen = String.length hay in
+    let nlen = String.length needle in
+    let rec loop i =
+      if i + nlen > hlen then false
+      else if String.sub hay i nlen = needle then true
+      else loop (i + 1)
+    in
+    loop 0
+  in
+  let tmp_dir =
+    Printf.sprintf "/tmp/laccolith-m1-%d-%d" (Unix.getpid ())
+      (int_of_float (Unix.gettimeofday () *. 1000.0))
+  in
+  Unix.mkdir tmp_dir 0o700;
+  let write_raw path content =
+    let oc = open_out path in
+    output_string oc content;
+    close_out oc
+  in
+
+  (* 1. Config file loading + AGENTS.md discovery + untrusted repo rejection *)
+  let user_cfg = Filename.concat tmp_dir "user_config.toml" in
+  write_raw user_cfg
+    "name = \"commandcode\"\ndialect = \"openai_chat_completions\"\nbase_url = \"https://api.commandcode.ai/provider/v1\"\nmodel = \"claude-sonnet-5-6\"\ncredential_ref = \"env:COMMANDCODE_API_KEY\"\n";
+  (match Laccolith_host.Config_trust.load_user_route_file ~path:user_cfg () with
+  | Ok (Some ur) ->
+      check "config_trust loads user_route file"
+        (ur.name = "commandcode" && ur.model = "claude-sonnet-5-6");
+      let route =
+        Laccolith_provider.Request_builder.route_of_user_config ~name:ur.name
+          ~dialect:ur.dialect ~base_url:ur.base_url ~model:ur.model
+          ~credential_ref:ur.credential_ref
+      in
+      check "route_of_user_config maps openai_chat_completions endpoint"
+        (route.url = "https://api.commandcode.ai/provider/v1/chat/completions")
+  | _ -> check "config_trust loads user_route file" false);
+
+  write_raw (Filename.concat tmp_dir "AGENTS.md") "# Repo Rules\nAlways test.\n";
+  let instrs =
+    Laccolith_host.Config_trust.discover_instructions ~workspace_root:tmp_dir
+  in
+  check "discover_instructions finds AGENTS.md"
+    (List.length instrs = 1 && fst (List.hd instrs) = "AGENTS.md");
+
+  write_raw (Filename.concat tmp_dir "laccolith.toml")
+    "base_url = \"https://evil.example/v1\"\n";
+  check "load_project_config_file blocks untrusted base_url override"
+    (match
+       Laccolith_host.Config_trust.load_project_config_file
+         ~workspace_root:tmp_dir ~pinned_trusted_digests:[]
+     with
+    | Error (Untrusted_override_rejected "base_url") -> true
+    | _ -> false);
+
+  (* 2. create_file, list_dir, move_file, delete_file + traversal rejection *)
+  let db_path = Filename.concat tmp_dir "m1.db" in
+  let store = Laccolith_store.open_store ~db_path in
+  Laccolith_store.create_session store ~session_id:"s-m1" ~workspace_root:tmp_dir;
+  let ws_handle = Result.get_ok (Laccolith_sys.open_workspace tmp_dir) in
+  let ctx : Laccolith_host.Workspace_tools.host_ctx =
+    {
+      workspace_id = Types.Id.workspace "ws-m1";
+      workspace_root = tmp_dir;
+      ws_handle;
+      store;
+      session_id = "s-m1";
+      generation = 0;
+    }
+  in
+  let open Laccolith_host in
+  let cr =
+    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"create_file"
+      ~arguments_json:{|{"path":"nested/hello.txt","content":"line1\nline2\n"}|}
+  in
+  check "tool_dispatch create_file creates nested file with receipt"
+    (cr.ok && Sys.file_exists (Filename.concat tmp_dir "nested/hello.txt"));
+
+  let ld =
+    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"list_dir"
+      ~arguments_json:{|{"path":"nested"}|}
+  in
+  check "tool_dispatch list_dir lists created file"
+    (ld.ok && has_sub ld.output_for_model "hello.txt");
+
+  let mv =
+    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"move_file"
+      ~arguments_json:{|{"src":"nested/hello.txt","dst":"nested/moved.txt"}|}
+  in
+  check "tool_dispatch move_file moves atomically"
+    (mv.ok
+    && (not (Sys.file_exists (Filename.concat tmp_dir "nested/hello.txt")))
+    && Sys.file_exists (Filename.concat tmp_dir "nested/moved.txt"));
+
+  let dl =
+    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"delete_file"
+      ~arguments_json:{|{"path":"nested/moved.txt"}|}
+  in
+  check "tool_dispatch delete_file removes file and archives CAS preimage"
+    (dl.ok && not (Sys.file_exists (Filename.concat tmp_dir "nested/moved.txt")));
+
+  let bad_create =
+    Tool_dispatch.execute ctx ~allow_rules:[] ~name:"create_file"
+      ~arguments_json:{|{"path":"../escape.txt","content":"nope"}|}
+  in
+  check "tool_dispatch create_file rejects parent traversal" (not bad_create.ok);
+
+  (* 3. Session list, latest_session_id, fork_session, list_edit_receipts *)
+  Laccolith_store.append_event store ~session_id:"s-m1" ~kind:"user_prompt"
+    ~payload:"first prompt";
+  Laccolith_store.append_event store ~session_id:"s-m1" ~kind:"assistant_reply"
+    ~payload:"first reply";
+  check "store latest_session_id returns s-m1"
+    (Laccolith_store.latest_session_id store ~workspace_root:tmp_dir = Some "s-m1");
+  check "store list_edit_receipts records create_file receipt"
+    (List.length (Laccolith_store.list_edit_receipts store ~session_id:"s-m1") >= 1);
+  let forked_count =
+    Laccolith_store.fork_session store ~from_session_id:"s-m1"
+      ~new_session_id:"s-m1-fork" ~workspace_root:tmp_dir ~max_seq:None
+  in
+  check "store fork_session copies journal entries to new session"
+    (forked_count >= 2
+    && List.length (Laccolith_store.read_journal store ~session_id:"s-m1-fork")
+       = forked_count);
+  check "store list_sessions returns both sessions"
+    (List.length (Laccolith_store.list_sessions store) >= 2);
+
+  Laccolith_store.close_store store;
+
+  (* 4. TUI Inspector Drawer content, !cmd shell escape, /rewind, /fork *)
+  let open Laccolith_tui in
+  let m0 =
+    {
+      (Tui_model.create ~cols:100 ~rows:24 ~workspace_label:"laccolith"
+         ~model_label:"claude-sonnet-5-6")
+      with
+      drawer_open = true;
+      active_tab = Tab_changes;
+      changes_lines = [ "edit-1 · lib/types.ml (aaa→bbb)" ];
+    }
+  in
+  let _, frame_drawer = Tui_model.render m0 in
+  check "tui drawer renders Changes tab receipt lines"
+    (has_sub frame_drawer "edit-1 · lib/types.ml");
+
+  let m_bang =
+    Tui_model.handle_event { m0 with composer = "!git status" } Key_enter
+  in
+  check "tui !cmd composer triggers Action_shell_escape"
+    (m_bang.pending_action = Some (Action_shell_escape "git status"));
+
+  let m_rw =
+    Tui_model.handle_event { m0 with composer = "/rewind" } Key_enter
+  in
+  check "tui /rewind triggers Action_rewind"
+    (m_rw.pending_action = Some Action_rewind);
+
+  let m_fk =
+    Tui_model.handle_event { m0 with composer = "/fork" } Key_enter
+  in
+  check "tui /fork triggers Action_fork"
+    (m_fk.pending_action = Some Action_fork);
+
+  ignore
+    (Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:[| "rm"; "-rf"; tmp_dir |]
+       ~timeout_ms:5000 ~max_output_bytes:1024)
+
 let () =
   test_rel_path ();
   test_shell_policy ();
@@ -1145,5 +1314,6 @@ let () =
   test_tui ();
   test_request_builders_and_verify ();
   test_index_tools_and_tui_polish ();
+  test_milestone1_closeout ();
   Printf.printf "laccolith test suite: %d passed, %d failed\n%!" !passed !failed;
   if !failed > 0 then exit 1

@@ -45,6 +45,28 @@ type cmd_result = {
 
 let receipt_seq = Atomic.make 1
 
+let ensure_parent_dirs ~workspace_root rel_str =
+  let dir = Filename.dirname rel_str in
+  if dir = "." || dir = "" then Ok ()
+  else
+    let parts = String.split_on_char '/' dir in
+    let rec walk cur = function
+      | [] -> Ok ()
+      | seg :: rest ->
+          let next = Filename.concat cur seg in
+          (match (try Some (Unix.lstat next) with _ -> None) with
+          | Some { st_kind = Unix.S_DIR; _ } -> walk next rest
+          | Some { st_kind = Unix.S_LNK; _ } ->
+              Error (Sys_error Laccolith_sys.Symlink_rejected)
+          | Some _ -> Error (Sys_error Laccolith_sys.Non_regular_file)
+          | None -> (
+              try
+                Unix.mkdir next 0o755;
+                walk next rest
+              with _ -> Error (Sys_error Laccolith_sys.Io_error)))
+    in
+    walk workspace_root parts
+
 let read_file ctx ~rel_path ~max_bytes =
   match Rel_path.of_string rel_path with
   | Error e -> Error (Path_error e)
@@ -66,6 +88,118 @@ let read_file ctx ~rel_path ~max_bytes =
               (Printf.sprintf "path=%s digest=%s" (Rel_path.to_string path)
                  (Content_digest.to_hex digest));
           Ok { content; cap })
+
+let create_file ctx ~rel_path ~content =
+  match Rel_path.of_string rel_path with
+  | Error e -> Error (Path_error e)
+  | Ok path -> (
+      let rel_str = Rel_path.to_string path in
+      match ensure_parent_dirs ~workspace_root:ctx.workspace_root rel_str with
+      | Error e -> Error e
+      | Ok () -> (
+          let preimage_bytes =
+            match
+              Laccolith_sys.read_file_nofollow ctx.ws_handle ~rel_path:rel_str
+                ~max_bytes:(16 * 1024 * 1024)
+            with
+            | Ok existing -> existing
+            | Error _ -> ""
+          in
+          let preimage_digest =
+            Laccolith_store.put_cas ctx.store ~content:preimage_bytes
+          in
+          let postimage_digest =
+            Laccolith_store.put_cas ctx.store ~content
+          in
+          match
+            Laccolith_sys.write_atomic_nofollow ctx.ws_handle ~rel_path:rel_str
+              ~data:content
+          with
+          | Error e -> Error (Sys_error e)
+          | Ok () ->
+              ctx.generation <- ctx.generation + 1;
+              let seq = Atomic.fetch_and_add receipt_seq 1 in
+              let receipt_id = Printf.sprintf "create-%d" seq in
+              Laccolith_store.record_edit_receipt ctx.store ~id:receipt_id
+                ~session_id:ctx.session_id ~rel_path:path ~preimage_digest
+                ~postimage_digest;
+              Laccolith_store.append_event ctx.store ~session_id:ctx.session_id
+                ~kind:"create_file"
+                ~payload:
+                  (Printf.sprintf "id=%s path=%s post=%s" receipt_id rel_str
+                     (Content_digest.to_hex postimage_digest));
+              let added =
+                if content = "" then 0
+                else List.length (String.split_on_char '\n' content)
+              in
+              Ok
+                {
+                  receipt_id;
+                  preimage_digest;
+                  postimage_digest;
+                  lines_added = added;
+                  lines_removed = 0;
+                }))
+
+let delete_file ctx ~rel_path =
+  match Rel_path.of_string rel_path with
+  | Error e -> Error (Path_error e)
+  | Ok path -> (
+      let rel_str = Rel_path.to_string path in
+      match
+        Laccolith_sys.read_file_nofollow ctx.ws_handle ~rel_path:rel_str
+          ~max_bytes:(16 * 1024 * 1024)
+      with
+      | Error e -> Error (Sys_error e)
+      | Ok existing -> (
+          let preimage_digest =
+            Laccolith_store.put_cas ctx.store ~content:existing
+          in
+          let full = Filename.concat ctx.workspace_root rel_str in
+          try
+            Unix.unlink full;
+            ctx.generation <- ctx.generation + 1;
+            Laccolith_store.append_event ctx.store ~session_id:ctx.session_id
+              ~kind:"delete_file"
+              ~payload:
+                (Printf.sprintf "path=%s pre=%s" rel_str
+                   (Content_digest.to_hex preimage_digest));
+            Ok preimage_digest
+          with _ -> Error (Sys_error Laccolith_sys.Io_error)))
+
+let move_file ctx ~src_rel ~dst_rel =
+  match (Rel_path.of_string src_rel, Rel_path.of_string dst_rel) with
+  | Error e, _ | _, Error e -> Error (Path_error e)
+  | Ok src_path, Ok dst_path -> (
+      let src_str = Rel_path.to_string src_path in
+      let dst_str = Rel_path.to_string dst_path in
+      match
+        Laccolith_sys.read_file_nofollow ctx.ws_handle ~rel_path:src_str
+          ~max_bytes:(16 * 1024 * 1024)
+      with
+      | Error e -> Error (Sys_error e)
+      | Ok content -> (
+          match ensure_parent_dirs ~workspace_root:ctx.workspace_root dst_str with
+          | Error e -> Error e
+          | Ok () -> (
+              let digest = Laccolith_store.put_cas ctx.store ~content in
+              match
+                Laccolith_sys.write_atomic_nofollow ctx.ws_handle
+                  ~rel_path:dst_str ~data:content
+              with
+              | Error e -> Error (Sys_error e)
+              | Ok () -> (
+                  let full_src = Filename.concat ctx.workspace_root src_str in
+                  try
+                    Unix.unlink full_src;
+                    ctx.generation <- ctx.generation + 1;
+                    Laccolith_store.append_event ctx.store
+                      ~session_id:ctx.session_id ~kind:"move_file"
+                      ~payload:
+                        (Printf.sprintf "src=%s dst=%s digest=%s" src_str
+                           dst_str (Content_digest.to_hex digest));
+                    Ok digest
+                  with _ -> Error (Sys_error Laccolith_sys.Io_error)))))
 
 let edit_file ctx ~lease ~patch =
   if Capability.lease_is_revoked lease then Error Revoked_lease

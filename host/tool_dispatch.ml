@@ -16,8 +16,8 @@ type dispatch_outcome = {
 }
 
 let classify_risk = function
-  | "read_file" | "glob" | "grep" | "outline" -> Read_only
-  | "edit_file" -> Write_workspace
+  | "read_file" | "list_dir" | "glob" | "grep" | "outline" -> Read_only
+  | "edit_file" | "create_file" | "delete_file" | "move_file" -> Write_workspace
   | "run_command" -> Process_exec
   | _ -> Process_exec
 
@@ -107,6 +107,22 @@ let preview_for_approval ~name ~arguments_json =
         |> List.map (fun l -> "+ " ^ truncate_str 68 l)
       in
       ("edit_file · " ^ path, old_lines @ new_lines)
+  | "create_file" ->
+      let path = Option.value ~default:"<unknown>" (extract_json_string "path" arguments_json) in
+      let content = Option.value ~default:"" (extract_json_string "content" arguments_json) in
+      let lines =
+        String.split_on_char '\n' content
+        |> List.filteri (fun i _ -> i < 4)
+        |> List.map (fun l -> "+ " ^ truncate_str 68 l)
+      in
+      ("create_file · " ^ path, lines)
+  | "delete_file" ->
+      let path = Option.value ~default:"<unknown>" (extract_json_string "path" arguments_json) in
+      ("delete_file · " ^ path, [ "- delete " ^ path ^ " (preimage saved in CAS)" ])
+  | "move_file" ->
+      let src = Option.value ~default:"<unknown>" (extract_json_string "src" arguments_json) in
+      let dst = Option.value ~default:"<unknown>" (extract_json_string "dst" arguments_json) in
+      ("move_file · " ^ src ^ " → " ^ dst, [ "- " ^ src; "+ " ^ dst ])
   | "run_command" ->
       let cmd = Option.value ~default:"" (extract_json_string "command" arguments_json) in
       let policy_note =
@@ -171,6 +187,133 @@ let execute ?(explicitly_approved = false) (ctx : Workspace_tools.host_ctx)
             output_for_model = bounded;
             card_kind = `Read;
             target_rel_path = Some path;
+          })
+  | "list_dir" -> (
+      let rel = Option.value ~default:"" (extract_json_string "path" arguments_json) in
+      let check_path =
+        if rel = "" || rel = "." then Ok ""
+        else
+          match Rel_path.of_string rel with
+          | Ok p -> Ok (Rel_path.to_string p)
+          | Error e -> Error (Rel_path.error_to_string e)
+      in
+      match check_path with
+      | Error msg ->
+          {
+            ok = false;
+            summary = Printf.sprintf "list_dir %s (error)" rel;
+            detail = "  " ^ msg;
+            output_for_model = "Error listing directory: " ^ msg;
+            card_kind = `Search;
+            target_rel_path = None;
+          }
+      | Ok clean_rel ->
+          let dir =
+            if clean_rel = "" then ctx.workspace_root
+            else Filename.concat ctx.workspace_root clean_rel
+          in
+          let entries =
+            try
+              let arr = Sys.readdir dir in
+              Array.sort String.compare arr;
+              Array.to_list arr
+              |> List.filter (fun n -> n <> ".git" && n <> "_build")
+              |> List.map (fun n ->
+                     let full = Filename.concat dir n in
+                     match (try Some (Unix.lstat full) with _ -> None) with
+                     | Some { st_kind = Unix.S_DIR; _ } -> n ^ "/"
+                     | _ -> n)
+            with _ -> []
+          in
+          let label = if clean_rel = "" then "." else clean_rel in
+          {
+            ok = true;
+            summary =
+              Printf.sprintf "list_dir %s (%d entries)" label
+                (List.length entries);
+            detail = "  root=" ^ dir;
+            output_for_model =
+              if entries = [] then "(empty directory)"
+              else String.concat "\n" entries;
+            card_kind = `Search;
+            target_rel_path = None;
+          })
+  | "create_file" -> (
+      let path = Option.value ~default:"" (extract_json_string "path" arguments_json) in
+      let content = Option.value ~default:"" (extract_json_string "content" arguments_json) in
+      match Workspace_tools.create_file ctx ~rel_path:path ~content with
+      | Error e ->
+          let msg = tool_error_to_string e in
+          {
+            ok = false;
+            summary = Printf.sprintf "create %s (failed)" path;
+            detail = "  " ^ msg;
+            output_for_model = "create_file failed: " ^ msg;
+            card_kind = `Edit;
+            target_rel_path = Some path;
+          }
+      | Ok er ->
+          let post_hex = String.sub (Content_digest.to_hex er.postimage_digest) 0 10 in
+          {
+            ok = true;
+            summary =
+              Printf.sprintf "create %s (+%d lines · receipt %s)" path
+                er.lines_added er.receipt_id;
+            detail = Printf.sprintf "  post=%s · /undo ready" post_hex;
+            output_for_model =
+              Printf.sprintf "Created %s (%d lines, receipt %s, digest %s)."
+                path er.lines_added er.receipt_id post_hex;
+            card_kind = `Edit;
+            target_rel_path = Some path;
+          })
+  | "delete_file" -> (
+      let path = Option.value ~default:"" (extract_json_string "path" arguments_json) in
+      match Workspace_tools.delete_file ctx ~rel_path:path with
+      | Error e ->
+          let msg = tool_error_to_string e in
+          {
+            ok = false;
+            summary = Printf.sprintf "delete %s (failed)" path;
+            detail = "  " ^ msg;
+            output_for_model = "delete_file failed: " ^ msg;
+            card_kind = `Edit;
+            target_rel_path = Some path;
+          }
+      | Ok pre ->
+          let pre_hex = String.sub (Content_digest.to_hex pre) 0 10 in
+          {
+            ok = true;
+            summary = Printf.sprintf "delete %s (cas %s)" path pre_hex;
+            detail = "  preimage archived in CAS";
+            output_for_model =
+              Printf.sprintf "Deleted %s (preimage CAS digest %s)." path pre_hex;
+            card_kind = `Edit;
+            target_rel_path = Some path;
+          })
+  | "move_file" -> (
+      let src = Option.value ~default:"" (extract_json_string "src" arguments_json) in
+      let dst = Option.value ~default:"" (extract_json_string "dst" arguments_json) in
+      match Workspace_tools.move_file ctx ~src_rel:src ~dst_rel:dst with
+      | Error e ->
+          let msg = tool_error_to_string e in
+          {
+            ok = false;
+            summary = Printf.sprintf "move %s → %s (failed)" src dst;
+            detail = "  " ^ msg;
+            output_for_model = "move_file failed: " ^ msg;
+            card_kind = `Edit;
+            target_rel_path = Some dst;
+          }
+      | Ok digest ->
+          let hex = String.sub (Content_digest.to_hex digest) 0 10 in
+          {
+            ok = true;
+            summary = Printf.sprintf "move %s → %s (%s)" src dst hex;
+            detail = "  atomic write + unlink · CAS archived";
+            output_for_model =
+              Printf.sprintf "Moved %s to %s (digest %s)." src dst hex;
+            card_kind = `Edit;
+            target_rel_path = Some dst;
           })
   | "glob" ->
       let pattern = extract_json_string "pattern" arguments_json in

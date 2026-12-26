@@ -124,3 +124,66 @@ let parse_project_config ~pinned_trusted_digests text =
                   verify_profile = List.assoc_opt "verify_profile" kvs;
                   ignored_paths = ignored;
                 }))
+
+let read_file_bounded ~max_bytes path =
+  try
+    let ic = open_in_bin path in
+    Fun.protect
+      ~finally:(fun () -> close_in_noerr ic)
+      (fun () ->
+        let len = min max_bytes (in_channel_length ic) in
+        really_input_string ic len)
+    |> Option.some
+  with _ -> None
+
+let default_user_config_path () =
+  match Sys.getenv_opt "XDG_CONFIG_HOME" with
+  | Some d when String.trim d <> "" ->
+      Filename.concat (Filename.concat d "laccolith") "config.toml"
+  | _ -> (
+      match Sys.getenv_opt "HOME" with
+      | Some h when String.trim h <> "" ->
+          Filename.concat
+            (Filename.concat (Filename.concat h ".config") "laccolith")
+            "config.toml"
+      | _ -> ".laccolith-user.toml")
+
+let load_user_route_file ?path () =
+  let p = match path with Some s -> s | None -> default_user_config_path () in
+  if not (Sys.file_exists p) then Ok None
+  else
+    match read_file_bounded ~max_bytes:(64 * 1024) p with
+    | None -> Error (Parse_error ("unable to read " ^ p))
+    | Some text -> (
+        match parse_user_route text with
+        | Ok r -> Ok (Some r)
+        | Error e -> Error e)
+
+let load_project_config_file ~workspace_root ~pinned_trusted_digests =
+  let p = Filename.concat workspace_root "laccolith.toml" in
+  if not (Sys.file_exists p) then Ok None
+  else
+    match read_file_bounded ~max_bytes:(64 * 1024) p with
+    | None -> Error (Parse_error ("unable to read " ^ p))
+    | Some text -> (
+        match parse_project_config ~pinned_trusted_digests text with
+        | Ok cfg -> Ok (Some cfg)
+        | Error e -> Error e)
+
+let discover_instructions ~workspace_root =
+  let candidates =
+    [
+      "AGENTS.md";
+      "CLAUDE.md";
+      ".laccolith/AGENTS.md";
+    ]
+  in
+  List.filter_map
+    (fun rel ->
+      let full = Filename.concat workspace_root rel in
+      if Sys.file_exists full then
+        match read_file_bounded ~max_bytes:(32 * 1024) full with
+        | Some text when String.trim text <> "" -> Some (rel, text)
+        | _ -> None
+      else None)
+    candidates

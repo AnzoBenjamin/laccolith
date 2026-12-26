@@ -28,4 +28,11 @@ val parse_project_config :
   string ->
   (project_config, config_error) result
 
+val load_user_route_file : ?path:string -> unit -> (user_route option, config_error) result
+val load_project_config_file :
+  workspace_root:string ->
+  pinned_trusted_digests:Content_digest.t list ->
+  (project_config option, config_error) result
+val discover_instructions : workspace_root:string -> (string * string) list
+
 val error_to_string : config_error -> string

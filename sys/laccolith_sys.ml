@@ -165,8 +165,8 @@ module Proc = struct
     string array ->
     int ->
     int ->
-    (bool * string array * int) ->
-    int * int * bool * bool * bool * string * string
+    (bool * string array * int * (unit -> bool) option) ->
+    int * int * bool * bool * bool * string * string * bool
     = "caml_laccolith_sys_run_process"
 
   let search_path () =
@@ -185,7 +185,7 @@ module Proc = struct
   let environment () = [| "PATH=" ^ String.concat ":" (search_path ()); "LANG=C";
     "CI=1"; "NO_COLOR=1"; "GIT_PAGER=cat"; "GIT_TERMINAL_PROMPT=0"; "TERM=dumb" |]
 
-  let run_mode lock_fd pty ~cwd ~argv ~timeout_ms ~max_output_bytes =
+  let run_mode lock_fd pty should_cancel ~cwd ~argv ~timeout_ms ~max_output_bytes =
     if Array.length argv = 0 || max_output_bytes < 0 || timeout_ms <= 0
        || String.contains cwd '\000' || Array.exists (fun s -> String.contains s '\000') argv
     then Error Invalid_path
@@ -193,33 +193,22 @@ module Proc = struct
       let argv = Array.copy argv in
       argv.(0) <- executable argv.(0);
       let env = environment () in
-      let ( rc,
-            exit_code,
-            timed_out,
-            truncated,
-            cleanup_observed,
-            stdout,
-            stderr ) =
-        raw_run cwd argv timeout_ms max_output_bytes (pty, env, lock_fd)
+      let rc, exit_code, timed_out, truncated, cleanup_observed, stdout, stderr, cancelled =
+        raw_run cwd argv timeout_ms max_output_bytes (pty, env, lock_fd, should_cancel)
       in
       if rc = 0 then
-        Ok
-          {
-            exit_code;
-            timed_out;
-            truncated;
-            cleanup_observed;
-            stdout;
-            stderr;
-          }
+        Ok ({exit_code; timed_out; truncated; cleanup_observed; stdout; stderr}, cancelled)
       else Error (decode_err rc)
 
-  let run = run_mode (-1) false
-  let run_pty = run_mode (-1) true
+  let run_cancellable ~should_cancel = run_mode (-1) false (Some should_cancel)
+  let run_uninterrupted fd pty ~cwd ~argv ~timeout_ms ~max_output_bytes =
+    Result.map fst (run_mode fd pty None ~cwd ~argv ~timeout_ms ~max_output_bytes)
+  let run = run_uninterrupted (-1) false
+  let run_pty = run_uninterrupted (-1) true
   let run_installer lock ~cwd ~argv ~timeout_ms ~max_output_bytes =
     match !lock with
     | None -> Error Unavailable
-    | Some fd -> run_mode fd false ~cwd ~argv ~timeout_ms ~max_output_bytes
+    | Some fd -> run_uninterrupted fd false ~cwd ~argv ~timeout_ms ~max_output_bytes
 end
 
 module Sqlite = struct
@@ -263,7 +252,7 @@ module Http = struct
     string array ->
     string ->
     int ->
-    (string -> bool) ->
+    ((string -> bool) * (unit -> bool)) ->
     int * int * bool * string = "caml_laccolith_http_post_stream"
 
   let get ~url ~headers ~timeout_ms =
@@ -272,11 +261,13 @@ module Http = struct
     in
     { http_status; curl_code; body; error_message }
 
-  let post_stream ~url ~headers ~body ~timeout_ms ~on_chunk =
+  let post_stream_cancellable ~should_cancel ~url ~headers ~body ~timeout_ms ~on_chunk =
     let http_status, curl_code, cancelled, error_message =
-      raw_post_stream url headers body timeout_ms on_chunk
+      raw_post_stream url headers body timeout_ms (on_chunk, should_cancel)
     in
     { http_status; curl_code; cancelled; error_message }
+
+  let post_stream = post_stream_cancellable ~should_cancel:(fun () -> false)
 end
 
 module Term = struct

@@ -409,26 +409,29 @@ let bridge_path url =
     String.sub url 6 (String.length url - 6)
   else raise Stream_json.Malformed
 
-let stream_bridge ~url ~body ~timeout_ms ~on_event : Laccolith_sys.Http.stream_result =
+let stream_bridge ~should_cancel ~url ~body ~timeout_ms ~on_event : Laccolith_sys.Http.stream_result =
   let path = bridge_path url in
   let request = Filename.temp_file "laccolith-bridge-" ".json" in
   Fun.protect ~finally:(fun () -> try Sys.remove request with Sys_error _ -> ()) (fun () ->
     Unix.chmod request 0o600;
     Out_channel.with_open_bin request (fun oc -> output_string oc body);
-    match Laccolith_sys.Proc.run ~cwd:(Sys.getcwd ())
+    match Laccolith_sys.Proc.run_cancellable ~should_cancel ~cwd:(Sys.getcwd ())
             ~argv:[|path; "--laccolith-request-file"; request|]
             ~timeout_ms ~max_output_bytes:(8 * 1024 * 1024) with
     | Error e ->
         ignore (on_event (Provider_error ("bridge unavailable: " ^ Laccolith_sys.error_to_string e)));
         {Laccolith_sys.Http.http_status=0; curl_code=1; cancelled=false; error_message="bridge unavailable"}
-    | Ok out ->
-        let terminal = ref false and invalid = ref false in
-        let emit ev = if not !invalid then if on_event ev then () else invalid := true in
+    | Ok (out, cancelled) ->
+        let terminal = ref None and invalid = ref false and usage = ref None in
+        let interrupted = cancelled || out.timed_out || not out.cleanup_observed in
+        let emit ev =
+          if not interrupted && not !invalid && not (on_event ev) then invalid := true in
         let () =
           try
             String.split_on_char '\n' out.stdout
             |> List.iter (fun line ->
-                 if String.trim line <> "" then
+                 if String.trim line <> "" then (
+                   if !terminal <> None then raise Stream_json.Malformed;
                    let j = Stream_json.parse line in
                    match Stream_json.str "type" j with
                    | "started" -> emit (Started {response_id=Stream_json.str "response_id" j;
@@ -436,16 +439,21 @@ let stream_bridge ~url ~body ~timeout_ms ~on_event : Laccolith_sys.Http.stream_r
                    | "text_delta" -> emit (Text_delta (Stream_json.str "text" j))
                    | "tool_call" -> emit (Tool_call_delta {call_id=Stream_json.str "call_id" j;
                        name=Some (Stream_json.str "name" j); args_delta=Stream_json.str "arguments" j})
-                   | "usage" -> emit (Usage (Option.get (merge_usage Supervised_cli None j)))
-                   | "completed" -> terminal := true; emit (Completed {stop_reason=Stream_json.str "stop_reason" j})
-                   | "error" -> invalid := true; emit (Provider_error (Stream_json.str "message" j))
-                   | _ -> raise Stream_json.Malformed)
+                   | "usage" -> usage := merge_usage Supervised_cli !usage j
+                   | "completed" -> terminal := Some (Completed {stop_reason=Stream_json.str "stop_reason" j})
+                   | "error" -> terminal := Some (Provider_error (Stream_json.str "message" j))
+                   | _ -> raise Stream_json.Malformed))
           with Stream_json.Malformed -> invalid := true in
-        if out.exit_code <> 0 then emit (Provider_error (Printf.sprintf "bridge exited %d" out.exit_code))
-        else if out.timed_out then emit (Uncertain_disconnect "bridge timed out")
-        else if not !terminal && not !invalid then emit (Uncertain_disconnect "bridge ended before completed event");
+        Option.iter (fun u -> ignore (on_event (Usage u))) !usage;
+        if not out.cleanup_observed then ignore (on_event (Uncertain_disconnect "bridge cleanup unconfirmed"))
+        else if out.timed_out then ignore (on_event (Uncertain_disconnect
+          (Printf.sprintf "bridge timed out after %d ms" timeout_ms)))
+        else if cancelled then ()
+        else if out.exit_code <> 0 then ignore (on_event (Provider_error (Printf.sprintf "bridge exited %d" out.exit_code)))
+        else if !invalid then ignore (on_event (Provider_error "invalid bridge response"))
+        else emit (Option.value ~default:(Uncertain_disconnect "bridge ended before completed event") !terminal);
         {Laccolith_sys.Http.http_status=(if out.exit_code = 0 then 200 else 502); curl_code=0;
-         cancelled=false; error_message=out.stderr})
+         cancelled=cancelled && out.cleanup_observed; error_message=out.stderr})
 
 let u32_be s i =
   Int32.to_int (Int32.logor (Int32.shift_left (Int32.of_int (Char.code s.[i])) 24)
@@ -495,40 +503,46 @@ let bedrock_emit on_event json =
        | _ -> true)
   | _ -> true
 
-let stream_bedrock ~url ~headers ~body ~timeout_ms ~on_event =
+let transport_interruption ~timeout_ms = function
+  | 28 (* CURLE_OPERATION_TIMEDOUT *) ->
+      Uncertain_disconnect (Printf.sprintf "model request timed out after %d ms (curl=28)" timeout_ms)
+  | code -> Uncertain_disconnect (Printf.sprintf "transport interrupted (curl=%d)" code)
+
+let stream_bedrock ~should_cancel ~url ~headers ~body ~timeout_ms ~on_event =
   let buffer = Buffer.create 4096 and invalid = ref false in
   let parse_frames () =
-    let data = Buffer.contents buffer and pos = ref 0 in
-    let events = ref [] in
-    while not !invalid && String.length data - !pos >= 12 do
-      let total = u32_be data !pos and header_len = u32_be data (!pos + 4) in
-      if total < 16 || header_len < 0 || header_len > total - 16 || !pos + total > String.length data then
-        if !pos + total > String.length data && total >= 16 then () else invalid := true
+    let data = Buffer.contents buffer and events = ref [] in
+    let rec next pos =
+      if !invalid || String.length data - pos < 12 then pos else
+      let total = u32_be data pos and header_len = u32_be data (pos + 4) in
+      if total < 16 || header_len < 0 || header_len > total - 16 then (invalid := true; pos)
+      (* Leave a partial frame buffered and return control to the transport. *)
+      else if pos + total > String.length data then pos
       else (
-        let payload_start = !pos + 12 + header_len in
+        let payload_start = pos + 12 + header_len in
         let payload_len = total - 16 - header_len in
         let payload = String.sub data payload_start payload_len in
         (try ignore (bedrock_emit (fun ev -> events := ev :: !events; true) payload)
          with Stream_json.Malformed -> invalid := true);
-        pos := !pos + total)
-    done;
-    if !pos > 0 then (Buffer.clear buffer; Buffer.add_substring buffer data !pos (String.length data - !pos));
+        next (pos + total)) in
+    let consumed = next 0 in
+    if consumed > 0 then (Buffer.clear buffer; Buffer.add_substring buffer data consumed (String.length data - consumed));
     List.rev !events
   in
-  let res = Laccolith_sys.Http.post_stream ~url ~headers ~body ~timeout_ms
+  let res = Laccolith_sys.Http.post_stream_cancellable ~should_cancel ~url ~headers ~body ~timeout_ms
     ~on_chunk:(fun chunk -> Buffer.add_string buffer chunk; List.for_all on_event (parse_frames ())) in
   if not res.cancelled then (
     let remaining = Buffer.contents buffer in
     if remaining <> "" then invalid := true;
-    if !invalid then ignore (on_event (Provider_error "invalid Bedrock EventStream frame"))
-    else if res.curl_code <> 0 then ignore (on_event (Uncertain_disconnect "transport interrupted"))
+    if res.curl_code <> 0 then ignore (on_event (transport_interruption ~timeout_ms res.curl_code))
+    else if !invalid then ignore (on_event (Provider_error "invalid Bedrock EventStream frame"))
     else if res.http_status < 200 || res.http_status >= 300 then ignore (on_event (Provider_error (Printf.sprintf "HTTP %d" res.http_status)))
   );
   res
 
-let stream_live ~dialect ~url ~headers ~body ~timeout_ms ~on_event =
-  if dialect = Bedrock_converse then stream_bedrock ~url ~headers ~body ~timeout_ms ~on_event
-  else if dialect = Supervised_cli then stream_bridge ~url ~body ~timeout_ms ~on_event
+let stream_live_cancellable ~should_cancel ~dialect ~url ~headers ~body ~timeout_ms ~on_event =
+  if dialect = Bedrock_converse then stream_bedrock ~should_cancel ~url ~headers ~body ~timeout_ms ~on_event
+  else if dialect = Supervised_cli then stream_bridge ~should_cancel ~url ~body ~timeout_ms ~on_event
   else
   let dec = ref (create_decoder dialect) in
   let terminal = ref None in
@@ -540,7 +554,7 @@ let stream_live ~dialect ~url ~headers ~body ~timeout_ms ~on_event =
     | (Completed _ | Provider_error _ | Uncertain_disconnect _) as ev -> terminal := Some ev; true
     | event -> on_event event in
   let bytes = ref 0 in
-  let res = Laccolith_sys.Http.post_stream ~url ~headers ~body ~timeout_ms
+  let res = Laccolith_sys.Http.post_stream_cancellable ~should_cancel ~url ~headers ~body ~timeout_ms
     ~on_chunk:(fun chunk ->
       bytes := !bytes + String.length chunk;
       if !bytes > 8 * 1024 * 1024 then false else
@@ -552,9 +566,10 @@ let stream_live ~dialect ~url ~headers ~body ~timeout_ms ~on_event =
   ignore (on_event (Usage (Option.value ~default:unknown !dec.usage)));
   if res.cancelled then ()
   else if res.curl_code <> 0 then
-    ignore (on_event (Uncertain_disconnect
-      (Printf.sprintf "transport interrupted (curl=%d)" res.curl_code)))
+    ignore (on_event (transport_interruption ~timeout_ms res.curl_code))
   else if res.http_status < 200 || res.http_status >= 300 then
     ignore (on_event (Provider_error (Printf.sprintf "HTTP %d" res.http_status)))
   else Option.iter (fun event -> ignore (on_event event)) !terminal;
   res
+
+let stream_live = stream_live_cancellable ~should_cancel:(fun () -> false)

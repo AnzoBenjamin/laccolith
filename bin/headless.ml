@@ -10,7 +10,7 @@ let read_all_stdin () =
    with End_of_file -> ());
   String.trim (Buffer.contents buf)
 
-let run_headless ?(review=false) ?reexecution_scope ?resume ~prompt ~json () =
+let run_headless ~timeouts ?(review=false) ?reexecution_scope ?resume ~prompt ~json () =
   let open Laccolith_core in
   let open Laccolith_agents in
   let open Laccolith_provider in
@@ -95,7 +95,7 @@ let run_headless ?(review=false) ?reexecution_scope ?resume ~prompt ~json () =
               if json then Printf.printf {|{"schema_version":1,"event":"text_delta","delta":"%s"}%s%!|} (esc d) "\n"
               else (print_string (plain d); flush stdout)) in
           let stream (ev : Providers.normalized_event) =
-            (match ev with
+            match ev with
             | Text_delta d -> Buffer.add_string pending_text d
             | Completed _ -> release_text ()
             | Usage u when json ->
@@ -109,8 +109,7 @@ let run_headless ?(review=false) ?reexecution_scope ?resume ~prompt ~json () =
                 if json then Printf.printf {|{"schema_version":1,"event":"%s","message":"%s"}%s%!|}
                   (match ev with Provider_error _ -> "provider_error" | _ -> "uncertain_disconnect") (esc (Disclosure_policy.text msg)) "\n"
                 else prerr_endline (plain msg)
-            | _ -> ());
-            true
+            | _ -> ()
           in
           let rules = Approval_rules.create () in
           let reused digest origin =
@@ -141,10 +140,14 @@ let run_headless ?(review=false) ?reexecution_scope ?resume ~prompt ~json () =
               (esc name) out.ok (esc (Disclosure_policy.text out.summary)) "\n"
             else prerr_endline (plain (Disclosure_policy.text out.summary))
           in
-          let result = Engine.run ~metadata:selection.selected ~view ~ctx ~route ~scope ~prefix ~rules ~prompt:expanded_prompt
-            {stream;approve;reused;tool;reply=(fun _ -> release_text ())} in
-          if json then Printf.printf {|{"schema_version":1,"event":"%s","session_id":"%s","status":"%s","evidence_level":"unverified","exit_code":%d}%s%!|}
-              (if result = Complete then "turn_completed" else "turn_incomplete")
-              session_id (esc (Disclosure_policy.text (Engine.label result))) (Engine.code result) "\n"
-          else (print_newline (); if result <> Complete then prerr_endline (plain (Engine.label result)));
+          let result = Engine.run ~timeouts ~metadata:selection.selected ~view ~ctx ~route ~scope ~prefix ~rules ~prompt:expanded_prompt
+            {should_cancel=(fun () -> false);stream;approve;reused;tool;reply=(fun _ -> release_text ())} in
+          if json then (
+            let event = if result = Complete then "turn_completed" else "turn_incomplete" in
+            let fields = ["schema_version", `Int 1; "event", `String event;
+              "session_id", `String session_id; "status", `String (Disclosure_policy.text (Engine.label result));
+              "evidence_level", `String "unverified"; "exit_code", `Int (Engine.code result)] in
+            let extra = if result = Provider_cancelled then ["provider_outcome", `String "unknown"] else [] in
+            print_endline (Yojson.Basic.to_string (`Assoc (fields @ extra))))
+          else (print_newline (); if result <> Complete then prerr_endline (plain (Engine.description result)));
           exit (Engine.code result)))

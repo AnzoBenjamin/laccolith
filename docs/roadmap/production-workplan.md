@@ -240,7 +240,8 @@ cleanly after a mid-turn kill without duplicating settled effects.
   Compare ordered durable events, receipts and the single terminal outcome.
   Cover success (0), runtime error (1), bad configuration (2), approval
   required (3), failed verification (4), settled cancellation (5) and
-  unresolved external effect (6). An exhausted step budget cannot succeed.
+  unresolved external effect (6). Exercise turns beyond eight steps,
+  per-request and per-command deadlines, and cancellation before first byte.
   Keep diagnostics off JSON stdout and escape untrusted terminal controls
   in tool output, model replies, file names and replayed content.
 - Enforce input, attachment and output reserves before sending context.

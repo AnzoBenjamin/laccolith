@@ -5,15 +5,47 @@ open Verify_cli
 open Headless
 open Terminal_session
 
+(* Only parse timeout flags for live runs and doctor. Leave other commands'
+   argv (especially verify) and literal prompt text untouched. *)
+let agent_arguments args =
+  let module Timeouts = Laccolith_host.Agent_timeouts in
+  let rec extract flags kept = function
+    | ("--model-timeout-ms" | "--command-timeout-ms" as flag) :: rest ->
+        (match rest with
+         | value :: more when not (List.mem_assoc flag flags) ->
+             extract ((flag,value)::flags) kept more
+         | _ -> raise (Configuration_error ("missing value or repeated " ^ flag)))
+    | "-p" :: prompt :: rest -> extract flags (prompt :: "-p" :: kept) rest
+    | arg :: rest -> extract flags (arg::kept) rest
+    | [] -> List.rev kept, flags in
+  let args, flags = match args with
+    | "doctor" :: "provider" :: _ -> args, []
+    | ("tui" | "resume" | "reexecute" | "-p" | "--json" | "doctor" | "--capabilities"
+      | "--model-timeout-ms" | "--command-timeout-ms") :: _ -> extract [] [] args
+    | _ -> args, [] in
+  let setting flag env = match List.assoc_opt flag flags with
+    | Some _ as value -> value | None -> Sys.getenv_opt env in
+  match args with
+  | [] | ["doctor"] | ["--capabilities"] | ("tui" | "resume" | "reexecute" | "-p") :: _
+  | "--json" :: "-p" :: _ ->
+      (match Timeouts.resolve
+          ~model_ms:(setting "--model-timeout-ms" "LACCOLITH_MODEL_TIMEOUT_MS")
+          ~command_ms:(setting "--command-timeout-ms" "LACCOLITH_COMMAND_TIMEOUT_MS") with
+       | Ok timeouts -> args,timeouts
+       | Error msg -> raise (Configuration_error msg))
+  | _ when flags = [] -> args,Timeouts.defaults
+  | _ -> raise (Configuration_error "timeout flags require an agent command or doctor")
+
 let main () =
-  let args = Array.to_list Sys.argv |> List.tl in
+  let args, timeouts = agent_arguments (Array.to_list Sys.argv |> List.tl) in
+  let run_tui = run_tui ~timeouts and run_headless = run_headless ~timeouts in
   let caps = Laccolith_sys.capabilities () in
   match args with
   | [ "--version" ] | [ "-V" ] ->
       Printf.printf "laccolith %s (sys-abi %d)\n" version caps.abi_version
   | [ "--capabilities"; "--json" ] | [ "--json"; "--capabilities" ] ->
       print_capabilities_json caps
-  | [ "--capabilities" ] | [ "doctor" ] | [] -> print_doctor caps
+  | [ "--capabilities" ] | [ "doctor" ] | [] -> print_doctor ~timeouts caps
   | "init" :: rest -> run_init rest
   | [ "provider"; "show" ] | [ "provider"; "show"; "--effective" ] -> run_provider_show ()
   | [ "provider"; "show"; "--effective"; name ] -> run_provider_show ~name ()
@@ -120,6 +152,7 @@ let main () =
   | [ "-p"; prompt; "--json" ] | [ "--json"; "-p"; prompt ] ->
       run_headless ~prompt ~json:true ()
   | _ ->
+      prerr_endline "agent options for tui, -p, resume and reexecute: [--model-timeout-ms N] [--command-timeout-ms N]";
       prerr_endline
         "usage: laccolith [tui | init --provider P [--model M] [--output F] | trust [inspect|grant DIGEST|revoke] | inspect ID | recover ID --confirm --json | resolve ID OP --acknowledge-unknown --json | reexecute ID --confirm --json | resume [id [-p PROMPT --json [--review]]] | sessions | replay [id] [--json] | doctor | provider <list|set-default|show|capabilities|presets|models|cache-probe ROUTE --model MODEL --allow-billable --json|probe [route] [--allow-billable]|add|rotate|remove> | verify [compare BASE CAND [--implementation PATH]...] [--sandbox] [--json] [cmd...] | -p <prompt|-> [--json [--review]] | --version | --capabilities [--json]]";
       exit 2

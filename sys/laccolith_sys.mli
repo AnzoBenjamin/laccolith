@@ -80,6 +80,12 @@ module Proc : sig
     max_output_bytes:int ->
     (outcome, sys_error) result
 
+  (** Returns the observed outcome and whether a local poll requested a stop.
+      Check [cleanup_observed] independently before assuming the child is gone. *)
+  val run_cancellable :
+    should_cancel:(unit -> bool) -> cwd:string -> argv:string array ->
+    timeout_ms:int -> max_output_bytes:int -> (outcome * bool, sys_error) result
+
   (** Trusted installer only. The child retains the directory lock across exec. *)
   val run_installer : workspace_lock -> cwd:string -> argv:string array ->
     timeout_ms:int -> max_output_bytes:int -> (outcome, sys_error) result
@@ -131,6 +137,11 @@ module Http : sig
     timeout_ms:int ->
     on_chunk:(string -> bool) ->
     stream_result
+
+  (** Poll for cancellation even while waiting for response headers or data. *)
+  val post_stream_cancellable :
+    should_cancel:(unit -> bool) -> url:string -> headers:string array ->
+    body:string -> timeout_ms:int -> on_chunk:(string -> bool) -> stream_result
 end
 
 module Term : sig

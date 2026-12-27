@@ -59,6 +59,7 @@ let csi_event params final =
   | "", 'Z' -> Some Key_shift_tab
   | "13;2", 'u' -> Some Key_shift_enter
   | "27", 'u' -> Some Key_esc
+  | "99;5", 'u' -> Some (Key_ctrl 'c')
   | _, ('M' | 'm') when String.starts_with ~prefix:"<" params ->
       sgr_mouse (String.sub params 1 (String.length params - 1)) final
   | _ -> None

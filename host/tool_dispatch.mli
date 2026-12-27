@@ -26,5 +26,5 @@ type proposal = private {
 }
 
 (** A one-use proposal. The host must obtain authority before calling [apply]. *)
-val prepare : Workspace_tools.host_ctx -> name:string -> arguments_json:string ->
+val prepare : ?timeouts:Agent_timeouts.t -> Workspace_tools.host_ctx -> name:string -> arguments_json:string ->
   (proposal, string) result

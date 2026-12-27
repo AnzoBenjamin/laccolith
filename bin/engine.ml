@@ -7,17 +7,22 @@ open Laccolith_provider
 module Store = Laccolith_store
 
 type approval = Allow | Always | Deny of string | Block | Cancel
-type result = Complete | Failed of string | Blocked | Cancelled | Uncertain
+type result = Complete | Failed of string | Blocked | Cancelled | Provider_cancelled | Uncertain
 
 let code = function
-  | Complete -> 0 | Failed _ -> 1 | Blocked -> 3 | Cancelled -> 5 | Uncertain -> 6
+  | Complete -> 0 | Failed _ -> 1 | Blocked -> 3 | Cancelled | Provider_cancelled -> 5 | Uncertain -> 6
 
 let label = function
   | Complete -> "completed" | Failed reason -> "incomplete: " ^ reason
-  | Blocked -> "approval_required" | Cancelled -> "cancelled" | Uncertain -> "uncertain"
+  | Blocked -> "approval_required" | Cancelled | Provider_cancelled -> "cancelled" | Uncertain -> "uncertain"
+
+let description = function
+  | Provider_cancelled -> "cancelled locally · provider outcome unknown"
+  | result -> label result
 
 type hooks = {
-  stream : Providers.normalized_event -> bool;
+  should_cancel : unit -> bool;
+  stream : Providers.normalized_event -> unit;
   reply : string -> unit;
   approve : string -> string -> string list -> string option -> approval;
   reused : string -> string -> unit;
@@ -39,7 +44,16 @@ let usage_row attempt (u : Providers.usage) =
     "output", counter u.output_tokens; "cache_read", counter u.cache_read_tokens;
     "cache_write", counter u.cache_write_tokens])
 
-let run ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix ~rules ~prompt hooks =
+(* Ctrl+C arrives as a key in raw mode and as SIGINT in a headless run.
+   Limit the signal handler to the model wait. Interruptions of tool effects
+   must still follow their own admission and recovery protocols. *)
+let with_interrupt f =
+  let interrupted = Atomic.make false in
+  let previous = Sys.signal Sys.sigint (Sys.Signal_handle (fun _ -> Atomic.set interrupted true)) in
+  Fun.protect ~finally:(fun () -> Sys.set_signal Sys.sigint previous)
+    (fun () -> f (fun () -> Atomic.get interrupted))
+
+let run ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix ~rules ~prompt hooks =
   let token_budget = Request_builder.request_input_budget_tokens route metadata in
   let tool_calling = Option.bind metadata (fun m -> m.tool_calling) in
   let session_id = ctx.session_id in
@@ -64,7 +78,7 @@ let run ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix 
         | Uncertain -> Cancel_requested
         | Blocked -> Turn_stopped Approval_required
         | Failed _ -> Turn_stopped Runtime_error
-        | Cancelled -> Turn_stopped Cancelled
+        | Cancelled | Provider_cancelled -> Turn_stopped Cancelled
         | Complete -> invalid_arg "cannot stop a completed run" in
       ignore (transition ~rows:(rows @ ["turn_stopped", label result]) event);
       result
@@ -73,7 +87,6 @@ let run ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix 
     let trusted () = authority <> None && Approval_rules.bind rules ctx route = authority in
     let push item = transcript := !transcript @ [item] in
     let rec dispatch = function
-      | [Dispatch_model {step; _}] when step > 8 -> stop (Failed "step_limit")
       | [Dispatch_model _] ->
           let allowed = trusted () in
           let tools_available = allowed && tool_calling <> Some false in
@@ -94,15 +107,20 @@ let run ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix 
             stop (Failed "selected model input budget exceeded; shorten the current turn or choose a larger model")
           else if String.length body > 8 * 1024 * 1024 then
             stop (Failed "local request size limit exceeded")
+          else if hooks.should_cancel () then stop Cancelled
           else
           let attempt = Id.to_string (State_machine.attempt_id !current) in
           let text = Buffer.create 256 and events = ref [] and usage = ref [] in
           let failure = ref None and cancelled = ref false in
           let headers = Request_builder.build_headers ~body route in
-          append ["attempt_admitted",attempt;
-                  "request_digest",Content_digest.to_hex (Content_digest.of_string body)];
-          let res = Providers.stream_live ~dialect:route.dialect ~url:route.url
-              ~headers ~body ~timeout_ms:60000 ~on_event:(fun ev ->
+          let res = with_interrupt (fun interrupted ->
+            let should_cancel () =
+              if not !cancelled then cancelled := interrupted () || hooks.should_cancel ();
+              !cancelled in
+            append ["attempt_admitted",attempt;
+                    "request_digest",Content_digest.to_hex (Content_digest.of_string body)];
+            Providers.stream_live_cancellable ~should_cancel ~dialect:route.dialect ~url:route.url
+              ~headers ~body ~timeout_ms:timeouts.model_ms ~on_event:(fun ev ->
                 events := ev :: !events;
                 (match ev with
                  | Text_delta d -> Buffer.add_string text d
@@ -110,16 +128,17 @@ let run ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix 
                  | Uncertain_disconnect _ -> failure := Some Uncertain
                  | Provider_error msg -> failure := Some (Failed msg)
                  | _ -> ());
-                if not (hooks.stream ev) then cancelled := true;
-                not !cancelled) in
-          (* A local curl abort does not confirm the remote attempt stopped.
-             Only a fully received terminal or cancellation before admission
-             can settle. Usage and terminal state commit in one transaction. *)
+                hooks.stream ev;
+                true)) in
+          (* Only an explicit local stop abandons this attempt. A transport
+             error or decoder abort alone still requires reconciliation. *)
+          if !cancelled && res.cancelled then
+            stop ~rows:(("attempt_cancelled_local.v1",attempt) :: !usage) Provider_cancelled
+          else
           let uncertain = res.cancelled || !failure = Some Uncertain || res.curl_code <> 0 in
           let status = if uncertain then "attempt_uncertain" else "attempt_settled" in
           let rows = (status, attempt) :: !usage in
           if uncertain then stop ~rows Uncertain
-          else if !cancelled then stop ~rows Cancelled
           else (match !failure with
           | Some error -> stop ~rows error
           | None ->
@@ -212,7 +231,7 @@ let run ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix 
           | Prompt_approval (req :: more) ->
               let tc = find req in
               let prepared = if trusted () then
-                  Tool_dispatch.prepare ctx ~name:req.name ~arguments_json:tc.arguments_json
+                  Tool_dispatch.prepare ~timeouts ctx ~name:req.name ~arguments_json:tc.arguments_json
                 else Error "Workspace trust changed" in
               let scope = Option.bind (Result.to_option prepared) (Approval_rules.scope ctx) in
               let remembered = Option.bind scope (Approval_rules.lookup rules) in

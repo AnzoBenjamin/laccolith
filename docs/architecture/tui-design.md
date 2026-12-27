@@ -26,6 +26,12 @@ against `input`. `?` denotes a missing limit or usage count; changing models
 clears prior usage, cache and cost indicators. `/untrust` disables workspace
 tools across launches; `/trust` opens the workspace and policy digest review.
 
+While the model is waiting or streaming, `Esc` and `Ctrl+C` stop the turn
+locally. Input after the cancel key can open `/models` or submit a new prompt
+in the same session. The provider may still process or bill the earlier
+request. A timeout or unexpected disconnection requires inspection before
+continuing. See [recovery](../../README.md#headless-and-recovery).
+
 The approval card offers `y` once, `d` for paged review, `n` for denial with
 feedback and `Esc` to cancel. In review, `j`/`k`, arrows or the mouse wheel
 scroll; Space pages forward and `Esc` returns without deciding. `a` and its

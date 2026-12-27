@@ -135,7 +135,16 @@ errors, disconnects, probes and interruption. The fixture also checks that:
   unless the combined window constrains it further.
 - A completed response with unexpected tools from a text-only model records
   usage and settlement, admits no tools, and leaves the session resumable.
-  An interrupted response still leaves a pending attempt.
+  A timeout or unexpected disconnect still leaves a pending attempt.
+- Twelve successive read batches and a final answer complete in one turn on
+  four dialects. The fixture checks the transmitted history, all 13 attempt
+  IDs and the replayed step count.
+- Terminal and headless fixtures cancel before response headers, send another
+  prompt, switch models after a partial response and check retained usage.
+  A supervised bridge closes its pipes before cancellation. Its process and
+  request file are gone before reuse. Explicit local cancellation leaves the
+  remote outcome unknown. Tests also cover timeout overrides for model calls,
+  pipe and PTY commands and direct shell escapes.
 - The loopback transaction fixture hashes both complete files independently,
   including a quoted Unicode path, and compares the ordered manifests with
   the review and the journal. Mutation tests cover changed surrounding bytes,

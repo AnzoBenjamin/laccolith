@@ -9,7 +9,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/workspace"
 cd "$tmp/workspace"
 run() {
-  env -i PATH="$PATH" HOME="$tmp" XDG_CONFIG_HOME="$tmp/config" "$cli" "$@"
+  env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp" XDG_CONFIG_HOME="$tmp/config" "$cli" "$@"
 }
 expect_status() {
   expected=$1
@@ -33,6 +33,16 @@ run provider presets | grep 'Implemented dialects:.*vertex_gemini.*lmstudio_nati
 run provider presets | grep 'Shared dialect profiles: Azure OpenAI, OpenRouter, Anthropic compatibility' >/dev/null
 run doctor provider ollama | grep 'Local configuration ready' >/dev/null
 run doctor | grep 'workspace trust: not granted (tools and project instructions withheld)' >/dev/null
+run doctor | grep 'model 300000 ms · command 600000 ms' >/dev/null
+run --command-timeout-ms 1 doctor --model-timeout-ms 2147483647 | grep 'model 2147483647 ms · command 1 ms' >/dev/null
+for flag in --model-timeout-ms --command-timeout-ms; do
+  for invalid in '' 0 -1 0x10 1_000 10s 1.5 ' 11' 2147483648 18446744073709551617; do
+    expect_status 2 doctor "$flag" "$invalid"
+    grep -q 'whole number of milliseconds' out
+  done
+  expect_status 2 doctor "$flag"
+  expect_status 2 doctor "$flag" 100 "$flag" 100
+done
 run provider capabilities ollama | grep 'requires_auth=false' >/dev/null
 expect_status 2 provider remove
 expect_status 2 provider remove missing
@@ -56,6 +66,8 @@ test -z "$(run provider list)"
 run init --provider ollama --output .laccolith-user.toml >/dev/null
 test -z "$(env -i PATH="$PATH" XDG_CONFIG_HOME=. "$cli" provider list)"
 run verify --json true | grep '"achieved_level":"observed"' >/dev/null
+# A verification command owns its whole argv, including option-shaped data.
+run verify --json sh -c 'test "$1" = --command-timeout-ms && test "$2" = 0' sh --command-timeout-ms 0 >/dev/null
 expect_status 4 verify --json nonexistent_laccolith_engine
 grep -q '"status":"unavailable"' out
 receipt=$(run verify --json true | sed -n 's/.*"receipt_id":"\([^"]*\)".*/\1/p')

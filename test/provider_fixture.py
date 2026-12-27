@@ -316,12 +316,16 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             body = json.loads(body_bytes)
             requests.append(body)
             assert self.headers["x-amz-content-sha256"] == hashlib.sha256(body_bytes).hexdigest()
-            if responses:
-                _status, _fixture_response = responses.pop(0)
-            self.send_response(200)
+            status, frames = responses.pop(0)
+            self.send_response(status)
             self.send_header("Content-Type", "application/vnd.amazon.eventstream")
             self.end_headers()
-            self.wfile.write(bedrock_stream())
+            # A complete prelude with an incomplete payload must return to
+            # curl to receive the rest of the frame and handle cancellation.
+            self.wfile.write(frames[:15])
+            self.wfile.flush()
+            time.sleep(0.05)
+            self.wfile.write(frames[15:])
             return
         if route == "lmstudio_native":
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -414,7 +418,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     source.write_text("fixture-value")
     second = workspace / 'quoted-"λ.txt'
     second.write_text("second-value")
-    env = {"HOME": tmp, "PATH": os.environ["PATH"], "NO_PROXY": "*"}
+    env = {"HOME": tmp, "TMPDIR": tmp, "PATH": os.environ["PATH"], "NO_PROXY": "*"}
     env["VERTEX_TOKEN"] = "fixture-token"
     opts = dict(env=env, cwd=workspace, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
@@ -521,6 +525,20 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         rows("resume", sid, "-p", "next")
         assert history(dialect, requests[0])[:-2] == expected, requests[0]
         assert json.loads(run("inspect", sid))["turn"] == 2
+
+        # The model can request more than eight successive tool batches in one
+        # turn. Check the actual wire transcript, attempt IDs and replay state.
+        batches = [[(f"read-{i}", "read_file", {"path": source.name})] for i in range(12)]
+        expect(*(stream(dialect, batch) for batch in batches), answer)
+        long_turn = rows("-p", "follow all reads")
+        long_sid = long_turn[0]["session_id"]
+        assert long_turn[-1]["status"] == "completed" and len(requests) == 13
+        assert history(dialect, requests[-1]) == [item for batch in batches
+            for item in continuation(dialect, batch, read_outputs[:1])]
+        assert [r["attempt"] for r in journal(long_sid, "usage.v1")] == [
+            f"{long_sid}/1/{step}" for step in range(1, 14)]
+        state = json.loads(run("inspect", long_sid))
+        assert (state["phase"], state["step"], state["pending_effects"]) == ("completed", 13, 0)
 
         # Syntactically valid objects with invalid fields must return correlated
         # failures, not trigger approval, run a command or touch a target.

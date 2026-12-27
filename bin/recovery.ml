@@ -40,7 +40,8 @@ let pending entries =
       | _ -> Ids.add ("invalid_record:" ^ string_of_int e.seq) ids in
     match e.kind with
     | "attempt_admitted" | "attempt_uncertain" -> Ids.add e.payload ids
-    | "attempt_settled" | "attempt_acknowledged.v1" -> Ids.remove e.payload ids
+    | "attempt_settled" | "attempt_acknowledged.v1" | "attempt_cancelled_local.v1" ->
+        Ids.remove e.payload ids
     | "effect_admitted" | "effect_settled" | "proc_admission" | "proc_settled" ->
         Ids.add ("unsupported_effect:" ^ string_of_int e.seq) ids
     | "effect_admitted.v1" -> change Ids.add "operation_id"

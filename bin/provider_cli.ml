@@ -7,7 +7,7 @@ let print_capabilities_json (c : Laccolith_sys.capabilities) =
     c.is_tty c.term_cols c.term_rows;
   print_newline ()
 
-let print_doctor (c : Laccolith_sys.capabilities) =
+let print_doctor ~(timeouts : Laccolith_host.Agent_timeouts.t) (c : Laccolith_sys.capabilities) =
   let mark b = if b then "✓" else "✗" in
   let cwd = Sys.getcwd () in
   let route = active_route () and proj_status = project_status ~workspace_root:cwd in
@@ -23,6 +23,8 @@ let print_doctor (c : Laccolith_sys.capabilities) =
     c.term_cols c.term_rows;
   Printf.printf "  · route: %s\n"
     (Laccolith_provider.Request_builder.redacted_summary route);
+  Printf.printf "  · agent timeouts: model %d ms · command %d ms\n"
+    timeouts.model_ms timeouts.command_ms;
   Printf.printf "  · workspace trust: %s\n"
     (if Workspace_state.trusted ~workspace_root:cwd then "granted"
      else "not granted (tools and project instructions withheld)");

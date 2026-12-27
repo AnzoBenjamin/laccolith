@@ -133,8 +133,8 @@ type proposal = {
   apply : ?operation_id:string -> unit -> dispatch_outcome;
 }
 
-let run ?operation_id ctx mode command argv =
-  match Tools.run_approved_argv ?operation_id ctx ~pty:(mode=Pty) ~argv ~timeout_ms:30000
+let run ?operation_id ctx mode command argv ~timeout_ms =
+  match Tools.run_approved_argv ?operation_id ctx ~pty:(mode=Pty) ~argv ~timeout_ms
           ~inline_limit_bytes:8192 ~max_output_bytes:65536 with
   | Error e -> refused `Shell ("Command failed: " ^ tool_error_to_string e)
   | Ok cr ->
@@ -221,7 +221,7 @@ let transaction_preview edits =
     Error "combined transaction preview exceeds 64 KiB"
   else Ok preview
 
-let prepare (ctx : Tools.host_ctx) ~name ~arguments_json =
+let prepare ?(timeouts=Agent_timeouts.defaults) (ctx : Tools.host_ctx) ~name ~arguments_json =
   let* call = decode ~name arguments_json in
   let checked_path path =
     let rel = Rel_path.to_string path in
@@ -301,6 +301,8 @@ let prepare (ctx : Tools.host_ctx) ~name ~arguments_json =
   | Run_command {command; mode} ->
       let* argv, repeat, preview = command_plan mode command in
       let title = name ^ " · " ^ Tool_registry.mode_name mode in
+      let timeout_ms = timeouts.command_ms in
+      let preview = preview @ [Printf.sprintf "Command timeout %d ms" timeout_ms] in
       plan ~title ~preview ~preimage:"none" ~postimage:"process" ~repeat
-        (fun operation_id _ -> run ?operation_id ctx mode command argv)
+        (fun operation_id _ -> run ?operation_id ctx mode command argv ~timeout_ms)
   | Read _ -> Error "unknown approval operation"

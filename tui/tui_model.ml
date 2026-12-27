@@ -218,7 +218,7 @@ let handle_event m (ev : Input_parser.event) =
                 pending_prompt = Some m.composer;
                 streaming_reply = Some "";
                 auto_scroll = true;
-                status_flash = Some "Streaming...";
+                status_flash = Some "Waiting for model (Esc to cancel)";
               })
   | Key_char c ->
       if m.models_picker_open then

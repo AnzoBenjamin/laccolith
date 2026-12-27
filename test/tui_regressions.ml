@@ -11,13 +11,13 @@ let bracket text = "\x1b[200~" ^ text ^ "\x1b[201~"
 let test_fragments () =
   let sequence =
     "x\x1b[A\x1b[B\x1b[C\x1b[D\x1b[Z\x1b[13;2u\x1b\r\x1b[<0;12;5M\x1b[<0;12;5m"
-    ^ bracket "\x03\r\ny\x1b[2\x1b[201x\x1b" ^ bracket "two" ^ "\r\x0b" in
+    ^ bracket "\x03\r\ny\x1b[2\x1b[201x\x1b" ^ bracket "two" ^ "\r\x0b\x1b[27u\x1b[99;5u" in
   let expected = [ Key_char 'x'; Key_up; Key_down; Key_right; Key_left;
     Key_shift_tab; Key_shift_enter; Key_shift_enter;
     Mouse {kind=Press; button=Left; col=12; row=5};
     Mouse {kind=Release; button=Left; col=12; row=5};
     Paste {text="\x03\r\ny\x1b[2\x1b[201x\x1b"; line_count=2; collapsed=false};
-    Paste {text="two"; line_count=1; collapsed=false}; Key_enter; Key_ctrl 'k' ] in
+    Paste {text="two"; line_count=1; collapsed=false}; Key_enter; Key_ctrl 'k'; Key_esc; Key_ctrl 'c' ] in
   check "one-shot and streamed events agree" (parse_bytes sequence = expected);
   for i = 0 to String.length sequence do
     let parser = Input_parser.create () in

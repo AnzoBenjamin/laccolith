@@ -14,10 +14,20 @@ let exchange (e : Store.journal_entry) =
       Tool_exchange {call_id=Types.Id.call id; tool_name; arguments; result}
   | _ -> raise (Workspace_state.Unsafe_state "invalid journal tool exchange")
 
+type entry = { scope : string option; item : transcript_item; cancelled : bool }
+type history = entry list
+
 let rec drop_turn = function
   | [] -> []
-  | (_, User_msg _) :: rest -> rest
+  | {item=User_msg _; _} :: rest -> rest
   | _ :: rest -> drop_turn rest
+
+(* Keep the cancelled turn visible locally and rewindable, but never include
+   it in another provider request. Preserve scope changes as barriers. *)
+let rec cancel_turn = function
+  | [] -> []
+  | ({item=User_msg _; _} as e) :: rest -> {e with cancelled=true} :: rest
+  | e :: rest -> {e with cancelled=true} :: cancel_turn rest
 
 (* Policy can complete reads before writes. Restore provider order within
    each batch without coalescing consecutive tool-only model steps. *)
@@ -29,14 +39,12 @@ let ordered_batch order exchanges =
     | _ -> max_int in
   List.stable_sort (fun a b -> compare (rank a) (rank b)) exchanges
 
-type history = (string option * transcript_item) list
-
 (* Checkpoints only occur between turns. The latest turn is first so rewind
    can discard it without rebuilding everything that preceded it. *)
 let extend history entries =
   let transcript = ref history and order = ref [] and items = ref [] in
   let staged = ref None and current = ref None in
-  let push item = transcript := (!current,item) :: !transcript in
+  let push item = transcript := {scope= !current; item; cancelled=false} :: !transcript in
   let flush () =
     if !items <> [] then (
       push Step_boundary;
@@ -59,7 +67,7 @@ let extend history entries =
            tool calls back to the model after acknowledging an unknown effect.
            A rewind may not remove this barrier. *)
         flush (); current := None; staged := None;
-        transcript := List.map (fun (_,item) -> None,item) !transcript
+        transcript := List.map (fun e -> {e with scope=None}) !transcript
     | "rewind" -> flush (); transcript := drop_turn !transcript
     | "run_event.v1" ->
         (match Journal_codec.decode_event e.payload with
@@ -67,6 +75,7 @@ let extend history entries =
              flush ();
              order := List.map (fun (r : State_machine.tool_request) ->
                  Types.Id.to_string r.call_id) batch
+         | Ok (Turn_stopped Cancelled) -> flush (); transcript := cancel_turn !transcript
          | _ -> ())
     | _ -> ()) entries;
   flush ();
@@ -76,15 +85,22 @@ let items ?scope history =
   (* A destination or trust change starts a new provider context, without
      rewriting audit history or joining fragments of unrelated tool batches. *)
   let rec eligible acc = function
-    | (tag,item) :: rest when scope = None || tag = scope -> eligible (item :: acc) rest
+    | e :: rest when scope = None || e.scope = scope ->
+        if scope <> None && e.cancelled then eligible acc rest
+        else eligible (e.item :: acc) rest
     | _ -> acc in
   eligible [] history
 
 let project ?scope entries = items ?scope (extend [] entries)
 
 let last_prompt ~scope entries =
-  List.find_map (function User_msg text -> Some text | _ -> None)
-    (List.rev (project ~scope entries))
+  (* Do not silently reexecute an earlier prompt if the latest was cancelled. *)
+  let rec latest = function
+    | [] -> None
+    | e :: _ when e.cancelled || e.scope <> Some scope -> None
+    | {item=User_msg text; _} :: _ -> Some text
+    | _ :: rest -> latest rest in
+  latest (extend [] entries)
 
 let chat history =
   let open Laccolith_tui.Tui_model in

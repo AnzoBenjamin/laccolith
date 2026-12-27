@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define LACCOLITH_SYS_ABI_VERSION 3
+#define LACCOLITH_SYS_ABI_VERSION 4
 
 typedef enum {
     LACCOLITH_OK = 0,
@@ -94,6 +94,16 @@ int32_t laccolith_sys_run_process_v3(
     int32_t pty,
     int32_t retained_lock_fd, /* -1 unless a supervised installer holds a lock */
     laccolith_sys_proc_result_t *out_res
+);
+
+/* Optional synchronous parent-side poll. Nonzero requests process-group
+   termination with the same cleanup checks as a timeout. */
+typedef int (*laccolith_sys_cancel_fn)(void *userdata);
+int32_t laccolith_sys_run_process_v4(
+    const char *cwd, const char *const *argv, uint32_t timeout_ms,
+    size_t max_output_bytes, const char *const *envp, int32_t pty,
+    int32_t retained_lock_fd, laccolith_sys_cancel_fn should_cancel,
+    void *userdata, laccolith_sys_proc_result_t *out_res
 );
 
 int32_t laccolith_sys_term_enter_raw(void);

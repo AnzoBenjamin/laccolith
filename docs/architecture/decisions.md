@@ -575,3 +575,31 @@ Verify the caller's selected backend against the detected backend.
 A sandboxed arbitrary command produces an observation. The built-in Dune
 profile additionally needs a read-only source mount, separate scratch space
 and a controlled environment. Seatbelt cannot provide that profile here.
+
+## ADR-023 — Per-operation deadlines and explicit model cancellation
+
+Keep the step index for attempt identity and replay. Remove the eight-step
+cutoff and impose no overall turn timer. The host chooses a deadline for each
+model request (300,000 ms) and each shell command (600,000 ms). CLI flags
+override environment values. The host validates both before dispatch and
+includes the command deadline in the approval preview and process admission.
+Neither project instructions nor tool arguments can change these limits.
+Existing context, request size and authorization checks apply at every step.
+
+Poll for cancellation while waiting for a response, including before the
+first byte. HTTP uses libcurl's progress callback. The supervised provider
+uses the optional parent-side poll in process ABI v4, which retains the v3
+entry point. Require observed process cleanup before accepting a local stop.
+
+An explicit user stop of an admitted request abandons that attempt locally.
+Atomically record `Turn_stopped Cancelled`, `attempt_cancelled_local.v1` with
+its ID, any observed usage and the turn outcome. Release only that attempt.
+This neither confirms remote cancellation nor rules out charges. Discard
+partial tool calls and exclude the entire cancelled turn from subsequent
+provider requests while retaining local history, receipts and disclosure
+boundaries. Earlier effects remain in force. Reexecution refuses a cancelled
+latest prompt. No automatic retry occurs.
+
+This narrows ADR-019 and ADR-020 only for explicit local cancellation.
+Timeouts, unexpected disconnects, crashes after admission, unconfirmed bridge
+cleanup and old ambiguous records retain the unknown-outcome recovery path.

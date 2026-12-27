@@ -1,3 +1,4 @@
+module Agent_timeouts = Agent_timeouts
 module Config_trust = Config_trust
 module Process_record = Process_record
 module Workspace_tools = Workspace_tools

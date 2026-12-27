@@ -53,3 +53,9 @@ val stream_live :
   timeout_ms:int ->
   on_event:(normalized_event -> bool) ->
   Laccolith_sys.Http.stream_result
+
+(** As [stream_live], with a cancellation poll independent of decoded events. *)
+val stream_live_cancellable :
+  should_cancel:(unit -> bool) -> dialect:dialect -> url:string ->
+  headers:string array -> body:string -> timeout_ms:int ->
+  on_event:(normalized_event -> bool) -> Laccolith_sys.Http.stream_result

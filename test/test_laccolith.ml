@@ -249,7 +249,19 @@ let test_laccolith_sys () =
              ~timeout_ms:75 ~max_output_bytes:1024 with
      | Ok out -> out.timed_out && out.cleanup_observed
      | Error _ -> false);
-  check "zig sys abi version = 3" (Laccolith_sys.abi_version () = 3);
+  check "zig sys abi version = 4" (Laccolith_sys.abi_version () = 4);
+  let poll_child should_cancel =
+    Laccolith_sys.Proc.run_cancellable ~cwd:"/tmp" ~should_cancel
+      ~argv:[|"/bin/sh"; "-c"; "exec 1>&- 2>&-; exec sleep 2"|]
+      ~timeout_ms:1000 ~max_output_bytes:1024 in
+  let polls = ref 0 in
+  check "cancel after output closes is distinct from timeout"
+    (match poll_child (fun () -> incr polls; !polls >= 5) with
+     | Ok (out, true) -> not out.timed_out && out.cleanup_observed
+     | _ -> false);
+  let exception Poll_error in
+  check "poll exceptions propagate after cleanup"
+    (try ignore (poll_child (fun () -> raise Poll_error)); false with Poll_error -> true);
   Unix.putenv "LAC_FIXTURE_SECRET" "deliberate-test-value";
   check "child receives only the explicit process environment"
     (match Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:[|"sh"; "-c";

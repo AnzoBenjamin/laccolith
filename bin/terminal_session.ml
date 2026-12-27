@@ -1,6 +1,6 @@
 open Cli_common
 
-let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
+let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
   match Laccolith_sys.Term.enter_raw () with
   | Error e ->
       Printf.eprintf "laccolith tui unavailable: %s (requires interactive TTY)\n"
@@ -152,12 +152,24 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
             |> refresh_drawer
           in
           let input = Input_parser.create () in
+          let queued = ref [] in
           let read_events timeout_ms =
             let bytes = Laccolith_sys.Term.read_input ~timeout_ms in
             let events = Input_parser.feed input bytes in
             if timeout_ms = 0 && Input_parser.waiting_for_escape input then
               events @ Input_parser.feed input (Laccolith_sys.Term.read_input ~timeout_ms:30)
             else events in
+          (* A submit or cancel may share a terminal read with the next
+             prompt. Never replay queued typing into an approval modal. *)
+          let next_events timeout_ms = match !queued with
+            | [] -> read_events timeout_ms
+            | keys -> queued := []; keys in
+          let should_cancel () =
+            let rec scan = function
+              | (Input_parser.Key_esc | Key_ctrl 'c') :: rest -> queued := rest; true
+              | _ :: rest -> scan rest
+              | [] -> false in
+            scan (next_events 0) in
           let wait_for_approval (m : Tui_model.model) =
             let rec modal_loop cur =
               let rendered, frame = Tui_model.render cur in
@@ -221,32 +233,30 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
                   live := updated;
                   ignore (Laccolith_sys.Term.write_sync frame)
                 in
+                let interruption = ref "Outcome uncertain" in
                 let stream (ev : Providers.normalized_event) =
-                  let keys = read_events 0 in
-                  if List.exists (function Input_parser.Key_esc | Key_ctrl 'c' -> true | _ -> false) keys then false
-                  else (
-                    (match ev with
-                    | Text_delta d ->
-                        Buffer.add_string text d;
-                        live := { !live with streaming_reply=Some (Disclosure_policy.text (Buffer.contents text));
-                          status_flash=Some "Streaming (Esc to cancel)" };
-                        draw ()
-                    | Usage u ->
-                        let input = match route.dialect, u.input_tokens with
-                          | Anthropic_messages, Some n ->
-                              (match u.cache_read_tokens, u.cache_write_tokens with
-                               | Some r, Some w -> Some (n + r + w) | _ -> None)
-                          | _, input -> input in
-                        let pct = match input, u.cache_read_tokens with
-                          | Some n, Some cached when n > 0 -> Some (min 100 (100 * cached / n))
-                          | _ -> None in
-                        let used_tokens = match Tui_model.selected_limit !live with
-                          | Some (Input_limit _) -> input
-                          | Some (Context_window _) | None ->
-                              Option.bind input (fun i -> Option.map ((+) i) u.output_tokens) in
-                        live := { !live with used_tokens; cache_hit_pct=pct }
-                    | _ -> ());
-                    true)
+                  match ev with
+                  | Text_delta d ->
+                      Buffer.add_string text d;
+                      live := { !live with streaming_reply=Some (Disclosure_policy.text (Buffer.contents text));
+                        status_flash=Some "Streaming (Esc to cancel)" };
+                      draw ()
+                  | Usage u ->
+                      let input = match route.dialect, u.input_tokens with
+                        | Anthropic_messages, Some n ->
+                            (match u.cache_read_tokens, u.cache_write_tokens with
+                             | Some r, Some w -> Some (n + r + w) | _ -> None)
+                        | _, input -> input in
+                      let pct = match input, u.cache_read_tokens with
+                        | Some n, Some cached when n > 0 -> Some (min 100 (100 * cached / n))
+                        | _ -> None in
+                      let used_tokens = match Tui_model.selected_limit !live with
+                        | Some (Input_limit _) -> input
+                        | Some (Context_window _) | None ->
+                            Option.bind input (fun i -> Option.map ((+) i) u.output_tokens) in
+                      live := { !live with used_tokens; cache_hit_pct=pct }
+                  | Uncertain_disconnect message -> interruption := Disclosure_policy.text message
+                  | _ -> ()
                 in
                 let reply s =
                   Buffer.clear text;
@@ -278,10 +288,12 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
                     status_flash=Some out.summary };
                   draw ()
                 in
-                let result = Engine.run ~metadata ~view ~ctx:!ctx_ref ~route ~scope ~prefix ~rules
-                  ~prompt:expanded_prompt {stream;reply;approve;reused;tool} in
+                let result = Engine.run ~timeouts ~metadata ~view ~ctx:!ctx_ref ~route ~scope ~prefix ~rules
+                  ~prompt:expanded_prompt {should_cancel;stream;reply;approve;reused;tool} in
                 refresh_drawer { !live with streaming_reply=None;pending_prompt=None;
-                  status_flash=Some (Engine.label result) })
+                  status_flash=Some (match result with
+                    | Uncertain -> !interruption ^ " · run laccolith inspect " ^ !ctx_ref.session_id
+                    | _ -> Engine.description result) })
           in
           let switch_session next mode (m : Tui_model.model) status =
             Approval_rules.clear rules;
@@ -441,7 +453,7 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
             | Tui_model.Action_shell_escape cmd ->
                 Approval_rules.clear rules;
                 let arguments_json = Yojson.Basic.to_string (`Assoc ["command", `String cmd]) in
-                let out = match Tool_dispatch.prepare !ctx_ref ~name:"run_command" ~arguments_json with
+                let out = match Tool_dispatch.prepare ~timeouts !ctx_ref ~name:"run_command" ~arguments_json with
                   | Error message -> {Tool_dispatch.ok=false; summary=message; detail=message;
                       output_for_model=message; card_kind=`Shell; target_rel_path=None}
                   | Ok proposal -> proposal.apply () in
@@ -493,15 +505,16 @@ let run_tui ?resume_session_id (caps : Laccolith_sys.capabilities) =
                   match m_rendered.pending_prompt with
                   | Some prompt -> loop (run_agent_turn m_rendered prompt)
                   | None ->
-                      let evs = read_events 50 in
+                      let evs = next_events 50 in
                       if evs = [] then loop m_rendered
                       else
-                        let m_next =
-                          List.fold_left (fun (prev : Tui_model.model) event ->
-                            let next = Tui_model.handle_event prev event in
-                            if prev.model_label <> next.model_label then Approval_rules.clear rules;
-                            next) m_rendered evs
-                        in
-                        loop m_next)
+                        let rec handle (prev : Tui_model.model) = function
+                          | [] -> prev
+                          | event :: rest ->
+                              let next = Tui_model.handle_event prev event in
+                              if prev.model_label <> next.model_label then Approval_rules.clear rules;
+                              if next.pending_prompt <> None then (queued := rest; next)
+                              else handle next rest in
+                        loop (handle m_rendered evs))
           in
           loop m0)

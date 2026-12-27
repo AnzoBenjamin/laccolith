@@ -21,8 +21,11 @@ def progress(label):
 
 cli = Path(sys.argv[1]).resolve()
 requests = []
+models = []
 started = threading.Event()
 release = threading.Event()
+silent = threading.Event()
+release_silent = threading.Event()
 
 
 def event(value):
@@ -44,19 +47,36 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append(body["messages"])
+        models.append(body["model"])
         last = body["messages"][-1]
         text = last.get("content", "").split("\n")[0]
+        if text == "silent-request":
+            silent.set()
+            release_silent.wait(15)
+            return
+        if text == "unexpected-disconnect":
+            return
+        if text == "model-timeout":
+            time.sleep(2)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         try:
             if text == "cancel-me":
-                self.wfile.write(event({"choices": [{"index": 0, "delta": {"content": "waiting"}}],
+                delta = {"content": "waiting", "tool_calls": [{"index": 0, "id": "partial",
+                         "type": "function", "function": {"name": "delete_file", "arguments": '{"path":"foo'}}]}
+                self.wfile.write(event({"choices": [{"index": 0, "delta": delta}],
                                         "usage": {"prompt_tokens": 21, "completion_tokens": 4}}))
                 self.wfile.flush()
                 started.set()
                 release.wait(10)
-            if text == "interrupt-command":
+            if text in ("timeout-pipe", "timeout-pty"):
+                delta = {"tool_calls": [{"index": 0, "id": "slow", "type": "function",
+                         "function": {"name": "run_command", "arguments": json.dumps({
+                             "command": "sleep 3", "mode": text.split("-")[1]})}}]}
+                reason = "tool_calls"
+            elif text == "interrupt-command":
                 delta = {"tool_calls": [{"index": 0, "id": "interrupt", "type": "function",
                          "function": {"name": "run_command", "arguments": json.dumps({
                              "command": "echo ran >> marker; sleep 1"})}}]}
@@ -144,8 +164,8 @@ class Terminal:
                 except BlockingIOError:
                     pass
 
-    def wait(self, needle):
-        until = time.monotonic() + 10
+    def wait(self, needle, timeout=10):
+        until = time.monotonic() + timeout
         while needle not in self.buf:
             remaining = until - time.monotonic()
             assert remaining > 0 and select.select([self.master], [], [], remaining)[0], (needle, self.buf[-1500:])
@@ -181,7 +201,7 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
     cwd = Path(home, "repo").resolve()
     cwd.mkdir()
     (cwd / "foo").write_text("old-tool-result")
-    env = {"HOME": home, "PATH": os.environ["PATH"], "NO_PROXY": "*", "TERM": "xterm"}
+    env = {"HOME": home, "TMPDIR": home, "PATH": os.environ["PATH"], "NO_PROXY": "*", "TERM": "xterm"}
     opts = dict(cwd=cwd, env=env)
 
     # Force both PTY queues past capacity: the peer writes a large frame
@@ -230,6 +250,18 @@ assert os.read(0, 1) == bytes([3])
 
     run("provider", "add", "local", "--dialect", "openai_chat_completions", "--model", "local",
         "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--credential-ref", "none")
+    env.update(LACCOLITH_MODEL_TIMEOUT_MS="1750", LACCOLITH_COMMAND_TIMEOUT_MS="3050")
+    assert "model 1750 ms · command 3050 ms" in run("doctor")
+    assert "model 1750 ms · command 3050 ms" in run("--capabilities")
+    assert "model 123 ms · command 456 ms" in run("--model-timeout-ms", "123", "doctor", "--command-timeout-ms", "456")
+    env["LACCOLITH_MODEL_TIMEOUT_MS"] = "bad"
+    run("-p", "never-dispatched", "--json", code=2)
+    assert "model 27 ms · command 3050 ms" in run("doctor", "--model-timeout-ms", "27")
+    env.pop("LACCOLITH_MODEL_TIMEOUT_MS")
+    env["LACCOLITH_COMMAND_TIMEOUT_MS"] = "0"
+    run("-p", "never-dispatched", "--json", code=2)
+    env.pop("LACCOLITH_COMMAND_TIMEOUT_MS")
+    assert not requests
     # A file mention never grants workspace disclosure. Redacted data is
     # withheld on both live continuations and history re-use after revocation.
     (cwd / "report.txt").write_text("trusted-only\nAPI_TOKEN=PlantedMarker1234\n")
@@ -237,6 +269,17 @@ assert os.read(0, 1) == bytes([3])
     rows("-p", "first launch", "--json")
     assert "trusted=true" in run("trust", "inspect")
     assert "Use the provided workspace tools" in requests[-1][0]["content"]
+    for flag in ("--model-timeout-ms", "--command-timeout-ms"):
+        rows("-p", flag, "--json")
+        assert requests[-1][-1]["content"].startswith(flag)
+    before = len(requests)
+    timed_out = rows("--model-timeout-ms", "150", "-p", "model-timeout", "--json", code=6)
+    assert any(e["event"] == "uncertain_disconnect" and "timed out after 150 ms" in e["message"]
+               for e in timed_out), timed_out
+    timeout_sid = timed_out[0]["session_id"]
+    assert json.loads(run("inspect", timeout_sid))["pending_effects"] == 1
+    rows("resume", timeout_sid, "-p", "do not retry", "--json", code=6)
+    assert len(requests) == before + 1
     run("trust", "revoke")
     before = len(requests)
     rows("-p", "attach @report.txt", "--json", code=3)
@@ -304,7 +347,36 @@ assert os.read(0, 1) == bytes([3])
     def proposals(seen):
         return [e for e in seen if e["event"] == "approval_required"]
 
+    def check_timeout(sid, origin, is_pty, limit):
+        journal = rows("replay", sid, "--json")
+        [admission] = [json.loads(r["payload"]) for r in journal if r.get("kind") == "process_admitted.v1"]
+        [result] = [json.loads(r["payload"]) for r in journal if r.get("kind") == "process_result.v1"]
+        assert (admission["origin"], admission["pty"], admission["timeout_ms"]) == (origin, is_pty, limit)
+        assert result["operation_id"] == admission["operation_id"]
+        assert result["timed_out"] and result["cleanup_observed"], result
+        assert json.loads(run("inspect", sid))["pending_effects"] == 0
+
+    env["LACCOLITH_COMMAND_TIMEOUT_MS"] = "125"
+    for mode in ("pipe", "pty"):
+        slow = review("timeout-" + mode, ["approve"], 0)
+        assert "Command timeout 125 ms" in proposals(slow)[0]["preview"]
+        assert [r["ok"] for r in slow if r["event"] == "tool_executed"] == [False]
+        assert "timed_out=true" in requests[-1][-1]["content"]
+        check_timeout(slow[0]["session_id"], "model", mode == "pty", 125)
+    shell_sid = rows("-p", "shell test", "--json")[0]["session_id"]
+    shell = Terminal(opts, "resume", shell_sid, "--command-timeout-ms", "175")
+    try:
+        shell.wait(b"Resumed session")
+        shell.send(b"!sleep 3\r")
+        shell.wait(b"timed out")
+    finally:
+        shell.close()
+        env.pop("LACCOLITH_COMMAND_TIMEOUT_MS")
+    check_timeout(shell_sid, "local", False, 175)
+    progress("model and command deadlines, overrides, shell and PTY cleanup passed")
+
     seen = review("repeat", ["always"], 0)
+    assert "Command timeout 600000 ms" in proposals(seen)[0]["preview"]
     assert len(proposals(seen)) == 1 and sum(e["event"] == "tool_executed" for e in seen) == 2
     assert any(e["event"] == "approval_reused" for e in seen)
     repeat_sid = seen[0]["session_id"]
@@ -642,33 +714,159 @@ assert os.read(0, 1) == bytes([3])
     request = json.dumps(requests[-1])
     assert "keep-me" in request and "discard-this-turn" not in request and "old-tool-result" not in request, request
     assert "old-tool-result" in run("replay", sid, "--json")  # audit history survives rewind
+    # The first provider sends no headers or body. Do not unblock it until
+    # after a second request succeeds on the same session and model.
     tui = Terminal(opts, "resume", sid)
     try:
         tui.wait(b"Resumed session")
+        before = len(requests)
+        tui.send(b"never-send\r\x1b[99;5uqueued-prompt\r")
+        tui.wait(b"cancelled")
+        tui.wait(b"completed")
+        assert len(requests) == before + 1 and "never-send" not in json.dumps(requests[-1])
+        assert "queued-prompt" in requests[-1][-1]["content"]
+        before = len(requests)
+        tui.send(b"silent-request\r")
+        assert silent.wait(5)
+        tui.send(b"\x1b")
+        tui.wait(b"cancelled", timeout=3)
+        state = json.loads(run("inspect", sid))
+        assert state["phase"] == "cancelled" and state["pending_effects"] == 0, state
+        tui.send(b"same-model\r")
+        tui.wait(b"completed")
+        assert len(requests) == before + 2 and models[-1] == "local"
+        assert "same-model" in requests[-1][-1]["content"]
+        assert "keep-me" in json.dumps(requests[-1]) and "silent-request" not in json.dumps(requests[-1])
+        release_silent.set()
+        # Partial text and usage received before Ctrl+C must never admit
+        # tools or leave a pending attempt. Try the picker before resuming.
         tui.send(b"cancel-me\r")
         assert started.wait(8)
         tui.wait(b"waiting")
-        tui.send(b"\x1b")
-        release.set()
-        tui.wait(b"uncertain")
+        tui.send(b"\x03/models\r")
+        tui.wait(b"cancelled", timeout=3)
+        tui.wait(b"Select a model")
+        tui.send(b"other\r")
+        tui.wait(b"Switched model to other")
+        tui.send(b"new-model\r")
+        tui.wait(b"completed")
+        assert models[-1] == "other" and "new-model" in requests[-1][-1]["content"]
+        assert len(requests) == before + 4 and "keep-me" not in json.dumps(requests[-1])
+        assert "cancel-me" not in json.dumps(requests[-1])
     finally:
+        release_silent.set()
         release.set()
         tui.close()
     status = json.loads(run("inspect", sid))
-    assert status["status"] == "uncertain" and status["pending_effects"] == 1, status
+    assert status["phase"] == "completed" and status["pending_effects"] == 0, status
     journal = rows("replay", sid, "--json")
-    assert any(r.get("kind") == "attempt_uncertain" for r in journal)
+    assert sum(r.get("kind") == "attempt_cancelled_local.v1" for r in journal) == 2
+    assert not any(r.get("kind") == "attempt_uncertain" for r in journal)
+    assert not any(r.get("kind") == "approval_requested.v1" for r in journal)
+    assert (cwd / "foo").read_text() == "old-tool-result"
     usage = [json.loads(r["payload"]) for r in journal if r.get("kind") == "usage.v1"
              and json.loads(r["payload"])["input"] is not None]
     assert len(usage) == 1 and usage[0]["input"] == 21, usage
+    progress("silent and mid-stream cancellation, follow-up prompts and model switch passed")
+
+    # SIGINT while the server has sent no bytes must leave a resumable
+    # session even when the next prompt comes from a new CLI process.
+    silent.clear()
+    release_silent.clear()
     before = len(requests)
+    with subprocess.Popen([cli, "-p", "silent-request", "--json"], text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, **opts) as child:
+        try:
+            assert silent.wait(5)
+            child.send_signal(signal.SIGINT)
+            stdout, stderr = child.communicate(timeout=5)
+            assert child.returncode == 5, (child.returncode, stdout, stderr)
+            ended = json.loads(stdout.splitlines()[-1])
+            assert ended["status"] == "cancelled" and ended["provider_outcome"] == "unknown", ended
+            stopped = ended["session_id"]
+            assert json.loads(run("inspect", stopped))["pending_effects"] == 0
+            run("reexecute", stopped, "--confirm", "--json", code=3)
+            rows("resume", stopped, "-p", "new-process", "--json")
+            assert len(requests) == before + 2 and "silent-request" not in json.dumps(requests[-1])
+        finally:
+            release_silent.set()
+            if child.poll() is None:
+                child.kill()
+    progress("headless SIGINT before response and fresh-process resume passed")
+
+    # The supervised provider can be silent even after closing both pipes.
+    # Verify cancellation reaps the child and discards its partial response.
+    bridge = Path(home, "bridge.py")
+    bridge.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+path = pathlib.Path(sys.argv[2])
+messages = json.loads(path.read_text())["messages"]
+if messages[-1]["content"].startswith("stalled-bridge"):
+    print(json.dumps({"type": "usage", "prompt_tokens": 7}), flush=True)
+    print(json.dumps({"type": "usage", "completion_tokens": 3}), flush=True)
+    os.close(1)
+    os.close(2)
+    pathlib.Path("bridge-started").write_text(json.dumps([os.getpid(), str(path)]))
+    time.sleep(15)
+else:
+    assert "stalled-bridge" not in json.dumps(messages)
+    print(json.dumps({"type": "text_delta", "text": "bridge-ok"}))
+    print(json.dumps({"type": "completed", "stop_reason": "stop"}))
+""")
+    bridge.chmod(0o700)
+    run("provider", "add", "bridge", "--dialect", "supervised_cli", "--model", "fixture",
+        "--base-url", f"cli://{bridge}", "--credential-ref", "none")
+    run("provider", "set-default", "bridge")
+    bridge_sid = rows("-p", "bridge-seed", "--json")[0]["session_id"]
+    bridge_tui = Terminal(opts, "resume", bridge_sid)
+    marker = cwd / "bridge-started"
+    try:
+        bridge_tui.wait(b"Resumed session")
+        bridge_tui.send(b"stalled-bridge\r")
+        until = time.monotonic() + 5
+        while not marker.exists():
+            assert time.monotonic() < until and bridge_tui.process.poll() is None
+            time.sleep(0.01)
+        bridge_tui.send(b"\x1bbridge-next\r")
+        bridge_tui.wait(b"cancelled", timeout=3)
+        bridge_tui.wait(b"completed")
+        pid, filename = json.loads(marker.read_text())
+        assert not Path(filename).exists()
+        try:
+            os.kill(pid, 0)
+            raise AssertionError("interrupted bridge is still alive")
+        except ProcessLookupError:
+            pass
+    finally:
+        bridge_tui.close()
+    assert json.loads(run("inspect", bridge_sid))["pending_effects"] == 0
+    journal = rows("replay", bridge_sid, "--json")
+    assert sum(r.get("kind") == "attempt_cancelled_local.v1" for r in journal) == 1
+    [usage] = [json.loads(r["payload"]) for r in journal if r.get("kind") == "usage.v1"]
+    assert usage["input"] == 7 and usage["output"] == 3, usage
+    bridge_timeout = rows("-p", "stalled-bridge", "--json", "--model-timeout-ms", "250", code=6)
+    assert any(e["event"] == "uncertain_disconnect" and "timed out after 250 ms" in e["message"]
+               for e in bridge_timeout)
+    assert json.loads(run("inspect", bridge_timeout[0]["session_id"]))["pending_effects"] == 1
+    run("provider", "set-default", "local")
+    progress("supervised provider cancellation, cleanup, follow-up and timeout passed")
+
+    # A lost connection without an explicit user cancellation still requires
+    # inspection and acknowledgement, including when selecting another model.
+    rows("resume", sid, "-p", "unexpected-disconnect", "--json", code=6)
+    status = json.loads(run("inspect", sid))
+    assert status["status"] == "uncertain" and status["pending_effects"] == 1, status
+    assert any(r.get("kind") == "attempt_uncertain" for r in rows("replay", sid, "--json"))
+    before = len(requests)
+    env["LACCOLITH_MODEL"] = "other"
     assert rows("resume", sid, "-p", "retry", "--json", code=6)[-1]["status"] == "uncertain"
+    env.pop("LACCOLITH_MODEL")
     assert len(requests) == before
     [attempt] = status["pending"]
     assert attempt["kind"] == "provider" and attempt["resolvable"]
     run("resolve", sid, attempt["operation_id"], "--acknowledge-unknown", "--json")
     assert len(requests) == before and json.loads(run("inspect", sid))["pending_effects"] == 0
     rows("resume", sid, "-p", "fresh context", "--json")
-    assert len(requests) == before + 1 and "cancel-me" not in json.dumps(requests[-1])
+    assert len(requests) == before + 1 and "unexpected-disconnect" not in json.dumps(requests[-1])
     server.shutdown()
 print("session fixtures: scoped Always, revocation, ownership, rewind, reexecution and cancellation passed")

@@ -73,6 +73,39 @@ reported output maximum is sent using the selected dialect’s request field;
 Anthropic retains a default cap of 4,096, reduced by a lower reported maximum
 or half the combined window. Catalog prices are not measured costs.
 
+## Long turns, timeouts and cancellation
+
+An agent turn can make as many model calls as it needs. There is no fixed
+step count or total turn deadline. Each request can incur provider charges.
+Context limits, the local request size cap and tool approvals still apply.
+
+| Operation | Default | CLI flag | Environment variable |
+|---|---|---|---|
+| Each model request, including streaming or a supervised provider | 5 minutes | `--model-timeout-ms` | `LACCOLITH_MODEL_TIMEOUT_MS` |
+| Each shell command, including pipe, PTY and `!cmd` | 10 minutes | `--command-timeout-ms` | `LACCOLITH_COMMAND_TIMEOUT_MS` |
+
+Use whole milliseconds from 1 through 2147483647. Flags override the
+environment for that invocation. Use them with `tui`, `-p`, `resume` or `reexecute`.
+Run `doctor` to check the effective values. Discovery, diagnostics and
+verification have separate deadlines.
+
+```sh
+export LACCOLITH_MODEL_TIMEOUT_MS=900000
+export LACCOLITH_COMMAND_TIMEOUT_MS=1800000
+laccolith doctor
+laccolith tui --model-timeout-ms 600000
+laccolith -p 'Review the build logs' --json --command-timeout-ms 120000
+```
+
+While waiting for a model, press `Esc` or `Ctrl+C` in the TUI, even before
+the first response arrives. Send another prompt immediately or use `/models`
+to switch models. In headless mode, `Ctrl+C` during a model request exits
+with code 5. Resume with `laccolith resume ID`. A local cancellation leaves
+remote completion and billing unknown. Laccolith keeps the turn in local
+history, excludes it from future requests and never retries it automatically.
+Earlier completed turns remain available within the same disclosure scope.
+Already executed tools and edits stay in effect.
+
 ## Review actions
 
 Start `"$cli" tui`. On a proposal, press `d` to page through the change,
@@ -119,6 +152,16 @@ and refuses any remaining pending effect. `reexecute ID --confirm --json` makes
 a new request from the last retained prompt, not a replay of recorded results.
 Prior context is withheld when trust, destination or credential scope changed.
 
+If a previous version left a session blocked after cancellation, or a model
+request timed out or disconnected, close the active session and run
+`laccolith inspect ID`. For a pending provider operation marked
+`"resolvable":true`, use its `operation_id` as `OP` below if you accept that
+the provider may have processed the request. This resets provider context.
+
+```sh
+laccolith resolve ID OP --acknowledge-unknown --json
+laccolith resume ID
+```
 
 `verify --json` runs the built-in Dune test profile with read-only source
 and private scratch space on qualified Linux hosts. It reports unavailable

@@ -52,7 +52,39 @@ let run store ws_handle =
   compare ();
   append ["rewind","conversation"];
   compare ();
+  let _,prior,entries = full () in
+  let previous_prompt = Session_history.last_prompt ~scope:"scope" entries in
+  let cancel scope =
+    let call_id = Laccolith_core.Types.Id.call "read" in
+    append [Recovery.event_row (User_prompt "interrupted"); "disclosure_scope.v1",scope;
+      "user_prompt","interrupted";
+      Recovery.event_row (Model_tool_batch [{call_id; name="read_file"; risk=Read_only; summary="read"}]);
+      "assistant_reply","reading";
+      Recovery.event_row (Tool_completed {call_id;outcome=Tool_ok "contents"});
+      "tool_exchange",{|{"call_id":"read","tool":"read_file","args":"{}","result":"contents"}|};
+      "attempt_admitted","cancel-me"; Recovery.event_row (Turn_stopped Cancelled);
+      "attempt_cancelled_local.v1","cancel-me"; "turn_stopped","cancelled"];
+    compare () in
+  cancel "scope";
+  let _,after,entries = full () in
+  check "only the interrupted turn is omitted from provider context" (after=prior);
+  check "local transcript retains prompt, reply and tool batch"
+    (List.length (Session_history.project entries) = List.length prior + 4);
+  check "no fallback to an earlier prompt for reexecution"
+    (previous_prompt <> None && Session_history.last_prompt ~scope:"scope" entries = None);
+  append ["rewind","conversation"];
+  compare ();
+  let _,after,entries = full () in
+  check "rewind removes only the cancelled turn"
+    (after=prior && Session_history.project entries = prior &&
+     Session_history.last_prompt ~scope:"scope" entries = previous_prompt);
+  cancel "other";
+  let _,after,_ = full () in
+  check "a cancelled prompt preserves the scope boundary" (after=[]);
+  append ["rewind","conversation"];
+  compare ();
   append ["attempt_admitted","unfinished"];
+  append ["attempt_cancelled_local.v1","cancel-me"];
   check "open suffix is never checkpointed" ((Result.get_ok (Session_view.load cursor ctx)).pending=["unfinished"]);
   append ["attempt_settled","unfinished"];
   compare ();

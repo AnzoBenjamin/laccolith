@@ -153,6 +153,30 @@ CAMLprim value caml_laccolith_sys_try_lock(value dirfd) {
     return Val_int(fd);
 }
 
+/* These pointers refer to CAMLparam/CAMLlocal roots on the calling thread.
+   Only read them with the runtime held. Defer exceptions until the native
+   transfer or child has been cleaned up. */
+typedef struct {
+    value *should_cancel;
+    value *exception;
+    int cancelled;
+} cancel_ctx_t;
+
+static int poll_cancel(void *userdata) {
+    cancel_ctx_t *ctx = userdata;
+    if (ctx->cancelled) return 1;
+    caml_acquire_runtime_system();
+    value answer = caml_callback_exn(*ctx->should_cancel, Val_unit);
+    if (Is_exception_result(answer)) {
+        *ctx->exception = Extract_exception(answer);
+        ctx->cancelled = 1;
+    } else {
+        ctx->cancelled = Bool_val(answer);
+    }
+    caml_release_runtime_system();
+    return ctx->cancelled;
+}
+
 /* --- Process-Group Supervision --- */
 int laccolith_openpty(int fds[2]) {
     return openpty(&fds[0], &fds[1], NULL, NULL, NULL);
@@ -181,7 +205,7 @@ CAMLprim value caml_laccolith_sys_run_process(
     value v_cwd, value v_argv, value v_timeout_ms, value v_max_bytes, value v_options
 ) {
     CAMLparam5(v_cwd, v_argv, v_timeout_ms, v_max_bytes, v_options);
-    CAMLlocal3(v_res, v_stdout, v_stderr);
+    CAMLlocal5(v_res, v_stdout, v_stderr, v_poll, v_exception);
 
     mlsize_t argc = Wosize_val(v_argv);
     const char **c_argv = (const char **)calloc(argc + 1, sizeof(char *));
@@ -205,8 +229,16 @@ CAMLprim value caml_laccolith_sys_run_process(
     memset(&res, 0, sizeof(res));
 
     int retained_lock_fd = Int_val(Field(v_options, 2));
+    value callback = Field(v_options, 3);
+    laccolith_sys_cancel_fn check = NULL;
+    if (Is_block(callback)) {
+        v_poll = Field(callback, 0);
+        check = poll_cancel;
+    }
+    cancel_ctx_t ctx = { &v_poll, &v_exception, 0 };
     caml_release_runtime_system();
-    int32_t rc = laccolith_sys_run_process_v3(c_cwd, c_argv, timeout_ms, max_bytes, (const char *const *)envp, pty, retained_lock_fd, &res);
+    int32_t rc = laccolith_sys_run_process_v4(c_cwd, c_argv, timeout_ms, max_bytes,
+        (const char *const *)envp, pty, retained_lock_fd, check, &ctx, &res);
     caml_acquire_runtime_system();
 
     for (mlsize_t i = 0; i < count; ++i) free(envp[i]);
@@ -227,7 +259,8 @@ CAMLprim value caml_laccolith_sys_run_process(
     }
     laccolith_sys_free(res.stderr_buf);
 
-    v_res = caml_alloc_tuple(7);
+    if (v_exception != Val_unit) caml_raise(v_exception);
+    v_res = caml_alloc_tuple(8);
     Store_field(v_res, 0, Val_int((int)rc));
     Store_field(v_res, 1, Val_int((int)res.exit_code));
     Store_field(v_res, 2, Val_bool(res.timed_out != 0));
@@ -235,6 +268,7 @@ CAMLprim value caml_laccolith_sys_run_process(
     Store_field(v_res, 4, Val_bool(res.cleanup_observed != 0));
     Store_field(v_res, 5, v_stdout);
     Store_field(v_res, 6, v_stderr);
+    Store_field(v_res, 7, Val_bool(ctx.cancelled != 0));
     CAMLreturn(v_res);
 }
 
@@ -414,34 +448,40 @@ CAMLprim value caml_laccolith_sqlite_query(value v_db, value v_sql, value v_para
 /* --- libcurl HTTP/2 + SSE Streaming Bridge --- */
 
 typedef struct {
-    value cb;
-    int cancelled;
+    value *on_chunk;
+    cancel_ctx_t cancel;
 } curl_stream_ctx_t;
+
+static int curl_progress_cb(void *userdata, curl_off_t dltotal, curl_off_t dlnow,
+                            curl_off_t ultotal, curl_off_t ulnow) {
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    return poll_cancel(userdata);
+}
 
 static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     size_t total = size * nmemb;
     curl_stream_ctx_t *ctx = (curl_stream_ctx_t *)userdata;
-    if (ctx->cancelled) return 0;
+    if (ctx->cancel.cancelled) return 0;
 
     caml_acquire_runtime_system();
     value v_chunk = caml_alloc_string(total);
     if (total > 0) memcpy(Bytes_val(v_chunk), ptr, total);
-    value v_keep = caml_callback(ctx->cb, v_chunk);
-    int keep = Bool_val(v_keep);
-    caml_release_runtime_system();
-
-    if (!keep) {
-        ctx->cancelled = 1;
-        return 0;
+    value answer = caml_callback_exn(*ctx->on_chunk, v_chunk);
+    if (Is_exception_result(answer)) {
+        *ctx->cancel.exception = Extract_exception(answer);
+        ctx->cancel.cancelled = 1;
+    } else if (!Bool_val(answer)) {
+        ctx->cancel.cancelled = 1;
     }
-    return total;
+    caml_release_runtime_system();
+    return ctx->cancel.cancelled ? 0 : total;
 }
 
 CAMLprim value caml_laccolith_http_post_stream(
     value v_url, value v_headers, value v_body, value v_timeout_ms, value v_cb
 ) {
     CAMLparam5(v_url, v_headers, v_body, v_timeout_ms, v_cb);
-    CAMLlocal2(v_res, v_err);
+    CAMLlocal5(v_res, v_err, v_chunk_cb, v_poll, v_exception);
 
     char *url = strdup(String_val(v_url));
     size_t body_len = caml_string_length(v_body);
@@ -456,13 +496,14 @@ CAMLprim value caml_laccolith_http_post_stream(
     }
 
     long timeout_ms = Long_val(v_timeout_ms);
-    curl_stream_ctx_t ctx = { v_cb, 0 };
+    v_chunk_cb = Field(v_cb, 0);
+    v_poll = Field(v_cb, 1);
+    curl_stream_ctx_t ctx = { &v_chunk_cb, { &v_poll, &v_exception, 0 } };
     long http_status = 0;
     CURLcode code = CURLE_FAILED_INIT;
     char errbuf[CURL_ERROR_SIZE];
     errbuf[0] = '\0';
 
-    caml_register_generational_global_root(&ctx.cb);
     caml_release_runtime_system();
 
     CURL *curl = curl_easy_init();
@@ -474,6 +515,9 @@ CAMLprim value caml_laccolith_http_post_stream(
         if (hdrs != NULL) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_progress_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx.cancel);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         if (timeout_ms > 0) curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
@@ -483,17 +527,17 @@ CAMLprim value caml_laccolith_http_post_stream(
     }
 
     caml_acquire_runtime_system();
-    caml_remove_generational_global_root(&ctx.cb);
 
     if (hdrs != NULL) curl_slist_free_all(hdrs);
     free(url);
     free(body);
 
+    if (v_exception != Val_unit) caml_raise(v_exception);
     v_err = caml_copy_string(errbuf[0] ? errbuf : curl_easy_strerror(code));
     v_res = caml_alloc_tuple(4);
     Store_field(v_res, 0, Val_int((int)http_status));
     Store_field(v_res, 1, Val_int((int)code));
-    Store_field(v_res, 2, Val_bool(ctx.cancelled != 0));
+    Store_field(v_res, 2, Val_bool(ctx.cancel.cancelled != 0));
     Store_field(v_res, 3, v_err);
     CAMLreturn(v_res);
 }

@@ -99,15 +99,25 @@ versioned result event. Resumable agent workflows do **not** rely on
 process-local OCaml effect continuations (ADR-010); Eio uses OCaml 5 effects
 strictly at the host I/O edge.
 
+Step numbers identify attempts for replay. A turn has no fixed step or time
+limit. The host gives each model request five minutes and each shell command
+ten minutes by default. Flags and environment variables can override these
+deadlines independently. See [agent settings](../../README.md#long-turns-timeouts-and-cancellation).
+
+- **Cancel** during a model wait abandons the current attempt locally,
+  even before the first response byte. The provider may still finish or bill
+  the request. Prior tool effects and local history remain intact. The next
+  prompt omits the cancelled turn and respects existing disclosure boundaries.
 - **Replay** consumes recorded results without running live external effects.
 - **Inspect** reports reducer phase and pending effects without applying them.
 - **Resume** acquires exclusive session ownership, replays the full journal,
   drops unconsumed grants and reconciles file edits and durable publication
   plans. Command cleanup and provider completion cannot always be known after
-  interruption; those outcomes stay pending until acknowledged as unknown.
+  unexpected interruption. Those outcomes stay pending until acknowledged as unknown.
   Acknowledgement resets the provider context and never retries.
-- **Reexecute** uses the last retained prompt in a new live session. It is
-  separately confirmed because the request can be billable.
+- **Reexecute** uses the last retained prompt in a new live session and
+  refuses a cancelled latest turn. It requires separate confirmation because
+  the request can be billable.
 
 A command admission pins a digest of argv, mode, workspace/session and limits;
 its terminal record captures exit status, timeout, truncation and child-group

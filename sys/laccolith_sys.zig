@@ -48,7 +48,7 @@ fn statAtNofollow(dirfd: i32, path: [*:0]const u8) StatAtResult {
     }
 }
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 pub const Err = enum(i32) {
     ok = 0,
@@ -567,6 +567,21 @@ export fn laccolith_sys_run_process_v3(
     retained_lock_fd: c_int,
     out_res: ?*ProcResult,
 ) i32 {
+    return laccolith_sys_run_process_v4(cwd, argv, timeout_ms, max_output_bytes, envp, pty, retained_lock_fd, null, null, out_res);
+}
+
+export fn laccolith_sys_run_process_v4(
+    cwd: ?[*:0]const u8,
+    argv: ?[*:null]const ?[*:0]const u8,
+    timeout_ms: u32,
+    max_output_bytes: usize,
+    envp: [*:null]const ?[*:0]const u8,
+    pty: c_int,
+    retained_lock_fd: c_int,
+    should_cancel: ?*const fn (?*anyopaque) callconv(.c) c_int,
+    userdata: ?*anyopaque,
+    out_res: ?*ProcResult,
+) i32 {
     const out = out_res orelse return @intFromEnum(Err.invalid_path);
     out.* = std.mem.zeroes(ProcResult);
     out.exit_code = -1;
@@ -622,8 +637,9 @@ export fn laccolith_sys_run_process_v3(
     };
     var tmp_buf: [4096]u8 = undefined;
 
+    var cancelled = false;
     while (open_fds > 0) {
-        var wait_ms: c_int = -1;
+        var wait_ms: c_int = if (should_cancel != null) 50 else -1;
         if (timeout_ms > 0) {
             const now = monotonicMs();
             if (now >= deadline_ms) {
@@ -634,6 +650,10 @@ export fn laccolith_sys_run_process_v3(
             wait_ms = if (rem > 50) 50 else @intCast(rem);
         }
 
+        if (should_cancel) |check| {
+            cancelled = check(userdata) != 0;
+            if (cancelled) break;
+        }
         const prc = c.poll(&pfds, 2, wait_ms);
         if (prc < 0) {
             if (lastErrno() == .INTR) continue;
@@ -668,7 +688,7 @@ export fn laccolith_sys_run_process_v3(
 
     // EOF on both pipes does not imply exit. Keep enforcing the same deadline.
     var status: c_int = 0;
-    while (out.timed_out == 0) {
+    while (out.timed_out == 0 and !cancelled) {
         const rc = waitpid(pid, &status, c.W.NOHANG);
         if (rc == pid) {
             _ = kill(-pid, @intCast(@intFromEnum(c.SIG.KILL)));
@@ -686,6 +706,9 @@ export fn laccolith_sys_run_process_v3(
         if (timeout_ms > 0 and monotonicMs() >= deadline_ms) {
             out.timed_out = 1;
             break;
+        }
+        if (should_cancel) |check| {
+            if (check(userdata) != 0) break;
         }
         var req: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
         _ = c.nanosleep(&req, null);

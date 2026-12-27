@@ -74,6 +74,11 @@ Use `/revoke` to clear all rules. They last at most one hour in the live
 session, never survive restart, and clear on a trust, workspace or model
 switch. Shell syntax, publication and discard always require separate review.
 
+Multi-file edits require a fresh approval. The basis and result digests cover
+every file in order, including its path, contents and permissions. If one file
+changes before admission, the entire proposal expires. Each file installs
+separately, so another process can see intermediate states.
+
 `/undo` compensates the latest eligible file change; `/rewind` removes a
 conversation turn, not files or audit history. `/fork` branches history.
 `/worktree` starts an independently trusted checkout from Git HEAD. `/publish`
@@ -100,8 +105,11 @@ a new request from the last retained prompt, not a replay of recorded results.
 Prior context is withheld when trust, destination or credential scope changed.
 
 
-`verify --json` runs the built-in test profile in a disposable copy. Add
-`--sandbox` to require a platform backend. Staging alone is not isolation.
+`verify --json` runs the built-in Dune test profile with read-only source
+and private scratch space on qualified Linux hosts. It reports unavailable
+when that boundary is missing. For arbitrary commands, `--sandbox` requires
+a platform backend that passes the local probes. The result stays at the
+observation level. Use `doctor` to see the backend or the reason it failed.
 For comparisons, declare the eligible implementation files that may differ:
 `verify compare BASE CAND --json --implementation src/main.ml --profile test`.
 Changed checkers or undeclared inputs can make a comparison inconclusive.

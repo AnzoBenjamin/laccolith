@@ -3,10 +3,11 @@
  (deps laccolith_sys.zig laccolith_sys.h)
  ; Keep both caches inside this build context (or its Dune sandbox).
  (action
-  (setenv MACOSX_DEPLOYMENT_TARGET "15.0"
-   (run
-   zig
-   build-lib
+  ; Zig 0.17 uses the running macOS patch version for a native build
+  ; even with MACOSX_DEPLOYMENT_TARGET set. Match OCaml's link target.
+  (run sh -ec
+   "system=$1; shift; if [ \"$system\" = macosx ]; then set -- -target native-macos.15.0 \"$@\"; fi; exec zig build-lib \"$@\""
+   build-sys %{system}
    --global-cache-dir .zig-global-cache
    --cache-dir .zig-cache
    -OReleaseSafe
@@ -14,7 +15,7 @@
    -fcompiler-rt
    -lc
    -femit-bin=liblaccolith_sys.a
-   laccolith_sys.zig))))
+   laccolith_sys.zig)))
 
 (library
  (name laccolith_sys)

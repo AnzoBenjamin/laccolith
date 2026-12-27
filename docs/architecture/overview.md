@@ -127,7 +127,8 @@ mixed or conflicting states remain pending and the checkout remains available.
 ## Core built-in toolset and parallel batches
 
 The current host provides bounded whole-file `read_file`, `outline`,
-`glob`, `list_dir`, literal `grep`, search/replace `edit_file`, `create_file`,
+`glob`, `list_dir`, literal `grep`, search/replace `edit_file`, `edit_files_transaction`,
+`create_file`,
 `delete_file`, `move_file` and supervised `run_command` with pipe or PTY capture.
 Read dispatch has no write or process branch. Approved calls use a single-use
 proposal that closes over the reviewed arguments and basis. Scoped reads,
@@ -158,6 +159,11 @@ patch deterministically in memory against the read capability's snapshot to
 produce an exact `(preimage_digest, postimage_bytes)` pair before approval and
 write-fence checks.
 
+For `edit_files_transaction`, one approval covers the ordered basis and result
+manifests. The host rechecks every file and its mode before admission. See
+[ADR-021](decisions.md#adr-021--bind-transaction-review-to-ordered-file-images)
+for the encoding and journal fields.
+
 The host exposes three modes through the same admission and receipt contract:
 
 - **Direct guarded edit** (default): applies an approved exact postimage via
@@ -170,11 +176,13 @@ The host exposes three modes through the same admission and receipt contract:
 - **Isolated edit**: uses a managed Git worktree or overlay for risky,
   multi-file, or external-editor-sensitive work and presents a patch for
   separate publication approval.
-- **Verification candidate**: checks run in disposable writable copies. The
+- **Verification candidate**. Checks run in disposable copies. The
   host compares source and staging manifests and revokes stale receipts.
   All admitted inputs contribute to comparison scope except the content of
-  explicitly declared, eligible implementation files. This is not immutable
-  execution or proof that an arbitrary checker observed only those inputs.
+  explicitly declared, eligible implementation files. Built-in Dune validation
+  requires read-only source and private scratch space. Arbitrary commands
+  remain observations even when sandboxed. See
+  [ADR-022](decisions.md#adr-022--qualify-sandboxed-observations-separately-from-validation).
 
 ## Context compiler and prompt-caching invariant
 

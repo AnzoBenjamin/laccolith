@@ -543,3 +543,35 @@ Rejecting a tool batch from a model that declares tools unsupported does not
 undo receipt of the completed provider response. Journal its settlement and
 usage with the refusal, without admitting any tool effect. Interrupted
 responses still follow the unknown-outcome policy in ADR-019.
+
+## ADR-021 — Bind transaction review to ordered file images
+
+A multi-file edit requires a fresh one-use decision. Compute two independent
+digests over the full resolved images. Each input is compact UTF-8 JSON of
+the form `["transaction-images-v1", side, rows]`. The side is `preimage` or
+`postimage`. Each row contains the zero-based index, relative path, ordinary
+permission bits as an integer and the corresponding full-file digest in
+lowercase hex. Preserve request order. Use the host's BLAKE2b-256 content
+digest for the file bytes and for each encoded manifest.
+
+The proposal binds both roots along with the request and existing approval
+scope. Under the workspace lock, resolve every lease and patch again and
+recompute both roots before writing intent rows or recovery images. A mode
+change alone invalidates review. For a reviewed operation, the preflight
+event records the approval digest and both roots in the same batch as the
+ordered intents. These fields allow inspection and confer no restart authority.
+Per-file replacement and reverse rollback retain their immediate checks.
+Readers can observe intermediate states between file replacements.
+
+## ADR-022 — Qualify sandboxed observations separately from validation
+
+Use a system-installed wrapper only after its generated policy passes tests
+in a disposable workspace. Require a readable workspace file, an inaccessible
+sibling, denied read-only writes, a successful writable file and a blocked
+loopback connection with a working positive control. A missing prerequisite,
+an ambiguous result or incomplete cleanup leaves the backend unavailable.
+Verify the caller's selected backend against the detected backend.
+
+A sandboxed arbitrary command produces an observation. The built-in Dune
+profile additionally needs a read-only source mount, separate scratch space
+and a controlled environment. Seatbelt cannot provide that profile here.

@@ -121,13 +121,12 @@ WSL2). Every core safety, recovery, and BYOK economic invariant is proven here.
 **Gate M1.0:** Clean checkout builds a single binary on Linux and macOS; all
 five `laccolith-sys` probes pass with cancellation and fault cases.
 
-**Current status (2026-12-26):** fresh local Linux dev/release and GitHub Ubuntu
-dev/release pass. GitHub macOS 15 compiled and linked the native binary. Its
-fixture failures identified `waitpid(EINTR)`, unqualified Seatbelt behavior and
-PTY drain issues; commit `221f75d` fixes these locally. A replacement macOS
-matrix is queued in run 52012141533. The source-tree SHA-256 and package/linker
-checks are recorded in validation artifacts. M1.0 remains open pending macOS
-fixture results.
+**Current status (2026-12-27)**. Ubuntu 24.04 and macOS 15 passed dev and
+release in [run 52062197926](https://github.com/AnzoBenjamin/laccolith/actions/runs/52062197926)
+at `0033a12`. Both macOS jobs exercised the sandbox refusal path. The linker
+reported a newer Zig deployment target than the executable's minimum.
+Validation now checks the archive target and tests an incompatible ABI.
+The wider native fault matrix and clean-machine setup remain open.
 
 ### Phase 1 — Pure core, state machine & evidence reducer
 
@@ -260,11 +259,10 @@ cleanly after a mid-turn kill without duplicating settled effects.
 in both TUI and headless modes, with prompt-cache hits verified in usage
 receipts, `/undo` conflict detection working, and full TUI/headless parity.
 
-**Current status (2026-12-26):** a local same-script read-tool fixture compares
-ordered journal kinds and outcomes through headless JSON and a narrow PTY; a
-second fixture runs narrow and wide PTYs. Usage and reported cache counters are
-persisted. No live provider cache hit has been observed and this is not a
-multi-platform daily-driver qualification; M1.3 remains open.
+**Current status (2026-12-27)**. Both CI platforms passed same-script
+headless and PTY parity, narrow and wide terminal runs, bidirectional pressure
+and the large bracketed paste. Cache counters came from a loopback fixture.
+M1.3 still needs live provider cache evidence and wider daily-use coverage.
 
 ---
 
@@ -302,11 +300,12 @@ multi-platform daily-driver qualification; M1.3 remains open.
 planted stale artifact or skipped input blocks the claim; missing sandbox or
 tool reports `unavailable`.
 
-**Current status (2026-12-26):** Linux local evidence includes content/mode
+**Current status (2026-12-27)**. Linux local evidence includes content/mode
 manifests, dependency-lock changes, source immutability, stale candidates,
 changed checker/test selection, positive/negative sandbox probes and explicit
-unavailable results. Full transitive host dependency/toolchain identity and
-macOS Seatbelt probes are not established; M2.1 remains open.
+unavailable results. Observation probes exercise both file access policies
+and a loopback control. Seatbelt has no immutable Dune adapter. Full transitive
+toolchain and library identity remains open under M2.1.
 
 ### Phase 6 — Complete BYOK provider suite & setup wizard
 
@@ -334,10 +333,10 @@ after each write and during rollback. Stale preflight writes nothing, a
 conflicting rollback reports affected paths, and repeated recovery neither
 duplicates settled edits nor overwrites unrelated work.
 
-**Current status (2026-12-26):** local Linux fixtures now exercise four native
+**Current status (2026-12-27)**. Local Linux fixtures exercise four native
 dialects, the custom route setup, selected-model limits and request bodies,
-non-retry after HTTP 429, model-facing multi-file approval, ordered journal
-manifests, rollback, crash recovery and conflict refusal. The complete route
+non-retry after HTTP 429, multi-file approvals bound to ordered image and
+mode manifests, stale review refusal, rollback and crash recovery. The complete route
 table above is not implemented: Bedrock, Vertex identity/signing, native LM
 Studio and supervised CLI bridges are unavailable; Azure, OpenRouter and
 Anthropic compatibility have narrower coverage than their full contracts.

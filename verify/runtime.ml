@@ -66,9 +66,10 @@ let capture ~macos ~checker ~launcher = guard (fun () ->
         let arch, interpreter, needed = elf bytes in
         let loader = match interpreter with
           | None -> []
-          | Some ("/lib64/ld-linux-x86-64.so.2" | "/lib/ld-linux-aarch64.so.1" as path) ->
+          | Some ("/lib64/ld-linux-x86-64.so.2" | "/lib/ld-linux-aarch64.so.1"
+                  | "/usr/lib/ld-linux-x86-64.so.2" as path) ->
               [path]
-          | Some _ -> raise (Unsupported "unsupported ELF interpreter") in
+          | Some path -> raise (Unsupported ("unsupported ELF interpreter: " ^ path)) in
         loader @ List.map (fun name -> "/lib" / name) needed
         |> List.map (fun path -> path, resolve arch (Filename.basename path))
         |> List.map (fun (path, src) -> Queue.add (src,path) queue; path)) in

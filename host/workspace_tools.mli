@@ -84,6 +84,7 @@ type tx_result = {
 
 type tx_error =
   | Lock_unavailable
+  | Review_mismatch
   | Empty_transaction
   | Duplicate_target_path of string
   | Preflight_failed of { rel_path : string; error : tool_error }
@@ -129,6 +130,17 @@ val edit_files_transaction :
   ?operation_id:string ->
   host_ctx ->
   tx_edit list ->
+  (tx_result, tx_error) result
+
+(** Review captures ordered file identities and leases, never authority.
+    Applying a proposal rechecks the same manifest under the workspace lock. *)
+type transaction_review
+val review_transaction :
+  host_ctx -> max_bytes:int -> (string * Edit_patch.patch) list ->
+  (transaction_review, tx_error) result
+val transaction_images : transaction_review -> Content_digest.t * Content_digest.t
+val apply_transaction :
+  ?operation_id:string -> approval_digest:string -> host_ctx -> transaction_review ->
   (tx_result, tx_error) result
 
 val undo_last_edit :

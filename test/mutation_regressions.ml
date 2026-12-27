@@ -165,6 +165,47 @@ let files = ["a"; "b"; "c"]
 let prepare root = List.iter (fun file -> write root file "old") files
 let edits ctx = List.map (fun file -> member ctx file "new") files
 
+let transaction_review root =
+  let module Dispatch = Laccolith_host.Tool_dispatch in
+  prepare root;
+  session root (fun ctx ->
+    let propose ?(replacement="new") paths =
+      let member name = `Assoc ["path", `String name; "old_text", `String "old";
+                               "new_text", `String replacement] in
+      let arguments_json = Yojson.Basic.to_string (`Assoc ["edits", `List (List.map member paths)]) in
+      Dispatch.prepare ctx ~name:"edit_files_transaction" ~arguments_json in
+    let review ?replacement paths = Result.get_ok (propose ?replacement paths) in
+    let targets = ["a"; "b"] in
+    let original = review targets and again = review targets in
+    check "manifest identity is stable across distinct one-use grants"
+      (original.preimage = again.preimage && original.postimage = again.postimage
+       && original.digest <> again.digest);
+    let changed = review ~replacement:"different" targets in
+    check "replacement affects the result but not the basis"
+      (changed.preimage = original.preimage && changed.postimage <> original.postimage);
+    List.iter (fun paths ->
+      let other = review paths in
+      check "manifest binds order, membership and paths even with identical bytes"
+        (original.preimage <> other.preimage && original.postimage <> other.postimage))
+      [["b"; "a"]; ["a"; "c"]; ["a"]];
+    write root "b" "unmatched prefix old";
+    let current = review targets in
+    check "same request on different surrounding bytes changes both manifests"
+      (original.preimage <> current.preimage && original.postimage <> current.postimage);
+    check "a stale second file prevents the first write" (not (original.apply ()).ok);
+    Unix.chmod (path root "b") (mode root "b" lxor 0o100);
+    let fresh = review targets in
+    check "mode-only drift changes the review and prevents admission"
+      (fresh.preimage <> current.preimage && fresh.postimage <> current.postimage
+       && not (current.apply ()).ok && count ctx "tx_intent.v1" = 0
+       && read root "a" = "old" && read root "b" = "unmatched prefix old"
+       && receipts ctx = [] && private_count root = 0);
+    check "unavailable member cannot yield approval"
+      (Result.is_error (propose ["a"; "missing"]));
+    check "fresh approval commits only once"
+      ((fresh.apply ()).ok && not (fresh.apply ()).ok && read root "a" = "new"
+       && read root "b" = "unmatched prefix new" && count ctx "tx_intent.v1" = 2))
+
 let oversized root =
   prepare root;
   session root (fun ctx ->
@@ -452,7 +493,7 @@ let inherited root =
 
 let run () =
   List.iter fixture [failed_create; ambiguous_create; unproven_old_receipt; modes; undo_retry;
-                     oversized; unsupported; conflict; transaction_mode; rollback_conflict; inherited;
+                     transaction_review; oversized; unsupported; conflict; transaction_mode; rollback_conflict; inherited;
                      exact_recovery; private_rollback; damaged_undo; failed_admission; typed_settlement;
                      failed_settlement; full_disk];
   List.iter (fun fault -> fixture (missing_preimage fault)) damage;

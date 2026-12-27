@@ -39,6 +39,7 @@ type tx_edit = { lease : Capability.edit_lease; patch : Edit_patch.patch }
 type tx_result = { tx_id : string; receipts : edit_result list }
 type tx_error =
   | Lock_unavailable
+  | Review_mismatch
   | Empty_transaction
   | Duplicate_target_path of string
   | Preflight_failed of { rel_path : string; error : tool_error }

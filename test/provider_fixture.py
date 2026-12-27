@@ -1,5 +1,6 @@
 """Exercise the real CLI, journal and curl boundary with loopback-only routes."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import http.server
 import json
 import os
@@ -539,6 +540,17 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         {"path": source.name, "old_text": "fixture-value", "new_text": "transaction-value"},
         {"path": second.name, "old_text": "second-value", "new_text": "transaction-second"}]}
     transaction_call = [("transaction", "edit_files_transaction", transaction_args)]
+    # Compute independently from the actual files, then compare with both
+    # the review shown to the user and the durable preflight.
+    def image_manifest(side):
+        images = [[index, path.name, path.stat().st_mode & 0o777,
+                   hashlib.blake2b(path.read_bytes(), digest_size=32).hexdigest()]
+                  for index, path in enumerate((source, second))]
+        data = json.dumps(["transaction-images-v1", side, images],
+                          ensure_ascii=False, separators=(",", ":")).encode()
+        return hashlib.blake2b(data, digest_size=32).hexdigest()
+
+    basis = image_manifest("preimage")
     expect(stream(CHAT, transaction_call), answer)
     with subprocess.Popen([cli, "-p", "multi-file transaction", "--json", "--review"],
                           **{**opts, "stdin": subprocess.PIPE}) as proc:
@@ -556,11 +568,18 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         seen += tail
         assert proc.wait(timeout=10) == 0, (seen, proc.stderr.read())
     assert source.read_text() == "transaction-value" and second.read_text() == "transaction-second"
+    result = image_manifest("postimage")
+    assert approval["preview"][-2:] == ["basis " + basis, "result " + result], approval
     [sid] = [e["session_id"] for e in seen if e["event"] == "turn_started"]
     journal_rows = rows("replay", sid)
     tx_intents = [json.loads(e["payload"]) for e in journal_rows if e.get("kind") == "tx_intent.v1"]
     assert [e["path"] for e in tx_intents] == [source.name, second.name], tx_intents
     assert len({e["operation_id"] for e in tx_intents}) == 1
+    [preflight] = [json.loads(e["payload"]) for e in journal_rows if e.get("kind") == "tx_preflight_ok.v1"]
+    assert preflight["approval_digest"] == approval["digest"]
+    assert preflight["basis_manifest"] == basis and preflight["result_manifest"] == result
+    assert all(e["operation_id"] == preflight["operation_id"] and
+               e["transaction_id"] == preflight["transaction_id"] for e in tx_intents)
     assert any(e.get("kind") == "tx_committed.v1" for e in journal_rows)
     assert json.loads(run("inspect", sid))["pending_effects"] == 0
 

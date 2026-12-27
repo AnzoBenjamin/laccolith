@@ -10,14 +10,17 @@ type cmd_result = {
   spilled_cas : Content_digest.t option;
 }
 
-let read_file ctx ~rel_path ~max_bytes =
+let read_with_mode ctx ~rel_path ~max_bytes =
   let* path = checked_path rel_path in
-  let* content = native (Native.read_file_nofollow ctx.ws_handle ~rel_path ~max_bytes) in
+  let* content, mode = native (Native.read_file_with_mode_nofollow ctx.ws_handle ~rel_path ~max_bytes) in
   let digest = Content_digest.of_string content in
   let cap = Capability.Host_mint.issue_read_cap ~workspace:ctx.workspace_id
       ~path ~scope:Whole ~digest ~generation:ctx.generation in
   append ctx "read_file" (Printf.sprintf "path=%s digest=%s" rel_path (Content_digest.to_hex digest));
-  Ok { content; cap }
+  Ok ({ content; cap }, mode)
+
+let read_file ctx ~rel_path ~max_bytes =
+  Result.map fst (read_with_mode ctx ~rel_path ~max_bytes)
 
 let run_approved_argv ?operation_id ?(pty=false) ctx ~argv ~timeout_ms ~inline_limit_bytes ~max_output_bytes =
   match argv with
@@ -111,6 +114,35 @@ let transaction_effect_outcome entries operation_id =
 
 let edit_files_transaction ?operation_id ctx edits =
   For_testing.edit_files_transaction ?operation_id ~on_boundary:ignore ctx edits
+
+type transaction_review = { edits : tx_edit list; images : Edit_transaction.manifest }
+
+let review_transaction ctx ~max_bytes requests =
+  let seen = Hashtbl.create 8 in
+  let rec loop index edits items = function
+    | [] when index = 0 -> Error Empty_transaction
+    | [] -> Ok {edits=List.rev edits; images=Edit_transaction.manifest (List.rev items)}
+    | (rel_path, patch) :: rest ->
+        if Hashtbl.mem seen rel_path then Error (Duplicate_target_path rel_path) else (
+          Hashtbl.add seen rel_path ();
+          let resolve () =
+            let* path = mutation_path rel_path in
+            let* snapshot, mode = read_with_mode ctx ~rel_path ~max_bytes in
+            let* resolved = Laccolith_core.Edit_patch.apply ~snapshot:snapshot.content ~patch
+              |> Result.map_error (fun e -> Edit_error e) in
+            let* () = check_size resolved.postimage in
+            let edit = {lease=lease_from_read ctx snapshot.cap; patch} in
+            Ok (edit, Edit_transaction.intent index path mode resolved) in
+          let* edit, item = resolve () |> Result.map_error (fun error -> Preflight_failed {rel_path; error}) in
+          loop (index+1) (edit::edits) (item::items) rest) in
+  loop 0 [] [] requests
+
+let transaction_images review = review.images.basis, review.images.result
+
+let apply_transaction ?operation_id ~approval_digest ctx review =
+  Native.with_workspace_lock ctx.ws_handle ~unavailable:(Error Lock_unavailable)
+    (fun () -> Edit_transaction.run ?operation_id ~approval:(approval_digest, review.images)
+      ~on_boundary:ignore ctx review.edits)
 
 let reconcile_interrupted_edits ctx =
   For_testing.reconcile_interrupted_edits ctx ~on_boundary:ignore

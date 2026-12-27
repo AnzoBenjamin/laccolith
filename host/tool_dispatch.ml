@@ -202,12 +202,9 @@ let parse_transaction_edits json =
     | _ -> Error "edits must be a JSON array"
   with Yojson.Json_error _ -> Error "malformed transaction JSON"
 
-let transaction_digest_fields edits =
-  String.concat "\\000" (List.concat_map (fun (e : transaction_edit) ->
-    [e.path; e.old_text; e.new_text]) edits)
-
 let transaction_error_to_string = function
   | Tools.Lock_unavailable -> "workspace lock unavailable"
+  | Review_mismatch -> "transaction changed since review (stale basis)"
   | Empty_transaction -> "empty transaction"
   | Duplicate_target_path path -> "duplicate transaction target: " ^ path
   | Preflight_failed {rel_path;error} -> "preflight failed for " ^ rel_path ^ ": " ^ tool_error_to_string error
@@ -216,40 +213,13 @@ let transaction_error_to_string = function
   | Rollback_conflict {failed_path;rollback_errors} ->
       Printf.sprintf "rollback conflict at %s; inspect %s" failed_path (String.concat ", " rollback_errors)
 
-let prepare_transaction ctx edits =
-  let paths = Hashtbl.create (List.length edits) in
-  let rec loop prepared = function
-    | [] -> Ok (List.rev prepared)
-    | edit :: rest ->
-        (match Rel_path.of_string edit.path with
-         | Error _ -> Error ("invalid or protected path: " ^ edit.path)
-         | Ok _path when Laccolith_index.protected_path edit.path -> Error ("invalid or protected path: " ^ edit.path)
-         | Ok _path when Hashtbl.mem paths edit.path -> Error ("duplicate transaction target: " ^ edit.path)
-         | Ok path ->
-             Hashtbl.add paths edit.path ();
-             match read ctx edit.path (512 * 1024) with
-             | Error error -> Error ("cannot read " ^ edit.path ^ ": " ^ error)
-             | Ok snapshot ->
-                 let patch = Edit_patch.Search_replace {old_text=edit.old_text;new_text=edit.new_text;expected_occurrences=1} in
-                 (match Edit_patch.apply ~snapshot:snapshot.content ~patch with
-                  | Error error -> Error ("cannot resolve " ^ edit.path ^ ": " ^ Edit_patch.error_to_string error)
-                  | Ok resolved ->
-                      let lease = Tools.lease_from_read ctx snapshot.cap in
-                      loop ((edit,path,patch,resolved,lease)::prepared) rest)) in
-  loop [] edits
-
-let transaction_summary prepared =
-  let edits = List.map (fun (edit,_,_,_,_) -> edit) prepared in
-  let fields = transaction_digest_fields edits in
-  let pre = Content_digest.to_hex (Content_digest.of_string ("pre\000" ^ fields))
-  and post = Content_digest.to_hex (Content_digest.of_string ("post\000" ^ fields)) in
+let transaction_preview edits =
   let lines prefix text = List.map (fun line -> prefix ^ line) (String.split_on_char '\n' text) in
-  let preview = List.concat_map (fun ((edit : transaction_edit),_,_,_,_) ->
-    ["--- " ^ edit.path] @ lines "- " edit.old_text @ ["+++ " ^ edit.path] @ lines "+ " edit.new_text) prepared in
+  let preview = List.concat_map (fun edit ->
+    ["--- " ^ edit.path] @ lines "- " edit.old_text @ ["+++ " ^ edit.path] @ lines "+ " edit.new_text) edits in
   if List.fold_left (fun n line -> n + String.length line + 1) 0 preview > 65536 then
     Error "combined transaction preview exceeds 64 KiB"
-  else
-    Ok (edits,fields,pre,post,preview)
+  else Ok preview
 
 let prepare (ctx : Tools.host_ctx) ~name ~arguments_json =
   let* call = decode ~name arguments_json in
@@ -267,7 +237,7 @@ let prepare (ctx : Tools.host_ctx) ~name ~arguments_json =
       let now = Unix.gettimeofday () in
       if !used || now < issued || now -. issued > 300. || ctx.generation <> generation then
         refused `Edit "approval expired or already consumed"
-      else (used := true; install operation_id) in
+      else (used := true; install operation_id digest) in
     let lines = title :: preview @ ["basis " ^ preimage; "result " ^ postimage] in
     Ok {digest; preimage; postimage; title; lines; repeat; apply} in
   match call with
@@ -280,18 +250,18 @@ let prepare (ctx : Tools.host_ctx) ~name ~arguments_json =
       plan ~title:(name ^ " · " ^ path) ~preview:(lines "- " old_text @ lines "+ " new_text)
         ~preimage:(Content_digest.to_hex resolved.preimage_digest)
         ~postimage:(Content_digest.to_hex resolved.postimage_digest) ~repeat:(Further_edits path)
-        (fun operation_id -> Tools.edit_file ?operation_id ctx ~lease ~patch |> edit_outcome path "edit")
+        (fun operation_id _ -> Tools.edit_file ?operation_id ctx ~lease ~patch |> edit_outcome path "edit")
   | Write (Create_file {path; content}) ->
       let* path = checked_path path in
       plan ~title:(name ^ " · " ^ path) ~preview:(lines "+ " content)
         ~preimage:"none" ~postimage:(hex content) ~repeat:(Further_edits path)
-        (fun operation_id -> Tools.create_file ?operation_id ctx ~rel_path:path ~content |> edit_outcome path "create")
+        (fun operation_id _ -> Tools.create_file ?operation_id ctx ~rel_path:path ~content |> edit_outcome path "create")
   | Write (Delete_file rel) ->
       let* path = checked_path rel in
       let* r = read ctx path (512 * 1024) in
       plan ~title:(name ^ " · " ^ path) ~preview:(lines "- " r.content)
         ~preimage:(hex r.content) ~postimage:"absent" ~repeat:(Invalidate_paths [path])
-        (fun operation_id -> match Tools.delete_file ?operation_id ~expected:r.content ctx ~rel_path:path with
+        (fun operation_id _ -> match Tools.delete_file ?operation_id ~expected:r.content ctx ~rel_path:path with
           | Error e -> refused ~path `Edit ("delete_file failed: " ^ tool_error_to_string e)
           | Ok pre -> outcome ~path `Edit ("delete " ^ path) "  private recovery image pinned"
               (Printf.sprintf "Deleted %s (preimage digest %s)." path (short pre)))
@@ -302,20 +272,25 @@ let prepare (ctx : Tools.host_ctx) ~name ~arguments_json =
       let digest = hex r.content in
       plan ~title:(name ^ " · " ^ src ^ " → " ^ dst) ~preview:["- " ^ src; "+ " ^ dst]
         ~preimage:digest ~postimage:digest ~repeat:(Invalidate_paths [src;dst])
-        (fun operation_id -> match Tools.move_file ?operation_id ~expected:r.content ctx ~src_rel:src ~dst_rel:dst with
+        (fun operation_id _ -> match Tools.move_file ?operation_id ~expected:r.content ctx ~src_rel:src ~dst_rel:dst with
           | Error e -> refused ~path:src `Edit ("move_file failed: " ^ tool_error_to_string e)
           | Ok pre -> outcome ~path:src `Edit ("move " ^ src ^ " → " ^ dst) "  atomic no-replace rename · private recovery image pinned"
               (Printf.sprintf "Moved %s to %s (digest %s)." src dst (short pre)))
   | Write (Edit_files_transaction encoded) ->
       let* edits = parse_transaction_edits encoded in
-      let* prepared = prepare_transaction ctx edits in
-      let* edits,_,pre,post,preview = transaction_summary prepared in
-      let paths = List.map (fun (e : transaction_edit) -> e.path) edits in
-      plan ~title:(Printf.sprintf "edit_files_transaction · %d paths" (List.length edits))
-        ~preview ~preimage:pre ~postimage:post ~repeat:(Invalidate_paths paths)
-        (fun operation_id ->
-          let tx_edits = List.map (fun (_,_,patch,_,lease) -> {Tools.lease;patch}) prepared in
-          match Tools.edit_files_transaction ?operation_id ctx tx_edits with
+      let* preview = transaction_preview edits in
+      let requests = List.map (fun edit ->
+        edit.path, Edit_patch.Search_replace {old_text=edit.old_text; new_text=edit.new_text;
+                                              expected_occurrences=1}) edits in
+      let* review = Tools.review_transaction ctx ~max_bytes:(512 * 1024) requests
+        |> Result.map_error transaction_error_to_string in
+      let pre, post = Tools.transaction_images review in
+      let paths = List.map fst requests in
+      plan ~title:(Printf.sprintf "edit_files_transaction · %d paths" (List.length paths))
+        ~preview ~preimage:(Content_digest.to_hex pre) ~postimage:(Content_digest.to_hex post)
+        ~repeat:(Invalidate_paths paths)
+        (fun operation_id approval_digest ->
+          match Tools.apply_transaction ?operation_id ~approval_digest ctx review with
           | Error error -> refused `Edit (transaction_error_to_string error)
           | Ok result ->
               let summary = Printf.sprintf "Committed transaction %s (%d files)" result.tx_id (List.length result.receipts) in
@@ -327,5 +302,5 @@ let prepare (ctx : Tools.host_ctx) ~name ~arguments_json =
       let* argv, repeat, preview = command_plan mode command in
       let title = name ^ " · " ^ Tool_registry.mode_name mode in
       plan ~title ~preview ~preimage:"none" ~postimage:"process" ~repeat
-        (fun operation_id -> run ?operation_id ctx mode command argv)
+        (fun operation_id _ -> run ?operation_id ctx mode command argv)
   | Read _ -> Error "unknown approval operation"

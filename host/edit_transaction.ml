@@ -15,9 +15,24 @@ type intent = {
   mode : int;
 }
 
+let intent index path mode (resolved : Laccolith_core.Edit_patch.resolved_edit) =
+  {index; path; mode; pre=resolved.preimage_digest; post=resolved.postimage_digest}
+
+(* The two roots are reproducible from the ordered tx_intent.v1 records.
+   JSON arrays frame paths without reserving a delimiter in user input. *)
+type manifest = { basis : Content_digest.t; result : Content_digest.t }
+
+let manifest items =
+  let root side digest =
+    let row i = `List [`Int i.index; `String (Rel_path.to_string i.path);
+                       `Int i.mode; digest_json (digest i)] in
+    `List [`String "transaction-images-v1"; `String side; `List (List.map row items)]
+    |> Yojson.Basic.to_string |> Content_digest.of_string in
+  {basis=root "preimage" (fun i -> i.pre); result=root "postimage" (fun i -> i.post)}
+
 type event =
   | Intent of intent
-  | Prepared of int
+  | Prepared of int * (string * manifest) option
   | Rolling_back of int
   | Committed of int
   | Not_applied
@@ -30,7 +45,13 @@ let encode ?operation_id ctx id event =
   let kind, fields = match event with
     | Intent i -> "tx_intent.v1", ["index", `Int i.index; "path", `String (Rel_path.to_string i.path);
         "preimage", digest_json i.pre; "postimage", digest_json i.post; "mode", `Int i.mode]
-    | Prepared n -> "tx_preflight_ok.v1", count n
+    | Prepared (n, approval) ->
+        let fields = match approval with
+          | None -> []
+          | Some (digest, images) ->
+              ["approval_digest", `String digest; "basis_manifest", digest_json images.basis;
+               "result_manifest", digest_json images.result] in
+        "tx_preflight_ok.v1", count n @ fields
     | Rolling_back n -> "tx_rollback_started.v1", ["applied", `Int n]
     | Committed n -> "tx_committed.v1", count n
     | Not_applied -> "tx_not_applied.v1", []
@@ -172,8 +193,7 @@ let prepare_all ctx edits =
           match prepare ctx edit with
           | Error error -> Error (Preflight_failed {rel_path; error})
           | Ok p ->
-              let i = {index; path=p.path; pre=p.resolved.preimage_digest;
-                       post=p.resolved.postimage_digest; mode=p.mode} in
+              let i = intent index p.path p.mode p.resolved in
               loop (index + 1) ((i, p) :: acc) rest) in
   if edits = [] then Error Empty_transaction else loop 0 [] edits
 
@@ -191,12 +211,17 @@ let rollback ~on_boundary ctx applied =
     if matches ~mode:i.mode (read ctx i.path) i.pre then None else Some (name i)) applied in
   List.sort_uniq String.compare (failures @ changed_paths)
 
-let run ?operation_id ~on_boundary ?inject_fail_at_index ctx edits =
+let run ?operation_id ?approval ~on_boundary ?inject_fail_at_index ctx edits =
   let* prepared = prepare_all ctx edits in
-  let id = Store.fresh_id ctx.store ~prefix:"tx" in
   let items = List.map fst prepared in
+  (* Re-resolve under the workspace lock before recording any intent. Leases
+     bind the bytes, but a chmod alone must also invalidate a review. *)
+  let* () = match approval with
+    | Some (_, reviewed) when manifest items <> reviewed -> Error Review_mismatch
+    | Some _ | None -> Ok () in
+  let id = Store.fresh_id ctx.store ~prefix:"tx" in
   let events = List.map (fun i -> encode ?operation_id ctx id (Intent i)) items
-               @ [encode ?operation_id ctx id (Prepared (List.length items))] in
+               @ [encode ?operation_id ctx id (Prepared (List.length items, approval))] in
   let images = List.map (fun (i, p) -> receipt_id id i, i.path, p.original) prepared in
   let* () = Result.map_error (fun (rel_path, error) -> Preflight_failed {rel_path; error})
       (admit ctx ~events images) in

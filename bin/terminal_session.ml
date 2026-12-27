@@ -210,7 +210,11 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
             let metadata = Request_builder.find_model_metadata !model_catalog route.model in
             let scope = Disclosure_policy.scope ~workspace_root:!ctx_ref.workspace_root route in
             let prefix, _ = build_session_prefix ~workspace_root:!ctx_ref.workspace_root in
-            let prefix = {prefix with system_prompt=prefix.system_prompt ^ Checklist.instruction} in
+            let native_plan_available =
+              Workspace_state.trusted ~workspace_root:!ctx_ref.workspace_root &&
+              Option.fold ~none:true ~some:(fun m -> m.tool_calling <> Some false) metadata in
+            let prefix = if native_plan_available then prefix else
+              {prefix with system_prompt=prefix.system_prompt ^ Checklist.instruction} in
             if route.model = "auto" then
               {m with pending_prompt=None; streaming_reply=None;
                status_flash=Some "No concrete model selected; open /models and choose one"}

@@ -24,6 +24,28 @@ let focus p = match active p with
       match List.find_opt (fun t -> t.status=Pending) p.tasks with
       | Some t -> Some t
       | None -> List.find_opt (fun t -> t.status=Blocked) p.tasks
+let allowed_transition from_status to_status =
+  match from_status,to_status with
+  | Completed,Completed | Skipped,Skipped -> true
+  | (Completed | Skipped),_ -> false
+  | (Pending | Blocked),Completed -> false
+  | _,_ -> true
+let activate_first_pending tasks =
+  let rec loop = function
+    | [] -> []
+    | t::rest when t.status=Pending -> {t with status=Active}::rest
+    | t::rest -> t::loop rest
+  in
+  loop tasks
+let advance_completed p tasks =
+  match active p with
+  | Some prior ->
+      (match List.find_opt (fun t -> t.id=prior.id) tasks with
+       | Some current when current.status=Completed &&
+                          not (List.exists (fun t -> t.status=Active) tasks) ->
+           activate_first_pending tasks
+       | _ -> tasks)
+  | None -> tasks
 let valid_title s =
   String.length s <= 240 && String.trim s=s && s<>"" && String.is_valid_utf_8 s &&
   String.for_all (fun c -> c>=' ' && c<>'\127') s && Disclosure.redact s=s
@@ -41,11 +63,7 @@ let apply p ~revision change =
         let* task = add next_id title status in
         update (task::acc) (next_id+1) [] tail
     | old::rest, t::tail when old.id=t.id && old.title=t.title ->
-        let allowed = match old.status,t.status with
-          | Completed,Completed | Skipped,Skipped -> true
-          | (Completed | Skipped),_ -> false
-          | (Pending | Blocked),Completed -> false
-          | _,_ -> true in
+        let allowed = allowed_transition old.status t.status in
         if not allowed then Error "Start work before completing it. Finished tasks are locked."
         else update (t::acc) next_id rest tail
     | _ -> Error "Keep existing task IDs, titles and order. Append new pending or in_progress tasks." in
@@ -57,11 +75,15 @@ let apply p ~revision change =
     | Add title ->
         let* t = add p.next_id title Pending in advance (p.tasks @ [t]) (p.next_id+1)
     | Set (id,status) ->
-        if not (List.exists (fun t -> t.id=id) p.tasks) then Error "Unknown task" else
-        advance (List.map (fun t ->
-          if t.id=id then {t with status}
-          else if status=Active && t.status=Active then {t with status=Pending}
-          else t) p.tasks) p.next_id
+        (match List.find_opt (fun t -> t.id=id) p.tasks with
+         | None -> Error "Unknown task"
+         | Some old when not (allowed_transition old.status status) ->
+             Error "Start work before completing it. Finished tasks are locked."
+         | Some _ ->
+             advance (List.map (fun t ->
+               if t.id=id then {t with status}
+               else if status=Active && t.status=Active then {t with status=Pending}
+               else t) p.tasks) p.next_id)
     | Move (id,by) ->
         let* i = List.find_index (fun t -> t.id=id) p.tasks |> Option.to_result ~none:"Unknown task" in
         if abs by<>1 || i+by<0 || i+by>=List.length p.tasks then Error "Already at the edge"
@@ -72,6 +94,7 @@ let apply p ~revision change =
     | Review -> Ok {p with review=true}
     | Accept -> Ok {p with review=false}
     | Clear -> advance [] p.next_id in
+  let next = {next with tasks=advance_completed p next.tasks} in
   if List.length next.tasks>100 then Error "Plan limit is 100 tasks"
   else if List.length (List.filter (fun t -> t.status=Active) next.tasks)>1 then
     Error "Only one task may be in progress"

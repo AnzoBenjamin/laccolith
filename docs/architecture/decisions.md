@@ -639,7 +639,10 @@ Keep titles in budgeted user context, scoped to the workspace, trust epoch
 and provider destination. Suppress automated changes and disclosure after
 a context reset or removal of the turn that supplied a plan update. Keep the
 local plan and task links through conversation rewind. Clearing a plan
-leaves old IDs retired. Task status carries no authority or evidence.
+leaves old IDs retired. Completing the active task is explicit; the reducer
+may promote the first pending task only after that completion, and never
+infers completion from a tool result. Task status carries no authority or
+evidence.
 
 Record `observation.v1` metadata with an immutable ID, optional active task
 ID and digest. Commit model observations with their settlements and checks

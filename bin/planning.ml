@@ -109,7 +109,7 @@ let instruction state ~scope =
    else "") ^
   if not (visible state scope) then " The previous plan is private. Do not call update_plan."
   else
-    " For multi-step work call update_plan alone before work and on progress changes. Use the session plan revision or 0 if absent. Keep one task in_progress during execution. Retain finished tasks. Progress is not verification."
+    " For multi-step work call update_plan alone before work and on progress changes. Use the session plan revision or 0 if absent. Keep one task in_progress during execution. When the active task is finished, call update_plan before replying, mark it completed, and leave the next pending task in_progress; if no task remains, leave all tasks completed. Do not infer completion from a single successful tool. Retain finished tasks. Progress is not verification."
 
 (* Put task titles in user context, never in system instructions. This is
    ephemeral request data and cannot replace a recorded user prompt. *)

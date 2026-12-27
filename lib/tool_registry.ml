@@ -83,7 +83,7 @@ let write = declare State_machine.Write_workspace (fun op -> Write op)
 let process = declare State_machine.Process_exec (fun op -> Run_command op)
 
 let entries = [
-  read "update_plan" "Update session progress. Send the current revision and all tasks in order. Preserve IDs and titles. Append with id=new. Start before completing. Never grants permission."
+  read "update_plan" "Update session progress. Send the current revision and all tasks in order. Preserve IDs and titles. Append with id=new. Start before completing. Completing the active task activates the first pending task. Never grants permission."
     (let+ revision = text "revision"
      and+ tasks = structured "tasks" (Object_array [
        {key="id";kind=String;required=true}; {key="title";kind=String;required=true};
@@ -91,7 +91,7 @@ let entries = [
      Update_plan {revision; tasks});
   read "read_file" "Read a workspace file via openat/O_NOFOLLOW"
     (let+ path = path "path" in Read_file path);
-  read "list_dir" "List entries in a workspace directory"
+  read "list_dir" "List entries in a workspace directory when directory contents are needed to discover an unknown path"
     (let+ dir = directory in List_dir dir);
   read "glob" "List workspace files respecting .gitignore"
     (let+ pattern = pattern in Glob pattern);

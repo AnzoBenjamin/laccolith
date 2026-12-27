@@ -264,7 +264,9 @@ let unconfigured = {
 }
 
 let route_is_ready (r : resolved_route) =
-  (not r.requires_auth) || Option.is_some r.api_key
+  if r.dialect = Providers.Bedrock_converse then
+    (Option.is_some r.api_key && Option.fold ~none:false ~some:(fun s -> String.trim s <> "") (Sys.getenv_opt "AWS_SECRET_ACCESS_KEY"))
+  else (not r.requires_auth) || Option.is_some r.api_key
 
 let capabilities_of_route (r : resolved_route) =
   let losses = ref [] in
@@ -433,7 +435,7 @@ let request_input_budget_tokens (route : resolved_route) metadata =
 
 let find_model_metadata catalog id = List.find_opt (fun m -> m.id = id) catalog
 
-let route_headers (r : resolved_route) =
+let route_headers ?body (r : resolved_route) =
   let key = Option.value ~default:"" r.api_key in
   let base = if r.dialect = Providers.Anthropic_messages then
       ["anthropic-version: 2023-06-01"] else [] in
@@ -450,13 +452,19 @@ let route_headers (r : resolved_route) =
       | Providers.Google_gemini -> [ "x-goog-api-key: " ^ key ]
       | Providers.Vertex_gemini -> [ "Authorization: Bearer " ^ key ]
       | Providers.Lmstudio_native -> if key = "" then [] else [ "Authorization: Bearer " ^ key ]
-      | Providers.Bedrock_converse -> []
+      | Providers.Bedrock_converse ->
+          (match body, r.api_key, Sys.getenv_opt "AWS_SECRET_ACCESS_KEY" with
+           | Some body, Some access_key, Some secret when secret <> "" ->
+               Sigv4.sign ~url:r.url ~body
+                 ~credentials:{Sigv4.access_key; secret_key=secret;
+                               session_token=Sys.getenv_opt "AWS_SESSION_TOKEN"}
+           | _ -> [])
       | Providers.Supervised_cli -> []
   in
   base @ auth
 
-let build_headers r =
-  Array.of_list ("Content-Type: application/json" :: "Accept: text/event-stream" :: route_headers r)
+let build_headers ?body r =
+  Array.of_list ("Content-Type: application/json" :: "Accept: text/event-stream" :: route_headers ?body r)
 
 let catalog_url (r : resolved_route) =
   match r.dialect with

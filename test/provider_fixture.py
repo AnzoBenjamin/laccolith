@@ -8,6 +8,8 @@ from pathlib import Path
 import pty
 import select
 import sqlite3
+import struct
+import zlib
 import subprocess
 import sys
 import tempfile
@@ -211,6 +213,22 @@ def native_stream(text="OK"):
                    "stop_reason": "stop"}, "message.end"))
 
 
+def bedrock_frame(payload):
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    headers = (bytes([len(":message-type")]) + b":message-type" + b"\x07" +
+               struct.pack(">H", 5) + b"event" + bytes([len(":event-type")]) + b":event-type" +
+               b"\x07" + struct.pack(">H", 5) + b"chunk")
+    total = 16 + len(headers) + len(body)
+    return struct.pack(">II", total, len(headers)) + b"\0\0\0\0" + headers + body + b"\0\0\0\0"
+
+
+def bedrock_stream():
+    return b"".join([bedrock_frame({"messageStart": {"role": "assistant"}}),
+                      bedrock_frame({"contentBlockDelta": {"delta": {"text": "bedrock-ok"}}}),
+                      bedrock_frame({"metadata": {"usage": {"inputTokens": 20, "outputTokens": 1}}}),
+                      bedrock_frame({"messageStop": {"stopReason": "end_turn"}})])
+
+
 def cache_stream():
     return (chat({"content": "OK"}) + chat({}, "stop") +
             frame({"choices": [], "usage": {"prompt_tokens": 20,
@@ -238,6 +256,17 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             assert self.headers["Authorization"] == "Bearer fixture-key" and "api-key" not in self.headers
         elif self.path.startswith("/v1/projects/"):
             assert self.headers["Authorization"] == "Bearer fixture-token"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"fixture","context_length":8192,"max_output_tokens":2048}]}')
+            return
+        elif self.path.startswith("/bedrock/"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"fixture","context_length":8192,"max_output_tokens":2048}]}')
+            return
         else:
             assert self.path == "/v1/models"
         assert self.headers["Accept"] == "application/json"
@@ -269,13 +298,31 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             route = "lmstudio_native"
         elif "/projects/" in self.path:
             route = "vertex_gemini"
+        elif "/model/" in self.path and self.path.endswith("/converse"):
+            route = "bedrock_converse"
         else:
             route = dialect
         routes = {ANTHROPIC: "/v1/messages", RESPONSES: "/v1/responses", CHAT: "/v1/chat/completions",
                   GEMINI: "/v1/models/fixture:streamGenerateContent?alt=sse",
                   "vertex_gemini": "/v1/projects/proj/locations/us-central1/publishers/google/models/fixture:streamGenerateContent?alt=sse",
+                  "bedrock_converse": "/bedrock/model/fixture/converse",
                   "lmstudio_native": "/api/v1/chat"}
-        assert self.path == routes[route] and self.headers["Accept"] == "text/event-stream"
+        assert self.path == routes[route], (self.path, routes[route], route)
+        assert self.headers["Accept"] == "text/event-stream"
+        if route == "bedrock_converse":
+            assert self.headers["Authorization"].startswith("AWS4-HMAC-SHA256 ")
+            assert "x-amz-content-sha256" in {h.split(":", 1)[0] for h in self.headers}
+            body_bytes = self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.loads(body_bytes)
+            requests.append(body)
+            assert self.headers["x-amz-content-sha256"] == hashlib.sha256(body_bytes).hexdigest()
+            if responses:
+                _status, _fixture_response = responses.pop(0)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.amazon.eventstream")
+            self.end_headers()
+            self.wfile.write(bedrock_stream())
+            return
         if route == "lmstudio_native":
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
@@ -618,6 +665,36 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     assert vertex_events[-1]["status"] == "completed" and requests[0]["contents"]
     run("provider", "set-default", CHAT)
     run("provider", "remove", "vertex")
+
+    # Bedrock Converse loopback checks deterministic SigV4 headers and
+    # incremental EventStream frame decoding.
+    env["AWS_SECRET_ACCESS_KEY"] = "fixture-secret"
+    env["AWS_ACCESS_KEY_ID"] = "fixture-access"
+    bedrock_base = f"http://127.0.0.1:{server.server_port}/bedrock"
+    add("bedrock", "bedrock_converse", bedrock_base, "env:AWS_ACCESS_KEY_ID")
+    run("provider", "set-default", "bedrock")
+    expect(bedrock_stream())
+    bedrock_events = rows("-p", "bedrock converse")
+    assert bedrock_events[-1]["status"] == "completed" and "bedrock-ok" in json.dumps(bedrock_events)
+    run("provider", "set-default", CHAT)
+    run("provider", "remove", "bedrock")
+
+    # Supervised bridge receives a private request file and emits strict JSONL.
+    bridge = workspace / "bridge.py"
+    bridge.write_text("""#!/usr/bin/env python3
+import json, pathlib, sys
+request = json.loads(pathlib.Path(sys.argv[2]).read_text())
+print(json.dumps({\"type\":\"started\",\"response_id\":\"bridge-1\",\"model\":request[\"model\"]}))
+print(json.dumps({\"type\":\"text_delta\",\"text\":\"bridge-ok\"}))
+print(json.dumps({\"type\":\"completed\",\"stop_reason\":\"stop\"}))
+""")
+    bridge.chmod(0o700)
+    add("bridge", "supervised_cli", f"cli://{bridge}")
+    run("provider", "set-default", "bridge")
+    bridge_events = rows("-p", "supervised bridge")
+    assert bridge_events[-1]["status"] == "completed"
+    run("provider", "set-default", CHAT)
+    run("provider", "remove", "bridge")
 
     transaction_args = {"edits": [
         {"path": source.name, "old_text": "fixture-value", "new_text": "transaction-value"},

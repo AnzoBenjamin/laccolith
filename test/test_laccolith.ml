@@ -1907,6 +1907,9 @@ let test_phase6_byok_and_transactions () =
     && has_sub gem_body {|"role":"model"|}
     && has_sub gem_body {|"contents":[|});
 
+  check "SHA-256 signing primitive matches the published abc vector"
+    (Laccolith_provider.Sha256.digest_hex "abc" =
+     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   let gem_route =
     Request_builder.route_of_user_config ~name:"gemini" ~dialect:"google_gemini"
       ~base_url:"https://generativelanguage.googleapis.com/v1beta"

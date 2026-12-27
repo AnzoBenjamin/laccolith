@@ -104,4 +104,4 @@ val build_request_body :
 
 (** OpenAI dialects use Azure API-key auth only on a matching HTTPS
     resource endpoint at [<resource>.openai.azure.com/openai/v1]. *)
-val build_headers : resolved_route -> string array
+val build_headers : ?body:string -> resolved_route -> string array

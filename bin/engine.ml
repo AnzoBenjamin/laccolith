@@ -98,7 +98,7 @@ let run ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix 
           let attempt = Id.to_string (State_machine.attempt_id !current) in
           let text = Buffer.create 256 and events = ref [] and usage = ref [] in
           let failure = ref None and cancelled = ref false in
-          let headers = Request_builder.build_headers route in
+          let headers = Request_builder.build_headers ~body route in
           append ["attempt_admitted",attempt;
                   "request_digest",Content_digest.to_hex (Content_digest.of_string body)];
           let res = Providers.stream_live ~dialect:route.dialect ~url:route.url

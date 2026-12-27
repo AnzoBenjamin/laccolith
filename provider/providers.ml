@@ -404,7 +404,132 @@ let checked_tool_calls events =
   if List.length calls > 32 || not (List.for_all valid calls) then Error "malformed tool calls"
   else Ok calls
 
+let bridge_path url =
+  if String.starts_with ~prefix:"cli:///" url then
+    String.sub url 6 (String.length url - 6)
+  else raise Stream_json.Malformed
+
+let stream_bridge ~url ~body ~timeout_ms ~on_event : Laccolith_sys.Http.stream_result =
+  let path = bridge_path url in
+  let request = Filename.temp_file "laccolith-bridge-" ".json" in
+  Fun.protect ~finally:(fun () -> try Sys.remove request with Sys_error _ -> ()) (fun () ->
+    Unix.chmod request 0o600;
+    Out_channel.with_open_bin request (fun oc -> output_string oc body);
+    match Laccolith_sys.Proc.run ~cwd:(Sys.getcwd ())
+            ~argv:[|path; "--laccolith-request-file"; request|]
+            ~timeout_ms ~max_output_bytes:(8 * 1024 * 1024) with
+    | Error e ->
+        ignore (on_event (Provider_error ("bridge unavailable: " ^ Laccolith_sys.error_to_string e)));
+        {Laccolith_sys.Http.http_status=0; curl_code=1; cancelled=false; error_message="bridge unavailable"}
+    | Ok out ->
+        let terminal = ref false and invalid = ref false in
+        let emit ev = if not !invalid then if on_event ev then () else invalid := true in
+        let () =
+          try
+            String.split_on_char '\n' out.stdout
+            |> List.iter (fun line ->
+                 if String.trim line <> "" then
+                   let j = Stream_json.parse line in
+                   match Stream_json.str "type" j with
+                   | "started" -> emit (Started {response_id=Stream_json.str "response_id" j;
+                                                  model=Stream_json.str "model" j})
+                   | "text_delta" -> emit (Text_delta (Stream_json.str "text" j))
+                   | "tool_call" -> emit (Tool_call_delta {call_id=Stream_json.str "call_id" j;
+                       name=Some (Stream_json.str "name" j); args_delta=Stream_json.str "arguments" j})
+                   | "usage" -> emit (Usage (Option.get (merge_usage Supervised_cli None j)))
+                   | "completed" -> terminal := true; emit (Completed {stop_reason=Stream_json.str "stop_reason" j})
+                   | "error" -> invalid := true; emit (Provider_error (Stream_json.str "message" j))
+                   | _ -> raise Stream_json.Malformed)
+          with Stream_json.Malformed -> invalid := true in
+        if out.exit_code <> 0 then emit (Provider_error (Printf.sprintf "bridge exited %d" out.exit_code))
+        else if out.timed_out then emit (Uncertain_disconnect "bridge timed out")
+        else if not !terminal && not !invalid then emit (Uncertain_disconnect "bridge ended before completed event");
+        {Laccolith_sys.Http.http_status=(if out.exit_code = 0 then 200 else 502); curl_code=0;
+         cancelled=false; error_message=out.stderr})
+
+let u32_be s i =
+  Int32.to_int (Int32.logor (Int32.shift_left (Int32.of_int (Char.code s.[i])) 24)
+    (Int32.logor (Int32.shift_left (Int32.of_int (Char.code s.[i+1])) 16)
+      (Int32.logor (Int32.shift_left (Int32.of_int (Char.code s.[i+2])) 8)
+        (Int32.of_int (Char.code s.[i+3])))))
+
+let bedrock_string_field key fields =
+  match List.assoc_opt key fields with Some (`String s) -> Some s | _ -> None
+
+let bedrock_emit on_event json =
+  let open Yojson.Basic.Util in
+  let j = Stream_json.parse json in
+  match member "messageStart" j with
+  | `Assoc _ -> on_event (Started {response_id="bedrock"; model=""})
+  | `Null ->
+      (match member "contentBlockDelta" j with
+       | `Assoc fields ->
+           (match List.assoc_opt "delta" fields with
+            | Some (`Assoc delta) ->
+                (match List.assoc_opt "text" delta with
+                 | Some (`String text) -> on_event (Text_delta text)
+                 | _ ->
+                     (match List.assoc_opt "toolUse" delta with
+                      | Some (`Assoc tool) ->
+                          let id = Option.value ~default:"bedrock-tool" (bedrock_string_field "toolUseId" tool) in
+                          let name = bedrock_string_field "name" tool in
+                          let args = Option.value ~default:"" (bedrock_string_field "input" tool) in
+                          on_event (Tool_call_delta {call_id=id; name; args_delta=args})
+                      | _ -> true))
+            | _ -> true)
+       | `Null ->
+           (match member "metadata" j with
+            | `Assoc fields ->
+                (match List.assoc_opt "usage" fields with
+                 | Some (`Assoc usage) ->
+                     let count key = match List.assoc_opt key usage with Some (`Int n) -> Some n | _ -> None in
+                     on_event (Usage {input_tokens=count "inputTokens"; output_tokens=count "outputTokens";
+                                      cache_read_tokens=None; cache_write_tokens=None})
+                 | _ -> true)
+            | `Null ->
+                (match member "messageStop" j with
+                 | `Assoc fields -> on_event (Completed {stop_reason=Option.value ~default:"stop"
+                     (bedrock_string_field "stopReason" fields)})
+                 | _ -> true)
+            | _ -> true)
+       | _ -> true)
+  | _ -> true
+
+let stream_bedrock ~url ~headers ~body ~timeout_ms ~on_event =
+  let buffer = Buffer.create 4096 and invalid = ref false in
+  let parse_frames () =
+    let data = Buffer.contents buffer and pos = ref 0 in
+    let events = ref [] in
+    while not !invalid && String.length data - !pos >= 12 do
+      let total = u32_be data !pos and header_len = u32_be data (!pos + 4) in
+      if total < 16 || header_len < 0 || header_len > total - 16 || !pos + total > String.length data then
+        if !pos + total > String.length data && total >= 16 then () else invalid := true
+      else (
+        let payload_start = !pos + 12 + header_len in
+        let payload_len = total - 16 - header_len in
+        let payload = String.sub data payload_start payload_len in
+        (try ignore (bedrock_emit (fun ev -> events := ev :: !events; true) payload)
+         with Stream_json.Malformed -> invalid := true);
+        pos := !pos + total)
+    done;
+    if !pos > 0 then (Buffer.clear buffer; Buffer.add_substring buffer data !pos (String.length data - !pos));
+    List.rev !events
+  in
+  let res = Laccolith_sys.Http.post_stream ~url ~headers ~body ~timeout_ms
+    ~on_chunk:(fun chunk -> Buffer.add_string buffer chunk; List.for_all on_event (parse_frames ())) in
+  if not res.cancelled then (
+    let remaining = Buffer.contents buffer in
+    if remaining <> "" then invalid := true;
+    if !invalid then ignore (on_event (Provider_error "invalid Bedrock EventStream frame"))
+    else if res.curl_code <> 0 then ignore (on_event (Uncertain_disconnect "transport interrupted"))
+    else if res.http_status < 200 || res.http_status >= 300 then ignore (on_event (Provider_error (Printf.sprintf "HTTP %d" res.http_status)))
+  );
+  res
+
 let stream_live ~dialect ~url ~headers ~body ~timeout_ms ~on_event =
+  if dialect = Bedrock_converse then stream_bedrock ~url ~headers ~body ~timeout_ms ~on_event
+  else if dialect = Supervised_cli then stream_bridge ~url ~body ~timeout_ms ~on_event
+  else
   let dec = ref (create_decoder dialect) in
   let terminal = ref None in
   (* Never publish a successful terminal before the entire HTTP response has

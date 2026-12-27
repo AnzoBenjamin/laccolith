@@ -108,7 +108,7 @@ let run_provider_probe ?name ~allow_billable () =
         let body =
           Request_builder.build_request_body ~include_tools:false ?metadata eff_route ~compiled
         in
-        let headers = Request_builder.build_headers eff_route in
+        let headers = Request_builder.build_headers ~body eff_route in
         let answer = Buffer.create 8 and completed = ref false and tool_call = ref false in
         let err = ref None in
         let res =

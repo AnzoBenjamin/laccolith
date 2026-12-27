@@ -167,6 +167,13 @@ let immutable_checks root =
         (passed.receipt.level = Validated && passed.receipt.cleanup_observed
           && not (Sys.file_exists (cwd / "_build")));
       let receipt = Journal_codec.encode_receipt passed.receipt |> Journal_codec.decode_receipt |> ok in
+      let runtime_identity = Yojson.Basic.from_string passed.replay
+        |> Yojson.Basic.Util.member "scope_inputs"
+        |> Yojson.Basic.Util.member "runtime_identity" in
+      check "validated replay captures native runtime identity"
+        (Yojson.Basic.Util.member "status" runtime_identity = `String "captured"
+         && Yojson.Basic.Util.member "files" runtime_identity
+            |> Yojson.Basic.Util.to_list |> List.length > 0);
       let fields = String.split_on_char '"' passed.replay in
       check "replay carries manifest, locks, checker, selection, environment and boundary"
         (List.for_all (fun field -> List.mem field fields)

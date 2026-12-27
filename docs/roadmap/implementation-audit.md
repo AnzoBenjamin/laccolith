@@ -18,7 +18,7 @@ is unassigned.
 | M1.1 · Pure core | 8,010 property checks: evidence decisions, invalid transitions, replay/codec truncation, shell eligibility, patch equivalence and typed tool-registry decoding including transaction arrays. | Exhaustive correlation for every future attempt, claim and receipt; cryptographic authenticity of local journal data. Some host and persistence boundary fields remain strings. |
 | M1.2 · Host and store | Mutation and runtime fixtures cover no-clobber, ambiguous create, mode preservation, stale bases, lock contention, interrupted edits, rollback, process admissions/results, transaction kill boundaries and restart recovery. One-use approvals cover ordered basis and result manifests. Mode or content drift before admission prevents all writes. Recovery images stay private. | Full-disk, storage corruption and every native syscall failure combination; secure erasure of old DB pages/backups; exhaustive descendant and platform cleanup behavior. Mixed publication/transaction images remain pending for inspection. |
 | M1.3 · Agent and UI | Both CI platforms passed headless and PTY journal parity, reviewed resumed turns, narrow and wide terminal runs, the 128 KiB backpressure case and the large paste. The renderer has deterministic Unicode display-cell tests for CJK, combining marks, emoji clusters, wrapping and composer tails. Fixture cache hits appear in the HUD and usage journal; the explicit cache probe uses an identical bounded synthetic prefix and provider-reported cached-token usage. Replay sends no requests. | Live-provider cache hits, full daily-use parity, accessibility and wider terminal coverage. |
-| M2.1 · Verification | Verification records file contents and modes, selection, declared implementation paths, checker identity, environment and sandbox invocation. Linux exercises read-only source, private scratch and denied writes. Bubblewrap and Seatbelt passed the observation probes and denied external reads. macOS refused the immutable Dune profile. | Full transitive library and toolchain identity, immutable validation on macOS, complete case coverage and authenticated provenance. Arbitrary commands remain observations. |
+| M2.1 · Verification | Verification records file contents and modes, selection, declared implementation paths, checker identity, environment, sandbox invocation and a captured native runtime closure for validated Dune profiles. Linux exercises read-only source, private scratch and denied writes. Bubblewrap and Seatbelt passed the observation probes and denied external reads. macOS refused the immutable Dune profile. | Full package provenance beyond the captured native closure, immutable validation on macOS, complete case coverage and authenticated provenance. Arbitrary commands remain observations. |
 | M2.2 · BYOK and transactions | Four native stream dialects have loopback tests for request/response, model limits, usage, redaction, malformed/disconnected streams and conservative no-retry behavior. Azure auth and OpenRouter retention semantics have unit coverage; preset, doctor and custom-route setup paths are exercised. Model-facing multi-file tool preflight, review, commit, rollback, interruption after commit and reconciliation, and direct transaction crash recovery are exercised. | Bedrock signing, Vertex identity, native LM Studio, supervised CLI bridges and the complete Azure/OpenRouter/compatibility route qualification matrix remain open. No live provider calls. |
 
 ## Verified simplifications and authority boundaries
@@ -63,8 +63,13 @@ is unassigned.
   and replayable scope/outcome metadata. Replay validates consistency of local
   records; it is not a signature and cannot prove a remote provider completed
   work. Linux built-in Dune checks use enforced read-only source and separate
-  scratch output when the sandbox passes its positive/negative probes. An
-  unavailable backend is reported as unavailable, not validation.
+  scratch output when the sandbox passes its positive/negative probes. Validated
+  profiles also record `runtime_identity`, a checked native closure for the
+  Dune/OCaml tools, shared libraries and selected OCaml artifacts. The local
+  validated profile captured 190 runtime files. If a closure cannot be
+  inspected, the evidence records an explicit unavailable reason; it never
+  upgrades the claim. An unavailable backend is reported as unavailable, not
+  validation.
 
 ## Remaining debt and acceptance conditions
 

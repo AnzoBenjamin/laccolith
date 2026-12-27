@@ -605,7 +605,16 @@ let encode ?(include_tools=false) ?store_remote ?(max_tokens=anthropic_default_o
         let fields = [model;stream;"input",`List history;"system_prompt",system] in
         Option.fold ~none:fields ~some:(fun n -> fields @ ["max_output_tokens",`Int n]) max_output_tokens
     | Bedrock_converse ->
-        let fields = ["modelId",snd model;"messages",`List history;
+        let converse_messages = List.filter_map (function
+          | `Assoc fields ->
+              (match List.assoc_opt "role" fields, List.assoc_opt "content" fields with
+               | Some (`String role), Some (`String content) ->
+                   Some (`Assoc ["role",`String role; "content",`List [`Assoc ["text",`String content]]])
+               | Some (`String role), Some (`List content) ->
+                   Some (`Assoc ["role",`String role; "content",`List content])
+               | _ -> None)
+          | _ -> None) history in
+        let fields = ["modelId",snd model;"messages",`List converse_messages;
                       "system",`List [`Assoc ["text",system]]] in
         Option.fold ~none:fields ~some:(fun n -> fields @ ["inferenceConfig",`Assoc ["maxTokens",`Int n]]) max_output_tokens
     | Supervised_cli ->

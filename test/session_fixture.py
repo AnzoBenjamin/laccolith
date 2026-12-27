@@ -310,6 +310,10 @@ assert os.read(0, 1) == bytes([3])
     repeat_sid = seen[0]["session_id"]
     assert "approval_reused.v1" in run("replay", repeat_sid, "--json")
     rows("resume", repeat_sid, "-p", "repeat", "--json", code=3)
+    resumed = review("repeat", ["approve", "approve"], 0, resume=repeat_sid)
+    assert len(proposals(resumed)) == 2 and sum(e["event"] == "tool_executed" for e in resumed) == 2
+    assert any(e["event"] == "turn_completed" for e in resumed)
+    assert json.loads(run("inspect", repeat_sid))["phase"] == "completed"
     assert len(proposals(review("repeat", ["approve", "approve"], 0))) == 2
     for prompt in ("change-command", "repeat-pty", "shell-syntax", "cross-file"):
         (cwd / "file.txt").write_text("start")

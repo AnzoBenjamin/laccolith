@@ -204,6 +204,13 @@ def stream(dialect, calls=(), text="", fault=None):
     return s + terminal * (2 if fault == "duplicate" else 1)
 
 
+def cache_stream():
+    return (chat({"content": "OK"}) + chat({}, "stop") +
+            frame({"choices": [], "usage": {"prompt_tokens": 20,
+                  "completion_tokens": 1,
+                  "prompt_tokens_details": {"cached_tokens": 10}}}) + DONE)
+
+
 class Fixture(http.server.BaseHTTPRequestHandler):
     catalog_available = True
 
@@ -535,6 +542,20 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
             expect()
             over = rows("-p", "g" * 30000, code=1)
             assert not requests and "input budget exceeded" in over[-1]["status"]
+
+    # The explicit cache probe uses a bounded, identical synthetic prefix and
+    # accepts a hit only when the provider reports cached input tokens.
+    add("cache", CHAT)
+    run("provider", "set-default", "cache")
+    expect(cache_stream(), cache_stream())
+    cache_rows = [json.loads(line) for line in run(
+        "provider", "cache-probe", "cache", "--model", "fixture", "--allow-billable", "--json").splitlines()]
+    cache_results = [row for row in cache_rows if row["event"] == "cache_probe_result.v1"]
+    assert len(cache_results) == 2 and not cache_results[0]["repeat_hit"] and cache_results[1]["repeat_hit"]
+    assert cache_results[1]["usage"]["cache_read"] == 10
+    assert len(requests) == 2 and all(r["max_completion_tokens"] == 128 for r in requests)
+    run("provider", "set-default", CHAT)
+    run("provider", "remove", "cache")
 
     transaction_args = {"edits": [
         {"path": source.name, "old_text": "fixture-value", "new_text": "transaction-value"},

@@ -1,7 +1,7 @@
 (library
  (name laccolith_runtime)
  (wrapped false)
- (modules (:standard \ laccolith verification_log cli_common provider_cli session_cli
+ (modules (:standard \ laccolith verification_log cli_common cache_probe provider_cli session_cli
                        verify_cli headless terminal_session terminal_worktree))
  (modes native)
  (libraries laccolith_core laccolith_host laccolith_store laccolith_sys
@@ -9,7 +9,7 @@
 
 (executable
  (name laccolith)
- (modules laccolith verification_log cli_common provider_cli session_cli
+ (modules laccolith verification_log cli_common cache_probe provider_cli session_cli
           verify_cli headless terminal_session terminal_worktree)
  (public_name laccolith)
  (modes native)

@@ -17,7 +17,7 @@ is unassigned.
 | M1.0 · Native foundation | Both profiles built and ran on Ubuntu and macOS, linked curl and SQLite, and completed the full fixture list. Both platforms rejected an incompatible ABI. Linux rejected a missing curl symbol. Both macOS archives reported a 15.0 minimum. | WSL2, user provisioning and the full OS-specific fault matrix remain open. |
 | M1.1 · Pure core | 8,010 property checks: evidence decisions, invalid transitions, replay/codec truncation, shell eligibility, patch equivalence and typed tool-registry decoding including transaction arrays. | Exhaustive correlation for every future attempt, claim and receipt; cryptographic authenticity of local journal data. Some host and persistence boundary fields remain strings. |
 | M1.2 · Host and store | Mutation and runtime fixtures cover no-clobber, ambiguous create, mode preservation, stale bases, lock contention, interrupted edits, rollback, process admissions/results, transaction kill boundaries and restart recovery. One-use approvals cover ordered basis and result manifests. Mode or content drift before admission prevents all writes. Recovery images stay private. | Full-disk, storage corruption and every native syscall failure combination; secure erasure of old DB pages/backups; exhaustive descendant and platform cleanup behavior. Mixed publication/transaction images remain pending for inspection. |
-| M1.3 · Agent and UI | Both CI platforms passed headless and PTY journal parity, narrow and wide terminal runs, the 128 KiB backpressure case and the large paste. Fixture cache hits appear in the HUD and usage journal. Replay sends no requests. | Live-provider cache hits, full daily-use parity, display-cell width, accessibility and wider terminal coverage. |
+| M1.3 · Agent and UI | Both CI platforms passed headless and PTY journal parity, reviewed resumed turns, narrow and wide terminal runs, the 128 KiB backpressure case and the large paste. The renderer has deterministic Unicode display-cell tests for CJK, combining marks, emoji clusters, wrapping and composer tails. Fixture cache hits appear in the HUD and usage journal; the explicit cache probe uses an identical bounded synthetic prefix and provider-reported cached-token usage. Replay sends no requests. | Live-provider cache hits, full daily-use parity, accessibility and wider terminal coverage. |
 | M2.1 · Verification | Verification records file contents and modes, selection, declared implementation paths, checker identity, environment and sandbox invocation. Linux exercises read-only source, private scratch and denied writes. Bubblewrap and Seatbelt passed the observation probes and denied external reads. macOS refused the immutable Dune profile. | Full transitive library and toolchain identity, immutable validation on macOS, complete case coverage and authenticated provenance. Arbitrary commands remain observations. |
 | M2.2 · BYOK and transactions | Four native stream dialects have loopback tests for request/response, model limits, usage, redaction, malformed/disconnected streams and conservative no-retry behavior. Azure auth and OpenRouter retention semantics have unit coverage; preset, doctor and custom-route setup paths are exercised. Model-facing multi-file tool preflight, review, commit, rollback, interruption after commit and reconciliation, and direct transaction crash recovery are exercised. | Bedrock signing, Vertex identity, native LM Studio, supervised CLI bridges and the complete Azure/OpenRouter/compatibility route qualification matrix remain open. No live provider calls. |
 
@@ -149,12 +149,15 @@ bridges remain unavailable; they are not counted as qualified routes.
 
 The PTY fixture checks input-only versus combined usage displays, trust
 revocation and reviewed regrant, same-script headless/TUI journal parity,
-and narrow/wide terminal runs. Session tests also assert that switched
-destinations and changed credential fingerprints do not inherit old provider
-context. These fixtures are loopback-only; no live endpoint or billable request
-was used. Provider reasoning/signature replay, retry-after interpretation,
-rate/cost limits, full-route retention, and live cache-hit behavior remain
-unqualified. See the
+reviewed resumed turns, narrow/wide terminal runs, and bidirectional output
+backpressure. Session tests also assert that switched destinations and changed
+credential fingerprints do not inherit old provider context. The renderer has
+pinned display-cell tests for wide and combining Unicode. These fixtures are
+loopback-only; no live endpoint or billable request was used. The explicit
+cache probe is synthetic and accepts a hit only from provider-reported cached
+input tokens. Provider reasoning/signature replay, retry-after interpretation,
+rate/cost limits, full-route retention, live cache-hit behavior, accessibility
+and wider terminal coverage remain unqualified. See the
 [route matrix](provider-and-setup-plan.md#route-qualification-matrix).
 
 ## Reproduce

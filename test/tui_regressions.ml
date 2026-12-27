@@ -119,6 +119,21 @@ let test_rendering () =
   let _, frame = render {base with messages=[Chat_assistant unicode]} in
   check "wrapping preserves UTF-8" (String.is_valid_utf_8 frame && contains frame "猫")
 
+let test_cell_width () =
+  let module Width = Laccolith_tui.Cell_width in
+  let next, cells = Width.next "a猫e\u{301}👩‍💻" 0 in
+  check "ASCII cell width" (next = 1 && cells = 1);
+  let next, cells = Width.next "a猫e\u{301}👩‍💻" 1 in
+  check "CJK cell width" (next = 4 && cells = 2);
+  let next, cells = Width.next "a猫e\u{301}👩‍💻" 4 in
+  check "combining mark stays with base" (next = 7 && cells = 1);
+  let next, cells = Width.next "a猫e\u{301}👩‍💻" 7 in
+  check "emoji ZWJ cluster width" (next = 18 && cells = 2);
+  let wrapped = Laccolith_tui.Terminal_text.wrap_line ~width:3 "a猫b" in
+  check "wrap uses display cells" (wrapped = ["a猫"; "b"]);
+  check "tail reserves the ellipsis cell"
+    (Laccolith_tui.Terminal_text.tail ~width:3 "abc猫" = "…猫")
+
 let test_approval () =
   let app = {call_id="id"; title="title" ^ attack; preview_lines=["preview" ^ attack];
              always_scope=Some ("live scope" ^ attack); denying_with_feedback=false; feedback_buf=""} in
@@ -161,5 +176,6 @@ let () =
   test_fragments ();
   test_paste ();
   test_rendering ();
+  test_cell_width ();
   test_approval ();
   print_endline "TUI regressions: input fragments, paste fidelity, rendering and approvals passed"

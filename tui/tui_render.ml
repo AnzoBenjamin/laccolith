@@ -63,10 +63,12 @@ let render_markdown_lines (p : Theme.palette) ~width text =
     raw_lines;
   List.rev !out
 
+let too_small m = m.cols < 34 || m.rows < 10
+
 let show_always m app =
   not app.denying_with_feedback && m.cols >= 40 && m.rows >= 12 &&
   Option.fold ~none:false ~some:(fun s ->
-    List.length (Approval_view.rows ~cols:(m.cols - 3) [s]) <= m.rows - 10) app.always_scope
+    List.length (Approval_view.rows ~cols:(m.cols - 3) [s]) <= m.rows - 9) app.always_scope
 
 let render_stream m =
   (* Sanitize all data before adding theme escapes, leaving the input model
@@ -75,7 +77,7 @@ let render_stream m =
   let lines = List.map printable in
   let count = Input_parser.count_lines m.composer in
   let composer = if Input_parser.collapse count then Printf.sprintf "[Pasted %d lines]" count
-    else printable m.composer in
+    else tail ~width:(m.cols - 7) (printable m.composer) in
   let m = {m with composer; workspace_label=printable m.workspace_label;
     session_label=printable m.session_label; mutation_mode=printable m.mutation_mode;
     model_label=printable m.model_label; status_flash=Option.map printable m.status_flash;
@@ -93,6 +95,7 @@ let render_stream m =
       Printf.sprintf "%s%s %s laccolith · %s%s  %s%s · %s %s%s" p.bold p.accent
         g.brand m.workspace_label p.reset p.muted m.model_label g.edit_direct
         m.mutation_mode p.reset;
+    ] @ if m.rows < 16 || m.approval <> None then [] else [
       Printf.sprintf "%s%s%s" p.border
         (String.make (max 10 (min 80 (m.cols - 2))) '-')
         p.reset;
@@ -160,9 +163,9 @@ let render_stream m =
         (Printf.sprintf "  %s%s%s %s %s %s%s" p.border g.rail_settled p.reset
            chev icon summary_rendered p.reset);
       if card.expanded then
-        push
+        List.iter (fun l -> push
           (Printf.sprintf "  %s%s%s %s%s%s" p.border g.rail_settled p.reset
-             p.muted (printable card.detail) p.reset))
+             p.muted l p.reset)) (wrap ~words:false ~width:(content_w - 1) card.detail))
     m.cards;
 
   (* Inline Approval Card *)
@@ -173,19 +176,28 @@ let render_stream m =
         (Printf.sprintf "  %s╭─ Approval required · %s%s" p.border_focus
            (Approval_view.printable app.title) p.reset);
       let preview = Approval_view.rows ~cols:(m.cols - 3) app.preview_lines in
-      let limit = max 1 (min 8 (m.rows - 12)) in
+      let scope_lines = match app.always_scope with
+        | Some scope when show_always m app -> Approval_view.rows ~cols:(m.cols - 3) [scope]
+        | _ -> [] in
+      let limit = max 1 (min 8 (m.rows - 8 - List.length scope_lines)) in
       List.iteri (fun i l -> if i < limit then
           push (Printf.sprintf "  %s│%s %s" p.border_focus p.reset l)) preview;
       if List.length preview > limit then push "  │ … more lines: [d] Full diff";
-      if show_always m app then Option.iter (fun scope ->
-          List.iter (fun line -> push ("  │ " ^ line))
-            (Approval_view.rows ~cols:(m.cols - 3) [scope]);
+      if scope_lines <> [] then (
+          List.iter (fun line -> push ("  │ " ^ line)) scope_lines;
           push ~mk_hitboxes:(fun row -> [{row;col_start=5;col_end=14;action=Click_approval `Always}])
-            (Printf.sprintf "  %s│%s %s[a] Always%s  /revoke to clear" p.border_focus p.reset p.accent p.reset)) app.always_scope;
+            (Printf.sprintf "  %s│%s %s[a] Always%s  /revoke to clear" p.border_focus p.reset p.accent p.reset));
       if app.denying_with_feedback then
         push
           (Printf.sprintf "  %s│%s Deny reason: %s_" p.border_focus p.reset
-             (printable app.feedback_buf))
+             (tail ~width:(m.cols - 20) (printable app.feedback_buf)))
+      else if m.cols < 60 then (
+        push ~mk_hitboxes:(fun row -> [
+          {row;col_start=5;col_end=18;action=Click_approval `Allow};
+          {row;col_start=21;col_end=33;action=Click_approval `Diff}])
+          "  │ [y] Allow once  [d] Full diff";
+        push ~mk_hitboxes:(fun row -> [{row;col_start=5;col_end=12;action=Click_approval `Deny}])
+          "  │ [n] Deny  [Esc] Cancel")
       else
         push
           ~mk_hitboxes:(fun btn_row ->
@@ -218,7 +230,8 @@ let render_stream m =
           [ { row = er; col_start = 1; col_end = m.cols; action = Click_evidence } ])
         (Printf.sprintf "  %s[%s %s]%s" color glyph ev.label p.reset);
       if ev.expanded then
-        push (Printf.sprintf "  %s%s%s" p.muted ev.receipt_detail p.reset));
+        List.iter (fun l -> push (Printf.sprintf "  %s%s%s" p.muted l p.reset))
+          (wrap ~words:false ~width:content_w ev.receipt_detail));
 
   (* Inspector Drawer strip when open *)
   if m.drawer_open && m.approval = None then (
@@ -228,19 +241,16 @@ let render_stream m =
         Printf.sprintf "%s%s[%s]%s" p.bold p.accent label p.reset
       else Printf.sprintf "%s %s %s" p.muted label p.reset
     in
-    push
-      ~mk_hitboxes:(fun tr ->
-        [
-          { row = tr; col_start = 3; col_end = 13; action = Click_tab Tab_timeline };
-          { row = tr; col_start = 15; col_end = 24; action = Click_tab Tab_changes };
-          { row = tr; col_start = 26; col_end = 36; action = Click_tab Tab_evidence };
-          { row = tr; col_start = 38; col_end = 49; action = Click_tab Tab_workspace };
-        ])
-      (Printf.sprintf "  %s %s %s %s"
-         (tab_s Tab_timeline "Timeline")
-         (tab_s Tab_changes "Changes")
-         (tab_s Tab_evidence "Evidence")
-         (tab_s Tab_workspace "Workspace"));
+    let tabs = [Tab_timeline,"Timeline";Tab_changes,"Changes";
+                Tab_evidence,"Evidence";Tab_workspace,"Workspace"] in
+    if m.cols < 50 then
+      push (Printf.sprintf "  %s  Tab: next" (tab_s m.active_tab (List.assoc m.active_tab tabs)))
+    else
+      push ~mk_hitboxes:(fun row ->
+        snd (List.fold_left_map (fun first (tab,label) ->
+          let last = first + String.length label + 1 in
+          last + 2, {row;col_start=first;col_end=last;action=Click_tab tab}) 3 tabs))
+        ("  " ^ String.concat " " (List.map (fun (tab,label) -> tab_s tab label) tabs));
     let tab_body =
       match m.active_tab with
       | Tab_timeline ->
@@ -263,13 +273,13 @@ let render_stream m =
     in
     List.iter
       (fun l -> push (Printf.sprintf "  %s│%s %s%s%s" p.border p.reset p.muted l p.reset))
-      tab_body);
+      (List.concat_map (wrap ~words:false ~width:(content_w - 1)) tab_body));
 
   (* Interactive /models Picker Overlay *)
   if m.models_picker_open then (
     let matches = filter_models m.models_query m.available_models in
     let total = List.length matches in
-    let window_size = 10 in
+    let window_size = max 1 (min 10 (m.rows - 9)) in
     let start_idx =
       if m.models_selected >= window_size then m.models_selected - window_size + 1
       else 0
@@ -326,7 +336,7 @@ let render_stream m =
          p.reset));
 
   (* 3. Pinned Footer (status flash + composer + HUD) *)
-  let footer_lines =
+  let footer_lines = if m.approval <> None then [] else
     let label, limit = match selected_limit m with
       | Some (Context_window n) -> "ctx", format_tokens n
       | Some (Input_limit n) -> "input", format_tokens n
@@ -336,14 +346,14 @@ let render_stream m =
       | Some msg -> [ Printf.sprintf "  %s· %s%s" p.muted msg p.reset ]
       | None -> []
     in
-    flash
-    @ [
+    flash @ (if m.rows < 16 then [] else [
         Printf.sprintf "%s%s%s" p.border
           (String.make (max 10 (min 80 (m.cols - 2))) '-')
           p.reset;
+      ]) @ [
         Printf.sprintf "  %s%s%s %s_" p.accent g.prompt p.reset m.composer;
         Printf.sprintf
-          "  %s%s %s/%s (%s cached) · %s · %s · %s · [^K cmds · /models · ^B drawer · ^C quit]%s"
+          "  %s%s %s/%s (%s cached) · %s · %s · %s · [^K cmds · ^B drawer · Tab next · ^C quit]%s"
           p.muted label (Option.fold ~none:"?" ~some:format_tokens m.used_tokens) limit
           (match m.cache_hit_pct with Some pct -> Printf.sprintf "%d%%" pct | None -> "?")
           (match m.cost_usd with Some cost -> Printf.sprintf "$%.2f" cost | None -> "cost unknown")
@@ -355,7 +365,7 @@ let render_stream m =
   let total_body = List.length body_all in
   let header_h = List.length header_lines in
   let footer_h = List.length footer_lines in
-  let viewport_h = max 4 (m.rows - header_h - footer_h) in
+  let viewport_h = m.rows - header_h - footer_h in
   let max_scroll = max 0 (total_body - viewport_h) in
   let eff_scroll =
     if m.auto_scroll || m.approval <> None then max_scroll
@@ -372,8 +382,11 @@ let render_stream m =
   let hitboxes = ref [] in
   let row = ref 1 in
   let emit s =
-    Buffer.add_string buf (fit_row ~cols:m.cols s);
-    Buffer.add_string buf "\x1b[K\r\n";
+    (* A final CRLF at the bottom scrolls the entire frame, including the
+       mouse targets. Clear before writing to keep the last cell intact. *)
+    Buffer.add_string buf "\x1b[2K";
+    Buffer.add_string buf (fit_row ~cols:(m.cols - 1) s);
+    if !row < m.rows then Buffer.add_string buf "\r\n";
     incr row
   in
   Buffer.add_string buf "\x1b[H";
@@ -381,7 +394,9 @@ let render_stream m =
   List.iter
     (fun vl ->
       let cur_r = !row in
-      List.iter (fun hb -> hitboxes := hb :: !hitboxes) (vl.mk_hitboxes cur_r);
+      List.iter (fun hb -> match m.approval,hb.action with
+        | None,_ | Some _,Click_approval _ -> hitboxes := hb :: !hitboxes
+        | Some _,_ -> ()) (vl.mk_hitboxes cur_r);
       let line_txt =
         if m.hover_row = Some cur_r then p.hover_bg ^ vl.text ^ p.reset
         else vl.text
@@ -394,7 +409,6 @@ let render_stream m =
     emit ""
   done;
   List.iter emit footer_lines;
-  Buffer.add_string buf "\x1b[J";
   ( {
       original with
       hitboxes = List.rev !hitboxes;
@@ -403,7 +417,11 @@ let render_stream m =
     },
     Buffer.contents buf )
 
-let render m = match m.approval, m.review_offset with
+let render m =
+  if too_small m then
+    let notice = fit_row ~cols:(max 0 (m.cols - 1)) "Resize to 34x10; Esc cancels" in
+    {m with hitboxes=[]}, "\x1b[H\x1b[2J" ^ notice
+  else match m.approval, m.review_offset with
   | Some a, Some offset ->
       let first, frame = Approval_view.page ~cols:m.cols ~height:m.rows ~offset
           ~title:a.title a.preview_lines in

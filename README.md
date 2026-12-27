@@ -38,6 +38,17 @@ scoped to the same workspace, trust epoch, route, endpoint, model and resolved
 credential fingerprint. Common credential patterns are redacted before output
 and persistence as defense in depth; redaction never authorizes disclosure.
 
+The TUI also measures display cells for wide Unicode, combining marks and
+common emoji clusters, with narrow terminal fallbacks. Use the reviewed
+headless resume form `laccolith resume ID -p PROMPT --json --review` to answer
+`approve DIGEST`, `always DIGEST`, `deny REASON`, or `cancel` on stdin.
+
+An explicit cache diagnostic is available for a Chat Completions route:
+`laccolith provider cache-probe ROUTE --model MODEL --allow-billable --json`.
+It sends a bounded synthetic prefix and reports a cache hit only when the
+provider returns cached input-token usage. The loopback fixture exercises this
+path; it does not establish live-provider cache behavior.
+
 Use `provider add NAME --dialect DIALECT --base-url URL --model ID
 --credential-ref REF` for custom routes. Four wire dialects are implemented;
 Bedrock, Vertex identity/signing, native LM Studio and supervised provider CLI

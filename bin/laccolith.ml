@@ -39,6 +39,8 @@ let main () =
        | Error reason -> Printf.printf "Local config ready; metadata discovery unavailable (%s).\n" (plain reason));
   | [ "provider"; "presets" ] -> run_provider_presets ()
   | [ "provider"; "models" ] -> run_provider_models ()
+  | [ "provider"; "cache-probe"; name; "--model"; model; "--allow-billable"; "--json" ] ->
+      Cache_probe.run name model
   | [ "provider"; "probe" ] -> run_provider_probe ~allow_billable:false ()
   | [ "provider"; "probe"; "--allow-billable" ] ->
       run_provider_probe ~allow_billable:true ()
@@ -74,6 +76,8 @@ let main () =
       run_headless ~reexecution_scope ~prompt ~json:true ()
   | [ "resume"; sid; "-p"; prompt; "--json" ] ->
       run_headless ?resume:(resolve_resume_session (Some sid)) ~prompt ~json:true ()
+  | [ "resume"; sid; "-p"; prompt; "--json"; "--review" ] when prompt <> "-" ->
+      run_headless ?resume:(resolve_resume_session (Some sid)) ~prompt ~json:true ~review:true ()
   | [ "sessions" ] -> run_sessions ()
   | [ "replay" ] -> run_replay ~session_id_opt:None ~json:false
   | [ "replay"; "--json" ] -> run_replay ~session_id_opt:None ~json:true
@@ -117,7 +121,7 @@ let main () =
       run_headless ~prompt ~json:true ()
   | _ ->
       prerr_endline
-        "usage: laccolith [tui | init --provider P [--model M] [--output F] | trust [inspect|grant DIGEST|revoke] | inspect ID | recover ID --confirm --json | resolve ID OP --acknowledge-unknown --json | reexecute ID --confirm --json | resume [id] | sessions | replay [id] [--json] | doctor | provider <list|set-default|show|capabilities|presets|models|probe [route] [--allow-billable]|add|rotate|remove> | verify [compare BASE CAND [--implementation PATH]...] [--sandbox] [--json] [cmd...] | -p <prompt|-> [--json [--review]] | --version | --capabilities [--json]]";
+        "usage: laccolith [tui | init --provider P [--model M] [--output F] | trust [inspect|grant DIGEST|revoke] | inspect ID | recover ID --confirm --json | resolve ID OP --acknowledge-unknown --json | reexecute ID --confirm --json | resume [id [-p PROMPT --json [--review]]] | sessions | replay [id] [--json] | doctor | provider <list|set-default|show|capabilities|presets|models|cache-probe ROUTE --model MODEL --allow-billable --json|probe [route] [--allow-billable]|add|rotate|remove> | verify [compare BASE CAND [--implementation PATH]...] [--sandbox] [--json] [cmd...] | -p <prompt|-> [--json [--review]] | --version | --capabilities [--json]]";
       exit 2
 
 let () =

@@ -1,12 +1,11 @@
 # Implementation audit through Phase 6
 
-**2026-12-27 · Ubuntu 24.04 and macOS 15 · dev and release matrix passed at `0033a12`**
+**2026-12-27 · Ubuntu 24.04 and macOS 15 · dev and release matrix passed at `ceb5f17`**
 
-[Native validation run 52062197926](https://github.com/AnzoBenjamin/laccolith/actions/runs/52062197926)
-covers the PTY fix. The subsequent transaction, sandbox and validation
-changes below need their own run artifacts. Check the source revision and
-tree digest before applying these results to any checkout. The release profile
-is a Dune build configuration. The executable reports `0.1.0-dev` and native ABI
+[Native validation run 52067814460](https://github.com/AnzoBenjamin/laccolith/actions/runs/52067814460)
+completed all 16 fixtures in every job. Fresh local Linux builds matched the
+CI source digest in both profiles. This assessment covers the tested revision.
+The release profile is a Dune build configuration. The executable reports `0.1.0-dev` and native ABI
 3. There is no stable on-disk upgrade contract. The
 [workplan](production-workplan.md) defines six gates through Phase 6. Phase 4
 is unassigned.
@@ -15,11 +14,11 @@ is unassigned.
 
 | Gate | Evidence and current implementation | Still unqualified |
 |---|---|---|
-| M1.0 · Native foundation | Both profiles built and ran on Ubuntu and macOS, linked curl and SQLite, and completed the full fixture list. The Linux missing-library probe failed as expected. | The original macOS artifacts show a deployment target warning. Check the newer deployment and ABI probes before making compatibility claims. WSL2, user provisioning and the full OS-specific fault matrix remain open. |
+| M1.0 · Native foundation | Both profiles built and ran on Ubuntu and macOS, linked curl and SQLite, and completed the full fixture list. Both platforms rejected an incompatible ABI. Linux rejected a missing curl symbol. Both macOS archives reported a 15.0 minimum. | WSL2, user provisioning and the full OS-specific fault matrix remain open. |
 | M1.1 · Pure core | 8,010 property checks: evidence decisions, invalid transitions, replay/codec truncation, shell eligibility, patch equivalence and typed tool-registry decoding including transaction arrays. | Exhaustive correlation for every future attempt, claim and receipt; cryptographic authenticity of local journal data. Some host and persistence boundary fields remain strings. |
-| M1.2 · Host and store | Mutation and runtime fixtures cover no-clobber, ambiguous create, mode preservation, stale bases, lock contention, interrupted edits, rollback, process admissions/results, transaction kill boundaries and restart recovery. Model-facing multi-file edits use one reviewed, ordered transaction manifest and private per-path recovery images. | Full-disk, storage corruption and every native syscall failure combination; secure erasure of old DB pages/backups; exhaustive descendant and platform cleanup behavior. Mixed publication/transaction images remain pending for inspection. |
+| M1.2 · Host and store | Mutation and runtime fixtures cover no-clobber, ambiguous create, mode preservation, stale bases, lock contention, interrupted edits, rollback, process admissions/results, transaction kill boundaries and restart recovery. One-use approvals cover ordered basis and result manifests. Mode or content drift before admission prevents all writes. Recovery images stay private. | Full-disk, storage corruption and every native syscall failure combination; secure erasure of old DB pages/backups; exhaustive descendant and platform cleanup behavior. Mixed publication/transaction images remain pending for inspection. |
 | M1.3 · Agent and UI | Both CI platforms passed headless and PTY journal parity, narrow and wide terminal runs, the 128 KiB backpressure case and the large paste. Fixture cache hits appear in the HUD and usage journal. Replay sends no requests. | Live-provider cache hits, full daily-use parity, display-cell width, accessibility and wider terminal coverage. |
-| M2.1 · Verification | Verification records file contents and modes, selection, declared implementation paths, checker identity, environment and sandbox invocation. Linux exercises read-only source, private scratch and denied writes. Both macOS jobs at `0033a12` correctly refused an unavailable backend. | Full transitive library and toolchain identity, immutable validation on macOS, complete case coverage and authenticated provenance. Arbitrary commands remain observations. |
+| M2.1 · Verification | Verification records file contents and modes, selection, declared implementation paths, checker identity, environment and sandbox invocation. Linux exercises read-only source, private scratch and denied writes. Bubblewrap and Seatbelt passed the observation probes and denied external reads. macOS refused the immutable Dune profile. | Full transitive library and toolchain identity, immutable validation on macOS, complete case coverage and authenticated provenance. Arbitrary commands remain observations. |
 | M2.2 · BYOK and transactions | Four native stream dialects have loopback tests for request/response, model limits, usage, redaction, malformed/disconnected streams and conservative no-retry behavior. Azure auth and OpenRouter retention semantics have unit coverage; preset, doctor and custom-route setup paths are exercised. Model-facing multi-file tool preflight, review, commit, rollback, interruption after commit and reconciliation, and direct transaction crash recovery are exercised. | Bedrock signing, Vertex identity, native LM Studio, supervised CLI bridges and the complete Azure/OpenRouter/compatibility route qualification matrix remain open. No live provider calls. |
 
 ## Verified simplifications and authority boundaries
@@ -75,12 +74,11 @@ readiness. The following gaps remain before broader claims or Phase 7 scope.
 
 ### P1 · Before broader platform or evidence claims
 
-1. **Finish native platform qualification.** The macOS jobs at `0033a12`
-   reported Zig objects targeting 15.8.3 while linking for 15.0. The build now
-   selects the Zig target explicitly and inspects its Mach-O load commands.
-   Preserve the missing-library and incompatible-ABI probes. A successful
-   runner does not establish support for every OS patch level. WSL2 and
-   clean-machine user setup remain untested.
+1. **Finish native platform qualification.** The hosted matrix passed.
+   WSL2, clean-machine user setup and the wider platform fault matrix remain
+   untested. GitHub reported that checkout, artifact upload and Zig setup
+   actions targeting Node 20 ran under Node 24. Check action compatibility
+   during the next workflow update.
 2. **Bound the verification claim to captured inputs.** The built-in Linux
    Dune path has read-only source and scratch output checks. Arbitrary commands
    stay at observation level. Dynamic dependency closure, all environmental
@@ -176,28 +174,59 @@ git diff --check
 
 ## Matrix evidence
 
-All four [run artifacts](https://github.com/AnzoBenjamin/laccolith/actions/runs/52062197926)
-recorded revision `0033a12a6d7c9d7cc14c7fbb7e20d52744d28d34`, 136 files,
-1,070,483 bytes and unchanged SHA-256
-`5e6c91c2f4ec2f3b3b67dc0cb16c84e1d42e08afe123b2b06eb51ce3ee600faa`.
+All four [run artifacts](https://github.com/AnzoBenjamin/laccolith/actions/runs/52067814460)
+recorded revision `ceb5f17f7556223dd3d7581a422b4e5a45b7ad84`, 139 files,
+1,101,906 bytes and unchanged SHA-256
+`1bfc056efa9be385eb124abf586e7db1a7f7598f3dd2f26c487c81818ff666ac`.
 Each reported 257 main checks passed, zero failed, 8,010 core property checks,
 129 publication checks, successful bidirectional PTY backpressure and a
 completed large paste. The jobs used OCaml 5.5.2, Dune 3.25.0 and Zig 0.17.1.
 
 | Runner | Dev | Release | Verification branch |
 |---|---|---|---|
-| Ubuntu 24.04 | [Passed](https://github.com/AnzoBenjamin/laccolith/actions/runs/52062197926/job/160977576762) | [Passed](https://github.com/AnzoBenjamin/laccolith/actions/runs/52062197926/job/160977577070) | 51 checks, external read denied |
-| macOS 15 | [Passed](https://github.com/AnzoBenjamin/laccolith/actions/runs/52062197926/job/160977576996) | [Passed](https://github.com/AnzoBenjamin/laccolith/actions/runs/52062197926/job/160977577057) | 47 checks, sandbox unavailable and refused |
+| Ubuntu 24.04 | [Passed](https://github.com/AnzoBenjamin/laccolith/actions/runs/52067814460/job/160995427901) | [Passed](https://github.com/AnzoBenjamin/laccolith/actions/runs/52067814460/job/160995427503) | 55 checks, Bubblewrap, read-only Dune validation |
+| macOS 15 | [Passed](https://github.com/AnzoBenjamin/laccolith/actions/runs/52067814460/job/160995427718) | [Passed](https://github.com/AnzoBenjamin/laccolith/actions/runs/52067814460/job/160995427667) | 51 checks, Seatbelt observations, immutable Dune unavailable |
 
-Later runs produce `evidence/<profile>.evidence.json` alongside the logs,
-package resolution, direct linkage and both source manifests. The report
-lists expected, observed and unresolved fixtures. A failed fixture keeps its
-exit status. A changed source revision or digest prevents a pass. The
-manifest includes symlink targets without following them, excludes real
-`.git` and `_build` directories and rejects unexpected file types.
-Pre/post equality cannot detect every transient change during the run.
+Both backends passed the read-only and writable workspace probes, sibling
+canary checks and loopback denial with a successful connection control.
+Both CLI smoke tests denied an external read. Each macOS archive contained
+two objects with a minimum OS version of 15.0. The previous deployment-target
+warning was absent.
 
-The observation probe tests fresh canaries, a read-only workspace, writable
-scratch and a loopback listener with a positive control. Failure leaves the
-backend unavailable. Even a successful Seatbelt observation probe does not
-qualify macOS for the built-in immutable Dune profile.
+The [initial PTY fix](https://github.com/AnzoBenjamin/laccolith/actions/runs/52062197926)
+passed at `0033a12`. The [next macOS release job](https://github.com/AnzoBenjamin/laccolith/actions/runs/52066468944/job/160991113763)
+failed in publication recovery. A delayed installer reproduced the failure.
+The fixture now waits for the inherited base lock after observing the
+publisher's death. It still checks that a live installer blocks recovery.
+The [macOS dev log](https://github.com/AnzoBenjamin/laccolith/actions/runs/52066468944/job/160991113886)
+from that run reported an unavailable Seatbelt probe. Both jobs at `ceb5f17`
+ran the observation checks with Seatbelt active.
+
+To inspect the evidence, download the run to a fresh directory.
+
+```sh
+receipts=$(mktemp -d)
+gh run download 52067814460 --repo AnzoBenjamin/laccolith --dir "$receipts"
+python3 -E - "$receipts" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+for platform in ("ubuntu-24.04", "macos-15"):
+    for profile in ("dev", "release"):
+        folder = root / f"native-{platform}-{profile}"
+        report = json.loads((folder / f"{profile}.evidence.json").read_text())
+        assert report["revision"] == report["after_revision"] == "ceb5f17f7556223dd3d7581a422b4e5a45b7ad84"
+        assert report["before_digest"] == report["after_digest"] == "1bfc056efa9be385eb124abf586e7db1a7f7598f3dd2f26c487c81818ff666ac"
+        assert report["completion_status"] == "completed" and report["exit_status"] == 0
+        assert report["expected_fixture_names"] == report["observed_fixture_names"]
+        assert len(report["fixture_results"]) == 16 and not report["unresolved_fixture_names"]
+        assert all(r["completion_status"] == "passed" for r in report["fixture_results"])
+        print(folder.name, "passed")
+PY
+```
+
+The report accompanies the logs, package resolution, direct linkage and
+both source manifests. A failed fixture keeps its exit status. A changed
+revision or digest prevents a pass. The manifest includes symlink targets
+without following them, excludes real `.git` and `_build` directories and
+rejects unexpected file types. Pre/post equality cannot detect every
+transient change during the run.

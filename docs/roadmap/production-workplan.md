@@ -121,12 +121,12 @@ WSL2). Every core safety, recovery, and BYOK economic invariant is proven here.
 **Gate M1.0:** Clean checkout builds a single binary on Linux and macOS; all
 five `laccolith-sys` probes pass with cancellation and fault cases.
 
-**Current status (2026-12-27)**. Ubuntu 24.04 and macOS 15 passed dev and
-release in [run 52062197926](https://github.com/AnzoBenjamin/laccolith/actions/runs/52062197926)
-at `0033a12`. Both macOS jobs exercised the sandbox refusal path. The linker
-reported a newer Zig deployment target than the executable's minimum.
-Validation now checks the archive target and tests an incompatible ABI.
-The wider native fault matrix and clean-machine setup remain open.
+**Current status (2026-12-27)**. Ubuntu 24.04 and macOS 15 passed all 16
+fixtures in dev and release at `ceb5f17` in
+[run 52067814460](https://github.com/AnzoBenjamin/laccolith/actions/runs/52067814460).
+Both platforms rejected an incompatible ABI. Both macOS jobs confirmed
+a 15.0 minimum for the Zig archive. The wider native fault matrix and
+clean-machine setup remain open.
 
 ### Phase 1 — Pure core, state machine & evidence reducer
 
@@ -303,8 +303,8 @@ tool reports `unavailable`.
 **Current status (2026-12-27)**. Linux local evidence includes content/mode
 manifests, dependency-lock changes, source immutability, stale candidates,
 changed checker/test selection, positive/negative sandbox probes and explicit
-unavailable results. Observation probes exercise both file access policies
-and a loopback control. Seatbelt has no immutable Dune adapter. Full transitive
+unavailable results. Bubblewrap and Seatbelt passed both file access policies
+and the loopback control for observations. Seatbelt has no immutable Dune adapter. Full transitive
 toolchain and library identity remains open under M2.1.
 
 ### Phase 6 — Complete BYOK provider suite & setup wizard

@@ -337,16 +337,14 @@ after each write and during rollback. Stale preflight writes nothing, a
 conflicting rollback reports affected paths, and repeated recovery neither
 duplicates settled edits nor overwrites unrelated work.
 
-**Current status (2026-12-27)**. Local Linux fixtures exercise four native
-dialects, the custom route setup, selected-model limits and request bodies,
-non-retry after HTTP 429, multi-file approvals bound to ordered image and
-mode manifests, stale review refusal, rollback and crash recovery. The complete route
-table above is not implemented: Bedrock, Vertex identity/signing, native LM
-Studio and supervised CLI bridges are unavailable; Azure, OpenRouter and
-Anthropic compatibility have narrower coverage than their full contracts.
-Thus M2.2 remains open until each supported route has its own complete
-qualification evidence and clean-machine setup is exercised on each claimed
-platform.
+**Current status (2026-12-27)**. Local Linux fixtures exercise eight native
+or route-specific paths, custom setup, selected-model limits, provider-specific
+request bodies, non-retry after HTTP 429, Bedrock SigV4/EventStream framing,
+Vertex project/location binding, native LM Studio events, supervised bridge
+JSONL and private request files, multi-file approvals bound to ordered image
+and mode manifests, stale review refusal, rollback and crash recovery. Live
+service qualification, clean-machine setup, and the complete Azure/OpenRouter/
+compatibility retry and rate matrix remain open.
 
 ---
 

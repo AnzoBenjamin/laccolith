@@ -49,10 +49,14 @@ It sends a bounded synthetic prefix and reports a cache hit only when the
 provider returns cached input-token usage. The loopback fixture exercises this
 path; it does not establish live-provider cache behavior.
 
-Use `provider add NAME --dialect DIALECT --base-url URL --model ID
---credential-ref REF` for custom routes. Four wire dialects are implemented;
-Bedrock, Vertex identity/signing, native LM Studio and supervised provider CLI
-bridges are unavailable and are not exposed as presets.
+Eight route-specific dialect paths are implemented for OpenAI Responses, OpenAI
+Chat Completions, Anthropic Messages, Gemini, Vertex Gemini, native LM Studio,
+Bedrock Converse and supervised CLI bridges.
+Chat Completions, Anthropic Messages, Gemini, Vertex Gemini, native LM Studio,
+Bedrock Converse and supervised CLI bridges. Bedrock credentials use explicit
+AWS environment references; Vertex binds project and location in the route;
+native LM Studio and bridges require explicit route configuration. Generic
+OpenAI compatibility remains separate from the native adapters.
 
 Use `"$cli" provider models` to see provider-reported limits, tool support,
 modalities and pricing. `/models` opens the picker; `/model ID` switches

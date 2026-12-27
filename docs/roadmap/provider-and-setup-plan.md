@@ -51,23 +51,13 @@ These are test requirements. Current support is tracked in the
 | vLLM and Ollama | Run separate fixtures per server build, model, tool template and selected dialect | Missing usage or tool support, invalid template or unavailable local service |
 | Supervised CLI bridges | Pin executable and protocol versions, bound the environment, parse structured output and reap descendants | Changed executable, malformed output, interactive login prompt or hung child |
 
-The implemented native dialect set is currently OpenAI Responses, OpenAI
-Chat Completions, Anthropic Messages and Gemini. Azure OpenAI shares the Chat
-Completions encoder and uses the narrowly recognized Azure key header;
-OpenRouter shares Responses while omitting `store`; Anthropic compatibility
-shares Chat Completions and reports its cache-control feature loss. Their route
-identity/protocol coverage is not equivalent to a full service qualification.
-Ollama, vLLM and LM Studio compatibility endpoints can be selected as custom
-OpenAI-compatible URLs. There is no native LM Studio adapter.
-
-Bedrock SigV4, Vertex token/project/location identity, native LM Studio and
-supervised CLI bridge adapters are unavailable and deliberately absent from
-presets. They must not be described as configured merely because a generic
-endpoint accepts a URL. Retry behavior is conservative: no request is retried
-automatically after dispatch, including HTTP 429; `Retry-After`, rate
-reservations and rate/cost budgets are not yet implemented. The setup wizard
-supports provider presets and validated custom endpoints, but not managed
-keychain credentials or OAuth/CLI login.
+The route registry supports eight explicit wire/transport paths. Azure OpenAI,
+OpenRouter, Anthropic compatibility and local OpenAI-compatible services use
+the applicable generic dialect and have narrower route-specific coverage.
+Bedrock Converse, Vertex Gemini, native LM Studio and supervised CLI bridges
+have deterministic loopback fixtures and explicit unavailable behavior for
+missing credentials, malformed streams or unavailable executables. Live
+service qualification remains separate.
 
 For every native tool route, capture the outgoing continuation in a local
 fixture server. Feed the first response in chunks split inside UTF-8,

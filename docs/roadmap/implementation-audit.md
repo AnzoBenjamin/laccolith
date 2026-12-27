@@ -19,7 +19,7 @@ is unassigned.
 | M1.2 · Host and store | Mutation and runtime fixtures cover no-clobber, ambiguous create, mode preservation, stale bases, lock contention, interrupted edits, rollback, process admissions/results, transaction kill boundaries and restart recovery. One-use approvals cover ordered basis and result manifests. Mode or content drift before admission prevents all writes. Recovery images stay private. | Full-disk, storage corruption and every native syscall failure combination; secure erasure of old DB pages/backups; exhaustive descendant and platform cleanup behavior. Mixed publication/transaction images remain pending for inspection. |
 | M1.3 · Agent and UI | Both CI platforms passed headless and PTY journal parity, reviewed resumed turns, narrow and wide terminal runs, the 128 KiB backpressure case and the large paste. The renderer has deterministic Unicode display-cell tests for CJK, combining marks, emoji clusters, wrapping and composer tails. Fixture cache hits appear in the HUD and usage journal; the explicit cache probe uses an identical bounded synthetic prefix and provider-reported cached-token usage. Replay sends no requests. | Live-provider cache hits, full daily-use parity, accessibility and wider terminal coverage. |
 | M2.1 · Verification | Verification records file contents and modes, selection, declared implementation paths, checker identity, environment, sandbox invocation and a captured native runtime closure for validated Dune profiles. Linux exercises read-only source, private scratch and denied writes. Bubblewrap and Seatbelt passed the observation probes and denied external reads. macOS refused the immutable Dune profile. | Full package provenance beyond the captured native closure, immutable validation on macOS, complete case coverage and authenticated provenance. Arbitrary commands remain observations. |
-| M2.2 · BYOK and transactions | Four native stream dialects have loopback tests for request/response, model limits, usage, redaction, malformed/disconnected streams and conservative no-retry behavior. Azure auth and OpenRouter retention semantics have unit coverage; preset, doctor and custom-route setup paths are exercised. Model-facing multi-file tool preflight, review, commit, rollback, interruption after commit and reconciliation, and direct transaction crash recovery are exercised. | Bedrock signing, Vertex identity, native LM Studio, supervised CLI bridges and the complete Azure/OpenRouter/compatibility route qualification matrix remain open. No live provider calls. |
+| M2.2 · BYOK and transactions | Eight route-specific loopback paths cover OpenAI Responses, Chat Completions, Anthropic Messages, Gemini, Vertex Gemini, native LM Studio, Bedrock Converse SigV4/EventStream and supervised CLI JSONL bridges. Existing tests cover request/response, model limits, usage, redaction, malformed/disconnected streams, conservative no-retry behavior, private bridge input and transaction recovery. | Live provider qualification, full Azure/OpenRouter/compatibility semantics, real credential rotation/keychain/OAuth, clean-machine setup and complete retry/rate/cancellation matrix remain open. No live provider calls. |
 
 ## Verified simplifications and authority boundaries
 
@@ -144,13 +144,15 @@ errors, disconnects, probes and interruption. The fixture also checks that:
   commits leaves its outer tool admission pending; resume reconstructs one
   transaction result from the ordered manifest and does not repeat the write.
 
-The route registry currently supports four native wire dialects: OpenAI
-Responses, OpenAI Chat Completions, Anthropic Messages and Gemini. Azure
-OpenAI, OpenRouter, Anthropic compatibility and local OpenAI-compatible
-services use the applicable generic dialect and have narrower route-specific
-coverage. The setup menu offers those presets and a custom endpoint path.
-Bedrock, Vertex authentication/signing, native LM Studio and supervised CLI
-bridges remain unavailable; they are not counted as qualified routes.
+The route registry supports eight explicit wire/transport paths: OpenAI
+Responses, OpenAI Chat Completions, Anthropic Messages, Gemini, Vertex Gemini,
+native LM Studio, Bedrock Converse and supervised CLI JSONL bridges. Azure
+OpenAI, OpenRouter, Anthropic compatibility and Ollama/vLLM compatibility use
+the applicable generic dialect and retain narrower route-specific coverage.
+The setup menu offers presets and custom endpoint paths. Bedrock signing,
+Vertex project/location identity, native LM Studio events and supervised bridge
+input now have deterministic loopback fixtures; live service qualification is
+still separate.
 
 The PTY fixture checks input-only versus combined usage displays, trust
 revocation and reviewed regrant, same-script headless/TUI journal parity,

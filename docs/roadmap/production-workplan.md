@@ -265,9 +265,10 @@ TUI/headless parity.
 headless and PTY parity, reviewed resumed turns, narrow and wide terminal runs,
 bidirectional pressure and the large bracketed paste. The renderer has
 pinned display-cell tests for wide Unicode, combining marks and common emoji
-clusters. Cache counters came from a loopback fixture, and the explicit cache
-probe accepts only provider-reported cached input tokens. Live provider cache
-evidence, wider daily-use coverage and accessibility remain unqualified.
+clusters. Live Command Code qualification with `gpt-6-luna` returned `OK`
+(817 input, 5 output), and the repeated cache probe reported 2,513 cached
+input tokens on its second HTTP 200 request. Broader model, route, accessibility
+and daily-use coverage remain open.
 
 ---
 
@@ -344,8 +345,10 @@ request bodies, non-retry after HTTP 429, Bedrock SigV4/EventStream framing,
 Vertex project/location binding, native LM Studio events, supervised bridge
 JSONL and private request files, multi-file approvals bound to ordered image
 and mode manifests, stale review refusal, rollback and crash recovery. Live
-service qualification, clean-machine setup, and the complete Azure/OpenRouter/
-compatibility retry and rate matrix remain open.
+Command Code qualification has now observed successful Anthropic Messages and
+Chat Completions requests plus a repeated cache hit for `gpt-6-luna`. Full
+provider matrix qualification, clean-machine setup, and the complete
+Azure/OpenRouter/compatibility retry and rate matrix remain open.
 
 ---
 

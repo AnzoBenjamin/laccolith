@@ -160,21 +160,32 @@ OpenAI, OpenRouter, Anthropic compatibility and Ollama/vLLM compatibility use
 the applicable generic dialect and retain narrower route-specific coverage.
 The setup menu offers presets and custom endpoint paths. Bedrock signing,
 Vertex project/location identity, native LM Studio events and supervised bridge
-input now have deterministic loopback fixtures; live service qualification is
-still separate.
+input now have deterministic loopback fixtures.
+
+Live Command Code qualification on 2026-12-27 used the configured route
+credential without exposing it. `GET /models` returned 119 records. A
+Chat Completions completion with model `gpt-6-luna` returned HTTP 200 and
+`OK` with 817 input and 5 output tokens. The explicit cache probe returned
+HTTP 200 twice: the first request reported 2,529 input and no cache read; the
+second reported 2,529 input, 4 output and 2,513 cached input tokens, with
+`repeat_hit=true`. Anthropic Messages qualification through the same endpoint
+also returned `OK` for `claude-sonnet-5-6` with 96 input and 4 output tokens,
+and 2,136 cache-write tokens. These observations qualify the selected
+Command Code route/models for this run; they do not qualify every catalog
+model, route dialect or future cache window.
 
 The PTY fixture checks input-only versus combined usage displays, trust
 revocation and reviewed regrant, same-script headless/TUI journal parity,
 reviewed resumed turns, narrow/wide terminal runs, and bidirectional output
 backpressure. Session tests also assert that switched destinations and changed
 credential fingerprints do not inherit old provider context. The renderer has
-pinned display-cell tests for wide and combining Unicode. These fixtures are
-loopback-only; no live endpoint or billable request was used. The explicit
-cache probe is synthetic and accepts a hit only from provider-reported cached
-input tokens. Provider reasoning/signature replay, retry-after interpretation,
-rate/cost limits, full-route retention, live cache-hit behavior, accessibility
-and wider terminal coverage remain unqualified. See the
-[route matrix](provider-and-setup-plan.md#route-qualification-matrix).
+pinned display-cell tests for wide and combining Unicode. The explicit cache
+probe accepts a hit only from provider-reported cached input tokens. Live
+Command Code qualification observed a cache hit for `gpt-6-luna` with 2,513
+cached input tokens on the repeated request. Provider reasoning/signature
+replay, retry-after interpretation, rate/cost limits, full-route retention,
+other live models, accessibility and wider terminal coverage remain
+unqualified. See the [route matrix](provider-and-setup-plan.md#route-qualification-matrix).
 
 ## Reproduce
 

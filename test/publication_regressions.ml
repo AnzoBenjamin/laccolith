@@ -68,7 +68,7 @@ let after dir = read (dir / "a") = updated && (Unix.stat (dir / "a")).st_perm = 
 let locked root f =
   let ws = sys (Native.open_workspace root) in
   Fun.protect ~finally:(fun () -> ignore (Native.close_workspace ws)) @@ fun () ->
-  check "fixture lock" (Native.with_workspace_lock ws ~unavailable:false (fun () -> f (); true))
+  check ("fixture lock: " ^ root) (Native.with_workspace_lock ws ~unavailable:false (fun () -> f (); true))
 
 let inspect_admission (e : Store.journal_entry) patch_digest =
   let open Json.Util in
@@ -127,8 +127,10 @@ let interrupt dir boundary =
     | "partial" -> real ^ " \"$@\" --include=a"
     | "after" -> real ^ " \"$@\""
     | _ -> failwith "invalid boundary" in
+  (* Keep fd 3 open past the old 100 ms grace period even after release. *)
   let wait = if boundary <> "alive" then "" else Printf.sprintf
-    "i=0; while [ ! -f %s ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done\n"
+    "i=0; while [ ! -f %s ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done\n\
+     sleep 0.35\n"
     (Filename.quote (dir / "release")) in
   write script (Printf.sprintf {|#!/bin/sh
 set -eu
@@ -152,10 +154,23 @@ let rec waitpid_retry pid =
   try Unix.waitpid [] pid
   with Unix.Unix_error (Unix.EINTR, _, _) -> waitpid_retry pid
 
+(* waitpid observes the publisher, but its installer inherited the base lock.
+   Wait on that lock before injecting independent contention or editing files.
+   Never retry the publication or the recovery being tested. *)
+let await_installer dir boundary =
+  let ws = sys (Native.open_workspace (base dir)) in
+  Fun.protect ~finally:(fun () -> ignore (Native.close_workspace ws)) @@ fun () ->
+  let rec wait remaining =
+    if Native.with_workspace_lock ws ~unavailable:false (fun () -> true) then ()
+    else if remaining = 0 then failwith ("installer retained base lock: " ^ boundary)
+    else (Unix.sleepf 0.01; wait (remaining - 1)) in
+  wait 500
+
 let crash boundary dir =
   let exe = Sys.executable_name in
   let pid = Unix.create_process exe [|exe; "--interrupt"; dir; boundary|] Unix.stdin Unix.stdout Unix.stderr in
   check ("SIGKILL: " ^ boundary) (snd (waitpid_retry pid) = Unix.WSIGNALED Sys.sigkill);
+  if boundary <> "alive" then await_installer dir boundary;
   session dir (fun ctx ->
     check "admission committed before installation" (List.length (pending ctx) = 1);
     inspect_admission (List.hd (entries ctx)) (read (dir / "digest")))
@@ -165,7 +180,10 @@ let interrupted boundary dir =
   session dir @@ fun ctx ->
   let id = pending ctx in
   let unresolved () = Publication.recover ctx; check "busy recovery remains pending" (pending ctx = id) in
-  if boundary = "alive" then (unresolved (); write (dir / "release") "go"; Unix.sleepf 0.1);
+  if boundary = "alive" then (
+    unresolved ();
+    write (dir / "release") "go";
+    await_installer dir boundary);
   List.iter (fun root -> locked root unresolved) [tree dir; base dir];
   Publication.recover ctx;
   let installed = boundary = "after" in

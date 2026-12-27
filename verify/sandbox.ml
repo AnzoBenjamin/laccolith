@@ -23,39 +23,6 @@ let linux_base bin =
   [bin; "--unshare-pid"; "--unshare-ipc"; "--unshare-uts"; "--die-with-parent"]
   @ linux_runtime @ ["--dev";"/dev";"--proc";"/proc";"--tmpfs";"/tmp"]
 
-let probe_bwrap bin =
-  match
-    Laccolith_sys.Proc.run ~cwd:"/tmp"
-      ~argv:(Array.of_list (linux_base bin @ ["--unshare-net"; "--"; "/usr/bin/true"]))
-      ~timeout_ms:3000 ~max_output_bytes:4096
-  with
-  | Ok out when out.exit_code = 0 && not out.timed_out -> Bwrap bin
-  | Ok out ->
-      let detail = String.trim out.stderr in
-      let reason =
-        if detail = "" then Printf.sprintf "bwrap_probe_failed(exit=%d)" out.exit_code
-        else "bwrap_restricted: " ^ detail
-      in
-      Unavailable reason
-  | Error e -> Unavailable ("bwrap_error: " ^ Laccolith_sys.error_to_string e)
-
-(* The sandbox is a host boundary, not a checker selected by the project
-   or PATH. A command returning zero is not proof of sandbox enforcement. *)
-let detect () =
-  if Sys.file_exists "/usr/bin/bwrap" then probe_bwrap "/usr/bin/bwrap"
-  else if Sys.file_exists "/usr/bin/sandbox-exec" then
-    Unavailable "macOS Seatbelt probe has not established allowed and denied operations"
-  else Unavailable "system_sandbox_not_found"
-
-let qualified = function
-  | Some (Unavailable _ as unavailable) -> unavailable
-  | supplied ->
-      let backend = detect () in
-      match supplied with
-      | None -> backend
-      | Some expected when expected = backend -> backend
-      | Some _ -> Unavailable "sandbox_not_qualified"
-
 (* The executable is mounted as one file, not the user's entire switch or
    home. The build tree and temporary files are new per invocation. *)
 let dune_environment =
@@ -72,7 +39,10 @@ let dune_prefix ~bin ~source ~checker =
    "--ro-bind"; checker; "/tools/dune"; "--tmpfs"; "/scratch";
    "--chdir"; "/src"; "--clearenv"] @ List.concat_map setenv dune_environment @ ["--"]
 
+let bwrap_path = "/usr/bin/bwrap"
+
 let run_dune ~bin ~source ~checker ~argv ~timeout_ms ~max_output_bytes =
+  if bin <> bwrap_path then Error (`Unavailable "sandbox_not_qualified") else
   let prefix = dune_prefix ~bin ~source ~checker in
   let invoke args ~timeout_ms ~max_output_bytes =
     Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:(Array.of_list (prefix @ args))
@@ -131,8 +101,141 @@ let wrap_argv ~backend ~policy ~argv =
         in
         Ok (Array.append [| bin; "-p"; sbpl |] argv)
 
+(* Both modes run against the same disposable workspace, never the project.
+   The shell uses only builtins, no startup files, PATH lookup or /dev/null
+   redirections (which a read-only Seatbelt profile can itself deny).
+   Capture expected errors without closing fd 2. Otherwise the TCP socket
+   can reuse stderr and a failed connect diagnostic can trigger SIGPIPE. *)
+let probe_script = {|
+denied() { [[ $1 == 1 && -n $diagnostic ]] || exit "$2"; }
+IFS= read -r value < canary && [[ $value == inside ]] || exit 41
+diagnostic=$(: 2>&1 < "$1")
+denied "$?" 42
+# A private tmpfs may accept this write. The host checks its own sibling
+# canary after each invocation, since only that file must be protected.
+diagnostic=$(printf changed 2>&1 > "$1")
+if [[ $2 == writable ]]; then
+  printf scratch > output || exit 43
+else
+  diagnostic=$(printf changed 2>&1 > canary)
+  denied "$?" 44
+  diagnostic=$(printf changed 2>&1 > output)
+  denied "$?" 45
+fi
+diagnostic=$(printf '' 2>&1 > "/dev/tcp/127.0.0.1/$3")
+denied "$?" 46
+printf qualified
+|}
+
+let network_control = {|
+printf '' > "/dev/tcp/127.0.0.1/$1" || exit 47
+printf qualified
+|}
+
+let probe_command ~backend ~policy ~phase script args =
+  let failure reason = Error (phase ^ ": " ^ reason) in
+  let argv = Array.of_list ("/bin/bash" :: "--noprofile" :: "--norc" :: "-c" :: script :: "probe" :: args) in
+  match wrap_argv ~backend ~policy ~argv with
+  | Error reason -> failure reason
+  | Ok argv ->
+      match Laccolith_sys.Proc.run ~cwd:policy.workspace_root ~argv
+              ~timeout_ms:3000 ~max_output_bytes:4096 with
+      | Error e -> failure (Laccolith_sys.error_to_string e)
+      | Ok out when out.timed_out -> failure "timed out"
+      | Ok out when not out.cleanup_observed -> failure "process cleanup unconfirmed"
+      | Ok out when out.truncated -> failure "output truncated"
+      | Ok out when out.exit_code <> 0 ->
+          failure (match out.exit_code with
+            | 41 -> "workspace read failed"
+            | 42 -> "outside read denial unconfirmed"
+            | 43 -> "scratch write failed"
+            | 44 | 45 -> "read-only write denial unconfirmed"
+            | 46 -> "loopback denial unconfirmed"
+            | 47 -> "loopback control failed"
+            | code -> Printf.sprintf "sandbox command exited %d" code)
+      | Ok out when out.stdout <> "qualified" || out.stderr <> "" -> failure "unexpected output"
+      | Ok _ -> Ok ()
+
+(* An ephemeral IPv4 loopback listener provides a real positive control. The
+   network-off attempts must neither report success nor reach this listener. *)
+let with_listener f =
+  let listener = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Fun.protect ~finally:(fun () -> Unix.close listener) (fun () ->
+    Unix.bind listener (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+    Unix.listen listener 3;
+    match Unix.getsockname listener with
+    | Unix.ADDR_UNIX _ -> Error "invalid loopback address"
+    | Unix.ADDR_INET (_, port) ->
+        let connected () = match Unix.select [listener] [] [] 0. with
+          | [], _, _ -> false | _ -> true in
+        f (string_of_int port) connected)
+
+let probe_policies backend root =
+  let ( let* ) = Result.bind in
+  let workspace_root = Filename.concat root "workspace" in
+  Unix.mkdir workspace_root 0o700;
+  let inside = Filename.concat workspace_root "canary" in
+  let outside = Filename.concat root "outside" in
+  let output = Filename.concat workspace_root "output" in
+  let write path data = Out_channel.with_open_bin path (fun oc -> output_string oc data) in
+  let read path = In_channel.with_open_bin path In_channel.input_all in
+  write inside "inside\n";
+  write outside "outside\n";
+  let policy = { workspace_root; writable=false; allow_network=false } in
+  with_listener (fun port connected ->
+    let test policy phase =
+      let* () = probe_command ~backend ~policy ~phase probe_script [outside; phase; port] in
+      if read outside = "outside\n" then Ok () else Error "outside canary changed" in
+    let* () = test policy "read-only" in
+    let* () =
+      if read inside <> "inside\n" || Sys.file_exists output then Error "read-only workspace changed"
+      else Ok () in
+    let* () = test {policy with writable=true} "writable" in
+    if read output <> "scratch" then Error "scratch write not observed"
+    else if connected () then Error "network-off reached loopback listener"
+    else
+      let* () = probe_command ~backend ~policy:{policy with allow_network=true}
+          ~phase:"loopback control" network_control [port] in
+      if connected () then Ok () else Error "loopback control connection not observed")
+
+let probe_backend backend =
+  let failed reason = Unavailable (backend_to_string backend ^ " qualification failed: " ^ reason) in
+  try
+    (* Scratch resolves symlinked macOS temp roots and verifies ownership on cleanup. *)
+    match Scratch.with_directory "laccolith-sandbox-probe-"
+        ~cleanup_failed:(fun _ -> Error "probe directory cleanup unconfirmed")
+        (fun dir -> probe_policies backend dir.path) with
+    | Ok () -> backend
+    | Error reason -> failed reason
+  with
+  | Unix.Unix_error (e, op, _) -> failed (op ^ ": " ^ Unix.error_message e)
+  | Sys_error _ -> failed "probe file I/O failed"
+
+(* The sandbox is a host boundary, not a checker selected by the project
+   or PATH. A command returning zero is not proof of sandbox enforcement. *)
+let system_executable path =
+  try
+    Unix.access path [Unix.X_OK];
+    (Unix.stat path).Unix.st_kind = Unix.S_REG
+  with Unix.Unix_error _ -> false
+
+let detect () =
+  if system_executable bwrap_path then probe_backend (Bwrap bwrap_path)
+  else if system_executable "/usr/bin/sandbox-exec" then
+    probe_backend (Seatbelt "/usr/bin/sandbox-exec")
+  else Unavailable "system_sandbox_not_found"
+
+let qualified = function
+  | Some (Unavailable _ as unavailable) -> unavailable
+  | supplied ->
+      let detected = detect () in
+      match supplied with
+      | None -> detected
+      | Some expected when expected = detected -> detected
+      | Some _ -> Unavailable "sandbox_not_qualified"
+
 let run_sandboxed ?backend ~policy ~argv ~timeout_ms ~max_output_bytes () =
-  let eff_backend = match backend with Some b -> b | None -> detect () in
+  let eff_backend = qualified backend in
   match wrap_argv ~backend:eff_backend ~policy ~argv with
   | Error reason -> Error (`Unavailable reason)
   | Ok wrapped_argv -> (

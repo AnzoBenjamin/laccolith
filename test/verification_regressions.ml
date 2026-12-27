@@ -21,6 +21,42 @@ let rec cleanup path =
   | _ -> Unix.unlink path
   | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
 
+let sandbox_checks root =
+  let workspace_root = root / "sandbox-injection" in
+  mkdir workspace_root;
+  let policy : Sandbox.policy =
+    { workspace_root; writable = true; allow_network = false }
+  in
+  let injected = Sandbox.Bwrap "/usr/bin/true" in
+  check "an injected executable cannot impersonate a qualified sandbox"
+    (match Sandbox.qualified (Some injected) with
+     | Sandbox.Unavailable _ -> true
+     | Bwrap _ | Seatbelt _ -> false);
+  check "run_sandboxed independently rejects an unqualified injected backend"
+    (match Sandbox.run_sandboxed ~backend:injected ~policy ~argv:[| "/bin/true" |]
+             ~timeout_ms:1000 ~max_output_bytes:1024 () with
+     | Error (`Unavailable _) -> true
+     | Ok _ | Error (`Sys _) -> false);
+  check "immutable execution rejects a substitute wrapper"
+    (match Sandbox.run_dune ~bin:"/usr/bin/true" ~source:workspace_root ~checker:"/usr/bin/true"
+             ~argv:["/bin/true"] ~timeout_ms:1000 ~max_output_bytes:1024 with
+     | Error (`Unavailable _) -> true
+     | Ok _ | Error (`Sys _) -> false);
+  let backend = Sandbox.detect () in
+  Printf.printf "Sandbox observation probe: %s\n%!" (Sandbox.backend_to_string backend);
+  let observed = sys (run_profile ~require_sandbox:true ~cwd:workspace_root
+      ~postimage_digest:(workspace_tree_digest ~root:workspace_root)
+      ~profile:(ok (profile_of_args ["/bin/sh"; "-c"; "printf observed"])) ()) in
+  match backend with
+  | Unavailable _ ->
+      check "unavailable backend cannot run the observation unsandboxed"
+        (observed.decision.status = Unavailable && observed.stdout = "")
+  | Bwrap _ | Seatbelt _ ->
+      check "a qualified sandbox can observe a command without upgrading its evidence"
+        (observed.stdout = "observed" && observed.decision.status = Satisfied
+         && observed.receipt.level = Observed
+         && observed.sandbox_backend = Some (Sandbox.backend_to_string backend))
+
 let verification root =
   let run args =
     sys (run_profile ~cwd:root ~postimage_digest:(workspace_tree_digest ~root)
@@ -111,8 +147,9 @@ let immutable_checks root =
   check "a successful unrelated executable cannot impersonate a sandbox"
     (refused (Bwrap "/usr/bin/true"));
   let observed = run (ok (profile_of_args ["dune"; "runtest"])) in
-  check "real Dune invoked as an arbitrary command remains an observation"
-    (observed.exit_code = 0 && observed.receipt.level = Observed);
+  check "an arbitrary Dune command remains an unsandboxed observation, not built-in validation"
+    (observed.exit_code = 0 && observed.receipt.level = Observed
+     && observed.sandbox_backend = None);
   match Sandbox.detect () with
   | Seatbelt _ | Unavailable _ ->
       check "no qualified immutable adapter, no successful validation"
@@ -354,6 +391,7 @@ let () =
   let root = Filename.temp_dir "laccolith-verification-regressions-" "" |> Unix.realpath in
   let mask = Unix.umask 0o022 in
   Fun.protect ~finally:(fun () -> ignore (Unix.umask mask); cleanup root) (fun () ->
+    sandbox_checks root;
     verification root;
     immutable_checks root;
     comparison root;

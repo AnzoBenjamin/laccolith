@@ -652,6 +652,8 @@ export fn laccolith_sys_run_process_v3(
                     } else {
                         appendBounded(&out.stderr_buf, &out.stderr_len, &stderr_cap, chunk, max_output_bytes, &out.truncated);
                     }
+                } else if (n < 0 and lastErrno() == .INTR) {
+                    continue;
                 } else {
                     _ = c.close(pfds[idx].fd);
                     pfds[idx].fd = -1;
@@ -670,7 +672,13 @@ export fn laccolith_sys_run_process_v3(
         const rc = waitpid(pid, &status, c.W.NOHANG);
         if (rc == pid) {
             _ = kill(-pid, @intCast(@intFromEnum(c.SIG.KILL)));
-            out.cleanup_observed = 1;
+            var group_gone = false;
+            for (0..100) |_| {
+                if (kill(-pid, 0) != 0) { group_gone = true; break; }
+                var reap_wait: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = c.nanosleep(&reap_wait, null);
+            }
+            out.cleanup_observed = if (group_gone) 1 else 0;
             out.exit_code = if ((status & 0x7f) == 0) (status >> 8) & 0xff else 128 + (status & 0x7f);
             return @intFromEnum(Err.ok);
         }
@@ -692,7 +700,13 @@ export fn laccolith_sys_run_process_v3(
     _ = kill(pid, @intCast(@intFromEnum(c.SIG.KILL)));
     var wrc = waitpid(pid, &status, 0);
     while (wrc < 0 and lastErrno() == .INTR) wrc = waitpid(pid, &status, 0);
-    out.cleanup_observed = if (wrc == pid) 1 else 0;
+    var group_gone = false;
+    for (0..100) |_| {
+        if (kill(-pid, 0) != 0) { group_gone = true; break; }
+        var reap_wait: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = c.nanosleep(&reap_wait, null);
+    }
+    out.cleanup_observed = if (wrc == pid and group_gone) 1 else 0;
     out.exit_code = -1;
     return @intFromEnum(Err.ok);
 }

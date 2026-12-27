@@ -332,9 +332,12 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
     # Real TUI: review full proposal, approve once per command, then revoke.
     # Use a previously opened session so journal events can be asserted by ID.
     live_id = rows("-p", "begin", "--json")[0]["session_id"]
+    progress("main TUI session seeded")
     tui = Terminal(opts, "resume", live_id)
     try:
         tui.wait(b"Resumed session")
+        progress("main TUI resumed")
+        progress("main TUI entered")
         tui.send(b"/untrust\r")
         tui.wait(b"Workspace trust revoked; tools disabled")
         assert "trusted=false" in run("trust", "inspect")
@@ -354,6 +357,8 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
         tui.send(b"y")
         tui.wait(b"Workspace trusted; tools enabled")
         assert "trusted=true" in run("trust", "inspect")
+        progress("main TUI trust review passed")
+        progress("trust flow passed")
         pasted = "  paste-exact\n" + ("line contents\n" * 1400) + " end  "
         tui.send(b"\x1b[20")
         time.sleep(0.1)
@@ -364,6 +369,8 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
         tui.send(b"\r")
         tui.wait(b"completed")
         assert requests[-1][-1]["content"].startswith(pasted)
+        progress("large paste completed")
+        progress("large paste sent")
         tui.send(b"repeat\r")
         tui.wait(b"[a] Always")
         tui.send(b"d")
@@ -376,11 +383,13 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
         tui.send(b"repeat\r")
         tui.wait(b"completed")
         assert run("replay", live_id, "--json").count('"kind":"approval_reused.v1"') == 3
+        progress("main TUI approval reuse passed")
         tui.send(b"/model other\r")
         tui.wait(b"Switched model to other")
         tui.wait(b"input ?/64k")
         tui.send(b"show-usage\r")
         tui.wait(b"input 21/64k")
+        progress("model switch and usage completed")
         tui.send(b"/model local\r")
         tui.wait(b"Switched model to local")
         tui.wait(b"ctx ?/32k")
@@ -416,6 +425,7 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
         tui.send(b"\x1b")
         tui.wait(b"cancelled")
         assert (cwd / "file.txt").read_text() == "external start"
+        progress("TUI edit approval flow completed")
     finally:
         tui.close()
 
@@ -461,6 +471,7 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
     shell = Terminal(opts, "resume", current)
     try:
         shell.wait(b"Resumed session")
+        progress("interrupted shell reopened")
         shell.send(b"!echo ran >> marker; sleep 1\r")
         interrupt(shell.process, current, "local")
     finally:

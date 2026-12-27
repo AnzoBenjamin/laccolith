@@ -94,6 +94,10 @@ let valid_literal v =
   String.is_valid_utf_8 v && String.trim v <> ""
   && not (String.exists (fun c -> ascii_control c || c = '"' || c = '\\') v)
 
+let valid_cli_endpoint s =
+  starts_with ~prefix:"cli:///" s && String.length s > 7
+  && String.for_all (fun c -> c > ' ' && not (String.contains "?#\\" c)) s
+
 let validate_route route =
   let kvs = ["name",route.name; "dialect",route.dialect; "model",route.model;
              "base_url",route.base_url; "credential_ref",route.credential_ref] in
@@ -101,10 +105,12 @@ let validate_route route =
     Error (Parse_error "invalid route field")
   else if not (valid_reference route.credential_ref) then
     Error (Raw_secret_in_config "credential_ref")
-  else if not (valid_endpoint route.base_url) then
-    Error (Parse_error "expected HTTPS or a loopback HTTP endpoint without credentials, query or fragment")
+  else if not ((route.dialect = "supervised_cli" && valid_cli_endpoint route.base_url)
+               || valid_endpoint route.base_url) then
+    Error (Parse_error "expected HTTPS, loopback HTTP, or supervised cli:/// executable endpoint")
   else if not (List.mem route.dialect
-    ["openai_responses"; "openai_chat_completions"; "anthropic_messages"; "google_gemini"]) then
+  ["openai_responses"; "openai_chat_completions"; "anthropic_messages"; "google_gemini";
+   "vertex_gemini"; "lmstudio_native"; "bedrock_converse"; "supervised_cli"]) then
     Error (Parse_error "unsupported provider dialect")
   else match List.find_opt (fun (_, v) -> looks_like_raw_secret v) kvs with
     | Some (k, _) -> Error (Raw_secret_in_config k)

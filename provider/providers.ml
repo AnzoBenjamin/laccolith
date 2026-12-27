@@ -5,6 +5,10 @@ type dialect =
   | Openai_chat_completions
   | Anthropic_messages
   | Google_gemini
+  | Vertex_gemini
+  | Lmstudio_native
+  | Bedrock_converse
+  | Supervised_cli
 
 type usage = {
   input_tokens : int option;
@@ -48,7 +52,9 @@ let merge_usage dialect prior u =
     | Openai_chat_completions -> "prompt_tokens", "completion_tokens", cached "prompt_tokens_details", None
     | Anthropic_messages -> "input_tokens", "output_tokens", count "cache_read_input_tokens" u,
         count "cache_creation_input_tokens" u
-    | Google_gemini -> "promptTokenCount", "candidatesTokenCount", count "cachedContentTokenCount" u, None
+    | Google_gemini | Vertex_gemini -> "promptTokenCount", "candidatesTokenCount", count "cachedContentTokenCount" u, None
+    | Lmstudio_native | Bedrock_converse | Supervised_cli ->
+        "prompt_tokens", "completion_tokens", cached "prompt_tokens_details", None
   in
   Some {
     input_tokens=prefer (count input u) previous.input_tokens;
@@ -76,6 +82,7 @@ type protocol =
   | Messages of { started : bool; index : int; block : block option; reason : string option }
   | Chat of (int * chat_call) list * string option
   | Gemini
+  | Lmstudio of { response_id : string option; started : bool }
 
 type terminal = Pending | Complete | Invalid
 
@@ -93,7 +100,12 @@ let create_decoder dialect =
     | Openai_responses -> Responses (None, [])
     | Anthropic_messages -> Messages {started=false; index=0; block=None; reason=None}
     | Openai_chat_completions -> Chat ([], None)
-    | Google_gemini -> Gemini in
+    | Google_gemini -> Gemini
+    | Vertex_gemini -> Gemini
+    | Lmstudio_native -> Lmstudio {response_id=None; started=false}
+    | Bedrock_converse -> Chat ([], None)
+    | Supervised_cli -> Chat ([], None)
+  in
   {dialect; sse=Sse_parser.create (); terminal=Pending; protocol; ids=[]; usage=None}
 
 let validate_item (r : response_item) item =
@@ -139,6 +151,37 @@ let decode_one dec (ev : Sse_parser.sse_event) =
           require (n = i);
           tool ~name:c.fn c.id (String.concat "" (List.rev c.fragments)));
         complete reason
+    | Lmstudio {response_id; started} ->
+        let response_id_value = match field "response_id" j, field "id" j with
+          | `String id, _ | `Null, `String id -> id
+          | _ -> Option.value ~default:"" response_id in
+        (match kind with
+        | "message.start" ->
+            require (not started);
+            let model = match field "model" j with `String s -> s | _ -> raise Malformed in
+            emit (Started {response_id=response_id_value; model});
+            advance (Lmstudio {response_id=Some response_id_value; started=true})
+        | "message.delta" ->
+            require started;
+            text (match field "content" j, field "delta" j with
+              | `String s, _ -> s | _, `String s -> s | _ -> raise Malformed)
+        | "tool_call.start" ->
+            require started;
+            let call_id = identifier "tool_call_id" j in
+            let name = match field "name" j with `String s -> s | _ -> raise Malformed in
+            register call_id; tool ~name call_id ""
+        | "tool_call.delta" ->
+            require started;
+            let call_id = identifier "tool_call_id" j in
+            let args = match field "arguments" j, field "delta" j with
+              | `String s, _ -> s | _, `String s -> s | _ -> raise Malformed in
+            tool call_id args
+        | "message.end" ->
+            require started;
+            usage (field "usage" j);
+            complete (match field "stop_reason" j with `String s -> s | _ -> "stop");
+            advance (Lmstudio {response_id; started})
+        | _ -> ())
     | _ when done_marker -> raise Malformed
     | Responses (response_id, outputs) ->
         let response = match field "response" j with `Null -> j | r -> r in

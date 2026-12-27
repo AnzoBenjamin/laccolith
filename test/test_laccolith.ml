@@ -1995,8 +1995,8 @@ let test_phase6_byok_and_transactions () =
     (router.url="https://openrouter.ai/api/v1/responses" && router.model="openai/gpt-test"
      && not (has_sub router_body {|"store":|})
      && List.mem "Authorization: Bearer router-key" (Array.to_list (Request_builder.build_headers router)));
-  check "native LM Studio is not misrepresented as a qualified adapter"
-    (Option.is_none (Request_builder.find_preset "lmstudio-native")
+  check "native LM Studio has an explicit route-specific adapter"
+    (Option.is_some (Request_builder.find_preset "lmstudio-native")
      && Option.is_none (Request_builder.find_preset "bedrock")
      && Option.is_none (Request_builder.find_preset "vertex"));
 

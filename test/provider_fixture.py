@@ -204,6 +204,13 @@ def stream(dialect, calls=(), text="", fault=None):
     return s + terminal * (2 if fault == "duplicate" else 1)
 
 
+def native_stream(text="OK"):
+    return (frame({"response_id": "lm-resp", "model": "fixture"}, "message.start") +
+            frame({"content": text}, "message.delta") +
+            frame({"usage": {"prompt_tokens": 20, "completion_tokens": 1},
+                   "stop_reason": "stop"}, "message.end"))
+
+
 def cache_stream():
     return (chat({"content": "OK"}) + chat({}, "stop") +
             frame({"choices": [], "usage": {"prompt_tokens": 20,
@@ -218,8 +225,19 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path.endswith("/api/v1/models"):
+            if not self.catalog_available:
+                self.send_error(503)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"fixture","context_length":8192}]}')
+            return
         if self.path == "/azure/v1/models":
             assert self.headers["Authorization"] == "Bearer fixture-key" and "api-key" not in self.headers
+        elif self.path.startswith("/v1/projects/"):
+            assert self.headers["Authorization"] == "Bearer fixture-token"
         else:
             assert self.path == "/v1/models"
         assert self.headers["Accept"] == "application/json"
@@ -247,9 +265,31 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             {"id": "too-small", "input_token_limit": 1}]}).encode())
 
     def do_POST(self):
+        if self.path.endswith("/api/v1/chat"):
+            route = "lmstudio_native"
+        elif "/projects/" in self.path:
+            route = "vertex_gemini"
+        else:
+            route = dialect
         routes = {ANTHROPIC: "/v1/messages", RESPONSES: "/v1/responses", CHAT: "/v1/chat/completions",
-                  GEMINI: "/v1/models/fixture:streamGenerateContent?alt=sse"}
-        assert self.path == routes[dialect] and self.headers["Accept"] == "text/event-stream"
+                  GEMINI: "/v1/models/fixture:streamGenerateContent?alt=sse",
+                  "vertex_gemini": "/v1/projects/proj/locations/us-central1/publishers/google/models/fixture:streamGenerateContent?alt=sse",
+                  "lmstudio_native": "/api/v1/chat"}
+        assert self.path == routes[route] and self.headers["Accept"] == "text/event-stream"
+        if route == "lmstudio_native":
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(body)
+            if not responses:
+                self.send_error(500, "unexpected extra request")
+                return
+            status, response = responses.pop(0)
+            self.send_response(status)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            data = response.encode()
+            for i in range(0, len(data), 7):
+                self.wfile.write(data[i:i+7])
+            return
         if dialect == ANTHROPIC:
             assert self.headers["anthropic-version"] == "2023-06-01"
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -328,6 +368,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     second = workspace / 'quoted-"λ.txt'
     second.write_text("second-value")
     env = {"HOME": tmp, "PATH": os.environ["PATH"], "NO_PROXY": "*"}
+    env["VERTEX_TOKEN"] = "fixture-token"
     opts = dict(env=env, cwd=workspace, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def run(*args, code=0):
@@ -344,9 +385,9 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
 
     url = f"http://127.0.0.1:{server.server_port}/v1"
 
-    def add(name, dialect=CHAT):
-        run("provider", "add", name, "--dialect", dialect, "--base-url", url,
-            "--model", "fixture", "--credential-ref", "none")
+    def add(name, dialect=CHAT, base=None, credential_ref="none"):
+        run("provider", "add", name, "--dialect", dialect, "--base-url", base or url,
+            "--model", "fixture", "--credential-ref", credential_ref)
 
     # Interactive setup accepts custom endpoints through the same validator.
     master, slave = pty.openpty()
@@ -556,6 +597,27 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     assert len(requests) == 2 and all(r["max_completion_tokens"] == 128 for r in requests)
     run("provider", "set-default", CHAT)
     run("provider", "remove", "cache")
+
+    # Native LM Studio uses its own endpoint and stream event names. The
+    # fixture refuses a compatibility path masquerading as native.
+    add("lmstudio-native", "lmstudio_native", f"http://127.0.0.1:{server.server_port}")
+    run("provider", "set-default", "lmstudio-native")
+    expect(native_stream())
+    native_events = rows("-p", "native lm studio")
+    assert native_events[-1]["status"] == "completed" and len(requests) == 1
+    assert requests[0]["model"] == "fixture" and "input" in requests[0]
+    run("provider", "set-default", CHAT)
+    run("provider", "remove", "lmstudio-native")
+
+    # Vertex reuses Gemini wire parts but binds project/location and Bearer auth.
+    vertex_base = f"http://127.0.0.1:{server.server_port}/v1/projects/proj/locations/us-central1/publishers/google"
+    add("vertex", "vertex_gemini", vertex_base, "env:VERTEX_TOKEN")
+    run("provider", "set-default", "vertex")
+    expect(stream(GEMINI, text="vertex-ok"))
+    vertex_events = rows("-p", "vertex request")
+    assert vertex_events[-1]["status"] == "completed" and requests[0]["contents"]
+    run("provider", "set-default", CHAT)
+    run("provider", "remove", "vertex")
 
     transaction_args = {"edits": [
         {"path": source.name, "old_text": "fixture-value", "new_text": "transaction-value"},

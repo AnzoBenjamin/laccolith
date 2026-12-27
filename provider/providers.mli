@@ -3,6 +3,10 @@ type dialect =
   | Openai_chat_completions
   | Anthropic_messages
   | Google_gemini
+  | Vertex_gemini
+  | Lmstudio_native
+  | Bedrock_converse
+  | Supervised_cli
 
 type usage = {
   input_tokens : int option;

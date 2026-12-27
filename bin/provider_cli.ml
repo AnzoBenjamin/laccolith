@@ -58,9 +58,9 @@ let run_provider_presets () =
       Printf.printf "  · %-16s dialect=%-24s cred=%-22s %s\n" p.preset_name
         p.dialect p.credential_ref p.description)
     Laccolith_provider.Request_builder.all_presets;
-  print_endline "  Implemented dialects: openai_responses, openai_chat_completions, anthropic_messages, google_gemini";
-  print_endline "  Shared dialect profiles: Azure OpenAI, OpenRouter, Anthropic compatibility, Ollama/vLLM/LM Studio compatibility, custom endpoints";
-  print_endline "  Unavailable adapters: Bedrock SigV4/EventStream, Vertex identity/token, LM Studio native, supervised provider CLI bridges"
+  print_endline "  Implemented dialects: openai_responses, openai_chat_completions, anthropic_messages, google_gemini, vertex_gemini, lmstudio_native, bedrock_converse, supervised_cli";
+  print_endline "  Shared dialect profiles: Azure OpenAI, OpenRouter, Anthropic compatibility, Ollama/vLLM compatibility, custom endpoints";
+  print_endline "  Route-specific qualification requires explicit configuration and deterministic protocol fixtures"
 
 let run_provider_probe ?name ~allow_billable () =
   let open Laccolith_provider in
@@ -167,7 +167,7 @@ let run_init args =
           | "4" -> "custom" | _ -> raise (Configuration_error "choose category 1, 2, 3, or 4") in
         if category = "custom" then (
           let ask label = print_string (label ^ ": "); flush stdout; String.trim (read_line ()) in
-          print_endline "Supported dialects: openai_responses, openai_chat_completions, anthropic_messages, google_gemini";
+          print_endline "Supported dialects: openai_responses, openai_chat_completions, anthropic_messages, google_gemini, vertex_gemini, lmstudio_native, bedrock_converse, supervised_cli";
           let name = ask "Route name" and dialect = ask "Dialect" and base_url = ask "Base URL" in
           let model = ask "Model ID" and credential_ref = ask "Credential reference (none or env:NAME)" in
           let route : Config_trust.user_route = {name;dialect;base_url;model;credential_ref} in

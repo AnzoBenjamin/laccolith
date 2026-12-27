@@ -1,4 +1,5 @@
 open Laccolith_agents.Context_compiler
+open Providers
 
 type resolved_route = {
   name : string;
@@ -100,6 +101,14 @@ let all_presets =
       description = "Anthropic OpenAI-compatibility endpoint (reports cache-control feature loss)";
     };
     {
+      preset_name = "lmstudio-native";
+      dialect = "lmstudio_native";
+      base_url = "http://127.0.0.1:1234";
+      default_model = "local-model";
+      credential_ref = "none";
+      description = "LM Studio native REST adapter (keyless loopback)";
+    };
+    {
       preset_name = "ollama";
       dialect = "openai_chat_completions";
       base_url = "http://127.0.0.1:11434/v1";
@@ -192,6 +201,11 @@ let endpoint_url ~dialect ~base_url ~model =
   | Providers.Anthropic_messages -> clean ^ "/messages"
   | Providers.Google_gemini ->
       Printf.sprintf "%s/models/%s:streamGenerateContent?alt=sse" clean model
+  | Providers.Vertex_gemini ->
+      Printf.sprintf "%s/models/%s:streamGenerateContent?alt=sse" clean model
+  | Providers.Lmstudio_native -> clean ^ "/api/v1/chat"
+  | Providers.Bedrock_converse -> Printf.sprintf "%s/model/%s/converse" clean model
+  | Providers.Supervised_cli -> clean
 
 let with_model (route : resolved_route) model =
   let url = endpoint_url ~dialect:route.dialect ~base_url:route.base_url ~model in
@@ -200,10 +214,14 @@ let with_model (route : resolved_route) model =
 let route_of_user_config ~name ~dialect ~base_url ~model ~credential_ref =
   let dialect_t =
     match dialect with
+    | "openai_responses" -> Providers.Openai_responses
     | "openai_chat_completions" -> Providers.Openai_chat_completions
     | "anthropic_messages" -> Providers.Anthropic_messages
     | "google_gemini" -> Providers.Google_gemini
-    | "openai_responses" -> Providers.Openai_responses
+    | "vertex_gemini" -> Providers.Vertex_gemini
+    | "lmstudio_native" -> Providers.Lmstudio_native
+    | "bedrock_converse" -> Providers.Bedrock_converse
+    | "supervised_cli" -> Providers.Supervised_cli
     | _ -> invalid_arg "expected a validated provider dialect"
   in
   let clean_base = strip_trailing_slash (String.trim base_url) in
@@ -267,7 +285,9 @@ let capabilities_of_route (r : resolved_route) =
     supports_prompt_caching =
       r.dialect = Providers.Anthropic_messages
       || r.dialect = Providers.Openai_responses
-      || r.dialect = Providers.Google_gemini;
+      || r.dialect = Providers.Google_gemini
+      || r.dialect = Providers.Vertex_gemini
+      || r.dialect = Providers.Lmstudio_native;
     supports_tool_calling = true;
     supports_remote_store_off = r.dialect = Providers.Openai_responses && profile <> Openrouter;
     requires_auth = r.requires_auth;
@@ -279,6 +299,10 @@ let dialect_to_string = function
   | Providers.Openai_chat_completions -> "openai_chat_completions"
   | Providers.Anthropic_messages -> "anthropic_messages"
   | Providers.Google_gemini -> "google_gemini"
+  | Providers.Vertex_gemini -> "vertex_gemini"
+  | Providers.Lmstudio_native -> "lmstudio_native"
+  | Providers.Bedrock_converse -> "bedrock_converse"
+  | Providers.Supervised_cli -> "supervised_cli"
 
 let credential_kind (r : resolved_route) =
   if not r.requires_auth then "none"
@@ -424,17 +448,27 @@ let route_headers (r : resolved_route) =
           else [ "Authorization: Bearer " ^ key ]
       | Providers.Anthropic_messages -> [ "x-api-key: " ^ key ]
       | Providers.Google_gemini -> [ "x-goog-api-key: " ^ key ]
+      | Providers.Vertex_gemini -> [ "Authorization: Bearer " ^ key ]
+      | Providers.Lmstudio_native -> if key = "" then [] else [ "Authorization: Bearer " ^ key ]
+      | Providers.Bedrock_converse -> []
+      | Providers.Supervised_cli -> []
   in
   base @ auth
 
 let build_headers r =
   Array.of_list ("Content-Type: application/json" :: "Accept: text/event-stream" :: route_headers r)
 
+let catalog_url (r : resolved_route) =
+  match r.dialect with
+  | Providers.Lmstudio_native -> strip_trailing_slash r.base_url ^ "/api/v1/models"
+  | Providers.Supervised_cli -> r.base_url
+  | _ -> r.base_url ^ "/models"
+
 let fetch_model_catalog (r : resolved_route) =
   if not (route_is_ready r) then Error "route_unconfigured"
   else
     let headers = Array.of_list ("Accept: application/json" :: route_headers r) in
-    let res = Laccolith_sys.Http.get ~url:(r.base_url ^ "/models") ~headers ~timeout_ms:15000 in
+    let res = Laccolith_sys.Http.get ~url:(catalog_url r) ~headers ~timeout_ms:15000 in
     if res.curl_code <> 0 then Error (Printf.sprintf "transport_error(curl=%d)" res.curl_code)
     else if res.http_status < 200 || res.http_status >= 300 then
       Error (Printf.sprintf "http_%d" res.http_status)
@@ -471,11 +505,12 @@ let native_tools (dialect : Providers.dialect) =
     match dialect with
     | Openai_responses -> `Assoc (("type", `String "function") :: fn)
     | Openai_chat_completions -> `Assoc ["type", `String "function"; "function", `Assoc fn]
-    | Anthropic_messages | Google_gemini -> `Assoc fn
+    | Anthropic_messages | Google_gemini | Vertex_gemini -> `Assoc fn
+    | Lmstudio_native | Bedrock_converse | Supervised_cli -> `Assoc ["type",`String "function"; "function", `Assoc fn]
   in
   let declarations = `List (List.map declaration schemas) in
   match dialect with
-  | Google_gemini -> `List [`Assoc ["functionDeclarations", declarations]]
+  | Google_gemini | Vertex_gemini -> `List [`Assoc ["functionDeclarations", declarations]]
   | _ -> declarations
 
 let native_history dialect compiled =
@@ -483,7 +518,7 @@ let native_history dialect compiled =
   let message role content = `Assoc ["role",`String role;"content",content] in
   let parts role blocks = `Assoc ["role",`String role;"parts",`List blocks] in
   let plain role text = match dialect with
-    | Providers.Google_gemini -> parts (if role="assistant" then "model" else role)
+    | Google_gemini | Vertex_gemini -> parts (if role="assistant" then "model" else role)
         [`Assoc ["text",`String text]]
     | _ -> message role (`String text)
   in
@@ -498,13 +533,13 @@ let native_history dialect compiled =
           | Anthropic_messages ->
               `Assoc ["type",`String "tool_use";"id",id;"name",name;"input",input],
               `Assoc ["type",`String "tool_result";"tool_use_id",id;"content",output]
-          | Google_gemini ->
+          | Google_gemini | Vertex_gemini ->
               `Assoc ["functionCall",`Assoc ["id",id;"name",name;"args",input]],
               `Assoc ["functionResponse",`Assoc ["id",id;"name",name;"response",`Assoc ["result",output]]]
           | Openai_responses ->
               `Assoc ["type",`String "function_call";"call_id",id;"name",name;"arguments",`String arguments],
               `Assoc ["type",`String "function_call_output";"call_id",id;"output",output]
-          | Openai_chat_completions ->
+          | Openai_chat_completions | Lmstudio_native | Bedrock_converse | Supervised_cli ->
               `Assoc ["id",id;"type",`String "function";"function",
                 `Assoc ["name",name;"arguments",`String arguments]],
               `Assoc ["role",`String "tool";"tool_call_id",id;"content",output]
@@ -516,11 +551,11 @@ let native_history dialect compiled =
           | Anthropic_messages ->
               let content = prefix (fun t -> `Assoc ["type",`String "text";"text",`String t]) @ calls in
               [message "assistant" (`List content);message "user" (`List results)]
-          | Google_gemini ->
+          | Google_gemini | Vertex_gemini ->
               let content = prefix (fun t -> `Assoc ["text",`String t]) @ calls in
               [parts "model" content;parts "user" results]
           | Openai_responses -> prefix (plain "assistant") @ calls @ results
-          | Openai_chat_completions ->
+          | Lmstudio_native | Bedrock_converse | Supervised_cli | Openai_chat_completions ->
               let content = prefix (fun t -> "content",`String t) in
               `Assoc (["role",`String "assistant";"tool_calls",`List calls] @ content) :: results
         in batch @ history remaining
@@ -554,10 +589,21 @@ let encode ?(include_tools=false) ?store_remote ?(max_tokens=anthropic_default_o
         [model;stream;"max_tokens",`Int (Option.value ~default:max_tokens max_output_tokens);"messages",`List history;
          "system",`List [`Assoc ["type",`String "text";"text",system;
             "cache_control",`Assoc ["type",`String "ephemeral"]]]]
-    | Google_gemini ->
+    | Google_gemini | Vertex_gemini ->
         let fields = ["systemInstruction",`Assoc ["parts",`List [`Assoc ["text",system]]];
          "contents",`List history] in
         Option.fold ~none:fields ~some:(fun n -> fields @ ["generationConfig",`Assoc ["maxOutputTokens",`Int n]]) max_output_tokens
+    | Lmstudio_native ->
+        let fields = [model;stream;"input",`List history;"system_prompt",system] in
+        Option.fold ~none:fields ~some:(fun n -> fields @ ["max_output_tokens",`Int n]) max_output_tokens
+    | Bedrock_converse ->
+        let fields = ["modelId",snd model;"messages",`List history;
+                      "system",`List [`Assoc ["text",system]]] in
+        Option.fold ~none:fields ~some:(fun n -> fields @ ["inferenceConfig",`Assoc ["maxTokens",`Int n]]) max_output_tokens
+    | Supervised_cli ->
+        let sys = `Assoc ["role",`String "system";"content",system] in
+        let fields = [model;stream;"messages",`List (sys::history)] in
+        Option.fold ~none:fields ~some:(fun n -> fields @ ["max_tokens",`Int n]) max_output_tokens
   in
   to_string (`Assoc (if include_tools then ("tools",native_tools dialect)::fields else fields))
 

@@ -8,7 +8,9 @@ let scope ~workspace_root (route : Request_builder.resolved_route) =
   let trust = Workspace_state.trust_epoch ~workspace_root in
   let dialect = match route.dialect with
     | Openai_responses -> "responses" | Openai_chat_completions -> "chat"
-    | Google_gemini -> "gemini" | Anthropic_messages -> "messages" in
+    | Google_gemini -> "gemini" | Vertex_gemini -> "vertex"
+    | Lmstudio_native -> "lmstudio-native" | Bedrock_converse -> "bedrock"
+    | Supervised_cli -> "supervised-cli" | Anthropic_messages -> "messages" in
   let credential = Option.value ~default:"no-credential"
       (Option.map (fun key -> Types.Content_digest.(to_hex (of_string key))) route.api_key) in
   let components = [Workspace_state.identity workspace_root; Option.value trust ~default:"untrusted";

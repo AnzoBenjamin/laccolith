@@ -137,6 +137,7 @@ let transitions () =
   let deny = Approval_denied {call_id=write.call_id; feedback=Some "avoid"} in
   let done_model = Model_text_completed "done" in
   let ignore_event state event =
+    check "rejection is explicit" (not (accepts state event) && Result.is_error (checked_step state event));
     check "invalid event produces no commands or state change" (step state event = (state, []))
   in
   List.iter (ignore_event start) [Cancel_requested; done_model; done_read; deny; batch];
@@ -147,6 +148,11 @@ let transitions () =
   List.iter (ignore_event waiting)
     [done_model; batch; prompt; Tool_completed {call_id=write.call_id; outcome=Tool_ok "forged"}];
   ignore_event waiting (Turn_stopped Cancelled);
+  check "checked transitions distinguish invalid orders, calls, batches and unsettled effects"
+    (checked_step start done_model = Error (Out_of_phase Idle) &&
+     checked_step streaming (Model_tool_batch [read; read]) = Error Invalid_batch &&
+     checked_step waiting (Approval_granted {call_id=read.call_id}) = Error (Unknown_call read.call_id) &&
+     checked_step waiting (Turn_stopped Cancelled) = Error Pending_effects);
   let completed, _ = step waiting done_read in
   let cancelled, cmds = step completed (Turn_stopped Cancelled) in
   check "settled cancellation cannot restore a pending grant on replay"
@@ -168,7 +174,10 @@ let transitions () =
      match commands with [Record_uncertain _] -> true | _ -> false);
   ignore_event uncertain done_read;
   let event_log = [prompt; batch; done_read; deny; done_model] in
-  let live = List.fold_left (fun state event -> fst (step state event)) start event_log in
+  let live = List.fold_left (fun state event ->
+    let next = step state event in
+    check "live events accepted consistently" (accepts state event && checked_step state event = Ok next);
+    fst next) start event_log in
   let recovered =
     List.map (fun e -> Result.get_ok (Journal_codec.decode_event
                     (Journal_codec.encode_event e))) event_log
@@ -208,8 +217,9 @@ let tool_registry () =
   let dst = Result.get_ok (Rel_path.of_string "b.ml") in
   let file = "path", Text "src/a.ml" in
   let cases = [
-    "update_plan", Read_only, ["revision",Text "0"; "tasks",Structured_json "[]"],
-      Read (Update_plan {revision="0"; tasks="[]"});
+    "update_plan", Read_only, ["revision",Text "0";
+      "tasks", Array [Object ["id",Text "new"; "title",Text "Read"; "status",Text "in_progress"]]],
+      Read (Update_plan {revision=0; tasks=[{id=0; title="Read"; status=Plan.Active}]});
     "read_file", Read_only, [file], Read (Read_file path);
     "list_dir", Read_only, [file], Read (List_dir (Some path));
     "glob", Read_only, ["pattern", Text "*.ml"], Read (Glob (Some "*.ml"));
@@ -223,8 +233,8 @@ let tool_registry () =
     "move_file", Write_workspace, ["src", Text "src/a.ml"; "dst", Text "b.ml"],
       Write (Move_file {src=path; dst});
     "edit_files_transaction", Write_workspace,
-      ["edits", Structured_json {|[{"path":"src/a.ml","old_text":"a","new_text":"b"}]|}],
-      Write (Edit_files_transaction {|[{"path":"src/a.ml","old_text":"a","new_text":"b"}]|});
+      ["edits", Array [Object [file; "old_text",Text "a"; "new_text",Text "b"]]],
+      Write (Edit_files_transaction [{path; old_text="a"; new_text="b"}]);
     "run_command", Process_exec, ["command", Text "pwd"; "mode", Text "pty"],
       Run_command {command="pwd"; mode=Pty}
   ] in
@@ -251,8 +261,26 @@ let tool_registry () =
           List.iter (fun choice -> check (name ^ ": valid " ^ choice)
             (Result.is_ok (parse ((key, Text choice) :: others)))) choices;
           reject "invalid enum" ((key, Text "PTY") :: others)
-      | Object_array _ ->
-          reject "missing structured array" ((key, Text "not an array") :: others)) schema.fields)
+      | Object_array fields ->
+          let nested value = (key, value) :: others in
+          let item = match List.assoc key args with
+            | Array [Object fields] -> fields
+            | _ -> failwith "expected one nested object in fixture" in
+          let with_item fields = nested (Array [Object item; Object fields]) in
+          check (name ^ ": nested keys match the schema")
+            (List.map (fun field -> field.key) fields = List.map fst item);
+          check (name ^ ": nested field order is immaterial")
+            (parse (nested (Array [Object (List.rev item)])) = Ok expected);
+          List.iter (fun v -> reject "bad array" (nested v))
+            [Text "[]"; Array []; Array [Other]; Array [Object item; Array []]];
+          reject "extra nested field" (with_item (("extra", Text "") :: item));
+          List.iter (fun (key, value) ->
+            let rest = List.remove_assoc key item in
+            reject ("missing nested " ^ key) (with_item rest);
+            reject ("duplicate nested " ^ key) (with_item ((key,value) :: item));
+            List.iter (fun bad ->
+              reject ("invalid nested " ^ key) (with_item ((key,bad) :: rest)))
+              [Other; Object []; Array []; Text "a\000b"; Text "\255"]) item) schema.fields)
     schemas cases;
   check "optional arguments have safe defaults"
     (decode ~name:"list_dir" [] = Ok (Read (List_dir None)) &&

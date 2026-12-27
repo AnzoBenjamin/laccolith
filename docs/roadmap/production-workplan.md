@@ -344,7 +344,7 @@ duplicates settled edits nor overwrites unrelated work.
 
 **Current status (2026-12-27)**. Local Linux fixtures exercise eight native
 or route-specific paths, custom setup, selected-model limits, provider-specific
-request bodies, non-retry after HTTP 429, Bedrock SigV4/EventStream framing,
+request bodies, non-retry after HTTP 429, Bedrock ConverseStream signing and EventStream framing,
 Vertex project/location binding, native LM Studio events, supervised bridge
 JSONL and private request files, multi-file approvals bound to ordered image
 and mode manifests, stale review refusal, rollback and crash recovery. Live
@@ -375,8 +375,10 @@ Azure/OpenRouter/compatibility retry and rate matrix remain open.
 - Add `tree-sitter` structural producers through `laccolith-sys` and keep the
   parsed facts and graph logic in OCaml. Produce qualified symbols, scopes,
   source ranges, imports, definitions, references, calls, and dependency edges.
-  Add optional trusted language-server and `compiler-libs` producers only with
-  explicit producer identity, input digests, coverage, and unavailable reasons.
+  The current `compiler-libs` outline producer covers OCaml syntax and reports
+  its identity, input digest, compiler, limitations and fallback. Qualify it for
+  persistent generations separately. Add trusted language-server producers
+  only with explicit coverage and unavailable reasons.
 - Resolve imports and relations where the producer supports them. Preserve an
   unresolved closure for missing modules, unsupported languages, generated
   code, and ambiguous resolution. Never turn partial resolution into a complete

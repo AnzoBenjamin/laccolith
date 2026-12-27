@@ -67,11 +67,14 @@ type model_resolution = {
   selection_error : string option;
 }
 
-let resolve_model (route : Laccolith_provider.Request_builder.resolved_route) =
+let fetch_catalog route =
+  Runtime_io.blocking (fun () -> Laccolith_provider.Request_builder.fetch_model_catalog route)
+
+let resolve_model ?(fetch=fetch_catalog) (route : Laccolith_provider.Request_builder.resolved_route) =
   let open Laccolith_provider.Request_builder in
   if not (route_is_ready route) then
     {route; catalog=[]; selected=None; catalog_warning=None; selection_error=None}
-  else match fetch_model_catalog route with
+  else match fetch route with
   | Error message when route.model = "auto" ->
       {route; catalog=[]; selected=None; catalog_warning=None; selection_error=Some message}
   | Error message ->
@@ -91,7 +94,7 @@ let resolve_model (route : Laccolith_provider.Request_builder.resolved_route) =
 let resolve_effective_model (route : Laccolith_provider.Request_builder.resolved_route) =
   if route.model <> "auto" then route else
     let open Laccolith_provider.Request_builder in
-    match fetch_models route with
+    match Runtime_io.blocking (fun () -> fetch_models route) with
     | Ok (first::_) -> with_model route first
     | _ -> route
 

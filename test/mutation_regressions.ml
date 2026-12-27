@@ -50,6 +50,9 @@ let append ctx kind payload = Store.append_event ctx.store ~session_id ~kind ~pa
 let count ctx kind = entries ctx |> List.filter (fun (e : Store.journal_entry) -> e.kind = kind)
                      |> List.length
 let pending ctx = pending_transactions (entries ctx)
+let transaction_outcome ctx =
+  transaction_effect_outcome ~workspace:(Id.to_string ctx.workspace_id) ~session_id
+    ~receipts:(receipts ctx) ~after_seq:0 (entries ctx) "model-operation"
 let hex text = Content_digest.to_hex (Content_digest.of_string text)
 let scoped ctx json =
   let fields = match Yojson.Basic.from_string json with `Assoc fields -> fields | _ -> assert false in
@@ -62,6 +65,18 @@ let unchanged_on_retry ctx =
 let locked ctx f =
   check "workspace lock" (Native.with_workspace_lock ctx.ws_handle ~unavailable:false
     (fun () -> f (); true))
+
+let invalid_native_names root =
+  write root "a" "original";
+  check "truncated workspace name" (Native.open_workspace (root ^ "\000tail") = Error Invalid_path);
+  session root (fun ctx ->
+    let ws = ctx.ws_handle and rel_path = "a\000tail" in
+    check "truncated mutation name" (
+      Native.unlink_nofollow ws ~rel_path = Error Invalid_path &&
+      Native.write_atomic_nofollow ws ~rel_path ~data:"oops" = Error Invalid_path &&
+      Native.create_atomic_nofollow ws ~rel_path:"b\000tail" ~data:"oops" = Error Invalid_path &&
+      Native.sync_parent ws ~rel_path = Error Invalid_path && not (exists root "b") &&
+      read root "a" = "original"))
 
 let failed_create root =
   session root (fun ctx ->
@@ -206,13 +221,96 @@ let transaction_review root =
       ((fresh.apply ()).ok && not (fresh.apply ()).ok && read root "a" = "new"
        && read root "b" = "unmatched prefix new" && count ctx "tx_intent.v1" = 2))
 
+let transaction_stages root =
+  prepare root;
+  session root (fun ctx ->
+    let patch = Edit_patch.Search_replace {old_text="old"; new_text="new"; expected_occurrences=1} in
+    let stage () = Result.get_ok (review_transaction ctx ~max_bytes:100 ["a",patch; "b",patch]) in
+    let a = stage () and b = stage () in
+    let approval_digest = transaction_challenge a in
+    let foreign = {ctx with session_id="different-owner"} in
+    check "another review authorized identical images"
+      (confirm_transaction ctx ~approval_digest b = Error Review_mismatch);
+    check "another session confirmed the review"
+      (confirm_transaction foreign ~approval_digest a = Error Review_mismatch);
+    let grant = Result.get_ok (confirm_transaction ctx ~approval_digest a) in
+    check "review confirmed twice or installed early"
+      (confirm_transaction ctx ~approval_digest a = Error Review_mismatch &&
+       count ctx "tx_intent.v1" = 0 && read root "a" = "old");
+    ignore (Result.get_ok (apply_transaction ctx grant));
+    check "approved transaction reused or stale review confirmed"
+      (apply_transaction ctx grant = Error Review_mismatch && count ctx "tx_intent.v1" = 2 &&
+       confirm_transaction ctx ~approval_digest:(transaction_challenge b) b = Error Review_mismatch);
+    let staged = {ctx with generation=ctx.generation+1} in
+    check "missing targets accepted"
+      (Result.is_error (review_transaction staged ~max_bytes:100 ["missing",patch])))
+
+let transaction_projection root =
+  prepare root;
+  session root (fun ctx ->
+    let patch = Edit_patch.Search_replace {old_text="old";new_text="new";expected_occurrences=1} in
+    let review = Result.get_ok (review_transaction ctx ~max_bytes:100 ["a",patch;"b",patch]) in
+    let approval_digest = transaction_challenge review in
+    let grant = Result.get_ok (confirm_transaction ctx ~approval_digest review) in
+    let operation_id = "model-operation" in
+    let tx = Result.get_ok (apply_transaction ~operation_id ctx grant) in
+    let rows = List.filter (fun (e:Store.journal_entry) ->
+      String.starts_with ~prefix:"tx_" e.kind) (entries ctx) in
+    let outcome ?(after_seq=0) ?(workspace=root) rows =
+      transaction_effect_outcome ~workspace ~session_id ~receipts:(receipts ctx)
+        ~after_seq rows operation_id in
+    let first,second,preflight,commit = match rows with
+      | [a;b;p;c] -> a,b,p,c | _ -> failwith "unexpected transaction rows" in
+    check "complete reviewed transaction" (pending_transactions rows=[] && outcome rows=Some true);
+    check "wrong workspace or stale operation cannot inherit success"
+      (outcome ~workspace:"other" rows=None && outcome ~after_seq:commit.seq rows=None);
+    let change (entry:Store.journal_entry) f =
+      let fields = Yojson.Basic.(Util.to_assoc (from_string entry.payload)) in
+      {entry with payload=Yojson.Basic.to_string (`Assoc (f fields))} in
+    let set entry k v = change entry (fun fields -> (k,v) :: List.remove_assoc k fields) in
+    let reject label rows =
+      check label (List.mem tx.tx_id (pending_transactions rows) && outcome rows=None) in
+    let bad_terminal label e = reject label [first;second;preflight;e] in
+    bad_terminal "wrong count" (set commit "file_count" (`Int 1));
+    bad_terminal "foreign session" (set commit "session_scope" (`String (hex "other")));
+    bad_terminal "foreign workspace" (set commit "workspace_scope" (`String (hex "foreign")));
+    bad_terminal "foreign operation" (set commit "operation_id" (`String "other"));
+    bad_terminal "duplicate key" (change commit (fun fs -> ("file_count",`Int 2)::fs));
+    bad_terminal "unsupported record" {commit with kind="tx_committed.v2"};
+    reject "commit before preflight" [first;second;commit;preflight];
+    reject "second commit" (rows @ [commit]);
+    reject "missing intent" [first;preflight;commit];
+    reject "reordered intents" [second;first;preflight;commit];
+    reject "duplicate path" [first;set second "path" (`String "a");preflight;commit];
+    reject "different operation" [first;set second "operation_id" (`String "other");preflight;commit];
+    List.iter (fun field ->
+      reject ("missing manifest field " ^ field)
+        [first;second;change preflight (List.remove_assoc field);commit];
+      reject ("changed manifest field " ^ field)
+        [first;second;set preflight field (`String (hex "unrelated"));commit])
+      ["basis_manifest";"result_manifest"];
+    let rolling = {commit with kind="tx_rollback_started.v1"} in
+    let rolling = change rolling (fun fields -> ("applied",`Int 1)::List.remove_assoc "file_count" fields) in
+    let failed = {commit with kind="tx_rolled_back.v1"} in
+    bad_terminal "rollback without a decision" failed;
+    reject "rollback count differs from applied prefix" [first;second;preflight;rolling;failed];
+    reject "commit after rollback decision" [first;second;preflight;rolling;commit];
+    let rolled = [first;second;preflight;rolling;set failed "file_count" (`Int 1)] in
+    check "rollback with stored commit receipts is contradictory"
+      (pending_transactions rolled=[] && outcome rolled=None));
+  sql root "DELETE FROM edit_receipts WHERE rel_path='b'";
+  session root (fun ctx ->
+    check "incomplete siblings cannot establish commit or undo authority"
+      (transaction_outcome ctx=None && undo_last_edit ctx ~rel_path:"a"=Error External_modification_conflict &&
+       read root "a"="new" && count ctx "undo_admission.v1"=0))
+
 let oversized root =
   prepare root;
   session root (fun ctx ->
     let large = String.make (16 * 1024 * 1024 + 1) 'x' in
     let first = member ctx "a" large in
     check "oversize accepted by preflight"
-      (match edit_files_transaction ctx [first; member ctx "b" "new"] with
+      (match For_testing.edit_files_transaction ~on_boundary:ignore ctx [first; member ctx "b" "new"] with
        | Error (Preflight_failed {rel_path="a"; error=Sys_error Native.Too_large}) -> true
        | _ -> false);
     check "oversize accepted by direct edit" (edit_file ctx ~lease:first.lease ~patch:first.patch
@@ -286,7 +384,7 @@ let recover root ~committed =
     reconcile_interrupted_edits ctx;
     check "transaction still pending" (pending ctx = []);
     check "multi-file effect settles from transaction recovery"
-      (transaction_effect_outcome (entries ctx) "model-operation" = Some committed);
+      (transaction_outcome ctx = Some committed);
     check "partial transaction" (List.for_all ((=) (if committed then "new" else "old")) (state ()));
     check "wrong recovered receipt set" (List.length (receipts ctx) = (if committed then 3 else 0));
     unchanged_on_retry ctx);
@@ -306,7 +404,7 @@ let conflict root =
     check "conflict changed unrelated work" (read root "a" = "external" && read root "b" = "new");
     check "conflict event missing" (count ctx "tx_recovery_conflict.v1" = 1);
     check "ambiguous transaction cannot settle its model effect"
-      (transaction_effect_outcome (entries ctx) "model-operation" = None);
+      (transaction_outcome ctx = None);
     unchanged_on_retry ctx)
 
 let transaction_mode root =
@@ -315,7 +413,7 @@ let transaction_mode root =
   let old_umask = Unix.umask 0o077 in
   Fun.protect ~finally:(fun () -> ignore (Unix.umask old_umask)) @@ fun () ->
   session root (fun ctx ->
-    ignore (Result.get_ok (edit_files_transaction ctx (edits ctx)));
+    ignore (Result.get_ok (For_testing.edit_files_transaction ~on_boundary:ignore ctx (edits ctx)));
     check "transaction changed ordinary permissions" (mode root "a" = 0o751 && pending ctx = []));
   session root (fun ctx ->
     Unix.chmod (path root "a") 0o700;
@@ -364,7 +462,7 @@ let exact_recovery root =
     let r = Result.get_ok (edit_file ctx ~lease:e.lease ~patch:e.patch) in
     check "receipt is for exact bytes" (Content_digest.to_hex r.preimage_digest = hex binary);
     ignore (Result.get_ok (delete_file ctx ~rel_path:"b"));
-    ignore (Result.get_ok (edit_files_transaction ctx [member ctx "c" "new"])));
+    ignore (Result.get_ok (For_testing.edit_files_transaction ~on_boundary:ignore ctx [member ctx "c" "new"])));
   check "duplicate digest lost a private owner" (private_count root = 3);
   check "private state file accessible to others" (mode (Filename.dirname root) "journal.db" land 0o077 = 0);
   session root (fun ctx ->
@@ -401,7 +499,7 @@ let private_rollback root =
 let damaged_undo root =
   prepare root;
   session root (fun ctx ->
-    ignore (Result.get_ok (edit_files_transaction ctx (edits ctx)));
+    ignore (Result.get_ok (For_testing.edit_files_transaction ~on_boundary:ignore ctx (edits ctx)));
     ignore (Store.put_cas ctx.store ~content:"old"));
   List.iter (sql root) damage;
   session root (fun ctx ->
@@ -415,7 +513,7 @@ let failed_admission root =
   sql root {|CREATE TRIGGER corrupt AFTER INSERT ON recovery_preimages WHEN new.rel_path='b'
     BEGIN UPDATE recovery_preimages SET content=CAST('bad' AS BLOB) WHERE rel_path='b'; END|};
   session root (fun ctx ->
-    check "corrupt private write admitted" (match edit_files_transaction ctx (edits ctx) with
+    check "corrupt private write admitted" (match For_testing.edit_files_transaction ~on_boundary:ignore ctx (edits ctx) with
       | Error (Preflight_failed {rel_path="b"; error=Sys_error Native.Io_error}) -> true | _ -> false);
     check "partial admission" (count ctx "tx_intent.v1" = 0 && receipts ctx = []
       && List.for_all (fun p -> read root p = "old") files));
@@ -491,9 +589,129 @@ let inherited root =
     reconcile_interrupted_edits ctx;
     check "original session could not recover" (pending ctx = [] && read root "a" = "old"))
 
+(* The executable alone wraps fsync on Linux. Exercise the actual bridge and
+   settlement code with directory failures before and after opening a new
+   store. The standalone Zig tests cover both supported operating systems. *)
+external fail_sync : bool -> int -> bool = "test_fail_sync"
+
+let fault ?(directory=true) ?(nth=1) f =
+  check "sync injection unavailable" (fail_sync directory nth);
+  Fun.protect ~finally:(fun () -> ignore (fail_sync directory 0)) f
+
+let uncertain ctx =
+  check "durability failure was silently settled"
+    (count ctx "durability_uncertain.v1" > 0 && receipts ctx = [] &&
+     count ctx "edit_not_applied.v1" = 0 && count ctx "tx_committed.v1" = 0 &&
+     count ctx "tx_rolled_back.v1" = 0 && ctx.generation > 0)
+
+let sync_edit root =
+  write root "a" "old";
+  session root (fun ctx ->
+    let do_edit () =
+      let e = member ctx "a" "new" in
+      edit_file ctx ~lease:e.lease ~patch:e.patch in
+    check "pre-install file sync" (fault ~directory:false do_edit = Error (Sys_error Native.Io_error)
+      && count ctx "edit_not_applied.v1" = 1 && count ctx "durability_uncertain.v1" = 0 &&
+      ctx.generation = 0 && read root "a" = "old" && private_count root = 0);
+    check "visible edit sync" (fault do_edit = Error (Sys_error Native.Durability_uncertain)
+      && count ctx "edit_not_applied.v1" = 1 && count ctx "durability_uncertain.v1" = 1 &&
+      ctx.generation = 1 && read root "a" = "new" && receipts ctx = [] && private_count root = 1));
+  session root (fun ctx ->
+    fault (fun () -> reconcile_interrupted_edits ctx);
+    check "unsynced recovery settled" (receipts ctx = [] && private_count root = 1);
+    fault (fun () -> unchanged_on_retry ctx);
+    reconcile_interrupted_edits ctx;
+    check "did not recover visible edit" (List.length (receipts ctx) = 1);
+    check "undo directory sync" (fault (fun () -> undo_last_edit ctx ~rel_path:"a")
+      = Error (Sys_error Native.Durability_uncertain) && count ctx "undo_not_applied.v1" = 0 &&
+      count ctx "edit_undone.v1" = 0 && read root "a" = "old" && private_count root = 1));
+  session root (fun ctx ->
+    fault (fun () -> reconcile_interrupted_edits ctx);
+    check "undo recovery without directory sync" (count ctx "edit_undone.v1" = 0);
+    reconcile_interrupted_edits ctx;
+    check "undo unresolved" (count ctx "edit_undone.v1" = 1 && private_count root = 0);
+    unchanged_on_retry ctx)
+
+let sync_create root =
+  session root (fun ctx ->
+    let result = fault (fun () -> create_file ctx ~rel_path:"a" ~content:"mine") in
+    check "uncertain no-replace create" (result = Error (Sys_error Native.Durability_uncertain));
+    uncertain ctx);
+  session root (fun ctx ->
+    reconcile_interrupted_edits ctx;
+    check "matching bytes created undo authority"
+      (receipts ctx = [] && read root "a" = "mine" &&
+       count ctx "edit_reconcile_conflict.v1" = 1 && undo_last_edit ctx ~rel_path:"a" = Error No_edit_to_undo);
+    unchanged_on_retry ctx)
+
+let sync_remove_or_move destination nth root =
+  Unix.mkdir (path root "dir") 0o700;
+  write root "a" "original";
+  session root (fun ctx ->
+    (* The creation walk confirms the existing destination parent before
+       the two syncs performed by move itself. *)
+    let install_sync = if Option.is_some destination then nth+1 else nth in
+    let result = fault ~nth:install_sync (fun () -> match destination with
+      | Some dst_rel -> move_file ctx ~src_rel:"a" ~dst_rel
+      | None -> delete_file ctx ~rel_path:"a") in
+    check "delete/move directory sync" (result = Error (Sys_error Native.Durability_uncertain)
+        && not (exists root "a"));
+    uncertain ctx);
+  session root (fun ctx ->
+    fault ~nth (fun () -> reconcile_interrupted_edits ctx);
+    check "recovery missed one of the move parents" (receipts ctx = []);
+    reconcile_interrupted_edits ctx;
+    check "durable removal did not settle" (List.length (receipts ctx) = 1);
+    ignore (Result.get_ok (undo_last_edit ctx ~rel_path:"a"));
+    check "move/delete undo" (read root "a" = "original" && not (exists root "dir/b"));
+    unchanged_on_retry ctx)
+
+let sync_ancestors nth root =
+  session root (fun ctx ->
+    let rel_path = "d1/d2/a" in
+    let create () = create_file ctx ~rel_path ~content:"value" in
+    for _retry = 0 to 1 do
+      check "unconfirmed ancestor allowed installation on retry"
+        (fault ~nth create = Error (Sys_error Native.Io_error) &&
+         not (exists root rel_path) && receipts ctx = [] && private_count root = 0)
+    done;
+    check "failed directory sync lost ancestor"
+      (exists root (if nth=1 then "d1" else "d1/d2"));
+    check "parent walk failed after restoration" (Result.is_ok (create ()) &&
+      read root rel_path = "value" && List.length (receipts ctx) = 1));
+  session root unchanged_on_retry
+
+let sync_transaction ~rolling_back nth root =
+  prepare root;
+  session root (fun ctx ->
+    let result = fault ~nth (fun () ->
+      For_testing.edit_files_transaction ~operation_id:"model-operation"
+        ?inject_fail_at_index:(if rolling_back then Some 2 else None)
+        ~on_boundary:ignore ctx (edits ctx)) in
+    check "transaction sync failure misclassified"
+      (match result with Error (Durability_unconfirmed _) -> true | _ -> false);
+    uncertain ctx;
+    check "premature transaction settlement" (List.length (pending ctx) = 1 && private_count root = 3 &&
+      transaction_outcome ctx = None));
+  session root (fun ctx ->
+    fault (fun () -> reconcile_interrupted_edits ctx);
+    check "tx recovery missed sync" (pending ctx <> [] && receipts ctx = []);
+    fault (fun () -> unchanged_on_retry ctx));
+  recover root ~committed:(not rolling_back && nth = 3)
+
+let sync_faults () =
+  if not (fail_sync true 0) then print_endline "Host fsync injection unavailable on this linker"
+  else (
+    List.iter fixture [sync_edit; sync_create; sync_ancestors 1; sync_ancestors 2; sync_remove_or_move None 1;
+      sync_remove_or_move (Some "dir/b") 1; sync_remove_or_move (Some "dir/b") 2];
+    List.iter (fun nth -> fixture (sync_transaction ~rolling_back:false nth)) [1; 2; 3];
+    List.iter (fun nth -> fixture (sync_transaction ~rolling_back:true nth)) [3; 4];
+    print_endline "Host fsync failure and restart cases passed")
+
 let run () =
-  List.iter fixture [failed_create; ambiguous_create; unproven_old_receipt; modes; undo_retry;
-                     transaction_review; oversized; unsupported; conflict; transaction_mode; rollback_conflict; inherited;
+  sync_faults ();
+  List.iter fixture [invalid_native_names; failed_create; ambiguous_create; unproven_old_receipt; modes; undo_retry;
+                     transaction_review; transaction_stages; transaction_projection; oversized; unsupported; conflict; transaction_mode; rollback_conflict; inherited;
                      exact_recovery; private_rollback; damaged_undo; failed_admission; typed_settlement;
                      failed_settlement; full_disk];
   List.iter (fun fault -> fixture (missing_preimage fault)) damage;

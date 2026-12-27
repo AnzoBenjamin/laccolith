@@ -87,59 +87,43 @@ module Id = struct
 end
 
 module Make_capability () = struct
-  type read_scope =
-    | Whole
-    | Lines of { start_line : int; end_line : int }
+  type whole
+  type scoped
+  type _ read_scope =
+    | Whole : whole read_scope
+    | Lines : { start_line : int; end_line : int } -> scoped read_scope
 
-  type read_cap = {
+  type 'scope read_cap = {
     rc_workspace : Id.workspace Id.t;
+    rc_run : Id.run Id.t;
     rc_path : Rel_path.t;
-    rc_scope : read_scope;
+    rc_scope : 'scope read_scope;
     rc_digest : Content_digest.t;
     rc_generation : int;
   }
 
-  type edit_lease = {
-    el_workspace : Id.workspace Id.t;
-    el_path : Rel_path.t;
-    el_basis : Content_digest.t;
-    el_run : Id.run Id.t;
-    el_generation : int;
-    el_revoked : bool;
-  }
+  (* The lease carries the immutable basis exactly as observed. The host
+     owns its mutable lifetime, including revocation and single use. *)
+  type edit_lease = whole read_cap
 
   let read_workspace c = c.rc_workspace
+  let read_run c = c.rc_run
   let read_path c = c.rc_path
   let read_scope c = c.rc_scope
   let read_digest c = c.rc_digest
   let read_generation c = c.rc_generation
 
-  let lease_workspace l = l.el_workspace
-  let lease_path l = l.el_path
-  let lease_basis l = l.el_basis
-  let lease_run l = l.el_run
-  let lease_generation l = l.el_generation
-  let lease_is_revoked l = l.el_revoked
-  let revoke_lease l = { l with el_revoked = true }
+  let lease_workspace = read_workspace
+  let lease_path = read_path
+  let lease_basis = read_digest
+  let lease_run = read_run
+  let lease_generation = read_generation
 
   module Host_mint = struct
-    let issue_read_cap ~workspace ~path ~scope ~digest ~generation =
-      {
-        rc_workspace = workspace;
-        rc_path = path;
-        rc_scope = scope;
-        rc_digest = digest;
-        rc_generation = generation;
-      }
+    let issue_read_cap ~workspace ~run ~path ~scope ~digest ~generation =
+      { rc_workspace=workspace; rc_run=run; rc_path=path; rc_scope=scope;
+        rc_digest=digest; rc_generation=generation }
 
-    let issue_edit_lease ~workspace ~path ~basis ~run ~generation =
-      {
-        el_workspace = workspace;
-        el_path = path;
-        el_basis = basis;
-        el_run = run;
-        el_generation = generation;
-        el_revoked = false;
-      }
+    let issue_edit_lease (source : whole read_cap) : edit_lease = source
   end
 end

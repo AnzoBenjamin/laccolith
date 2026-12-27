@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import sqlite3
@@ -22,11 +23,16 @@ def progress(label):
 
 cli = Path(sys.argv[1]).resolve()
 requests = []
+offered_tools = []
 models = []
 started = threading.Event()
 release = threading.Event()
 silent = threading.Event()
 release_silent = threading.Event()
+release_preview = threading.Event()
+hold_catalog = threading.Event()
+catalog_waiting = threading.Event()
+release_catalog = threading.Event()
 
 
 def event(value):
@@ -39,6 +45,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == "/v1/models"
+        if hold_catalog.is_set():
+            catalog_waiting.set()
+            release_catalog.wait(10)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -47,6 +57,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        offered_tools.append({t["function"]["name"] for t in body.get("tools", [])})
         requests.append(body["messages"])
         models.append(body["model"])
         last = body["messages"][-1]
@@ -65,7 +76,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         try:
             if text == "cancel-me":
-                delta = {"content": "waiting", "tool_calls": [{"index": 0, "id": "partial",
+                delta = {"content": "waiting ", "tool_calls": [{"index": 0, "id": "partial",
                          "type": "function", "function": {"name": "delete_file", "arguments": '{"path":"foo'}}]}
                 self.wfile.write(event({"choices": [{"index": 0, "delta": delta}],
                                         "usage": {"prompt_tokens": 21, "completion_tokens": 4}}))
@@ -109,6 +120,19 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(event({"choices": [{"index": 0, "delta": {"content": "Authorization: Bea"}}]}))
                 delta = {"content": "rer PlantedMarker1234\n"}
                 reason = "stop"
+            elif text == "stream-preview":
+                for part in ["Safe preview AKIAPLANTED", "TEST12345\nAuthorization: Bea"]:
+                    self.wfile.write(event({"choices": [{"index": 0, "delta": {"content": part}}]}))
+                    self.wfile.flush()
+                    # Prove a preview arrives before the provider finishes.
+                    if part.startswith("Safe"):
+                        release_preview.wait(10)
+                    time.sleep(.09)
+                parts = ["rer PlantedMarker1234\n"] + ["word "] * 100
+                self.wfile.write(b"".join(event({"choices": [{"index": 0, "delta": {"content": part}}]})
+                                          for part in parts))
+                delta = {"content": "stream-end"}
+                reason = "stop"
             elif text == "update-file":
                 delta = {"tool_calls": [{"index": 0, "id": f"update-{len(requests)}", "type": "function",
                          "function": {"name": "edit_file", "arguments": json.dumps({
@@ -149,6 +173,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             pass
 
 
+BEGIN_FRAME = b"\x1b[?2026h"
+END_FRAME = b"\x1b[?2026l"
+POSITION = re.compile(rb"\x1b\[(\d+);(\d+)H")
+
+
 class Terminal:
     def __init__(self, opts, *args, size=(80, 24), executable=cli):
         self.master, slave = pty.openpty()
@@ -158,6 +187,36 @@ class Terminal:
         flags = fcntl.fcntl(self.master, fcntl.F_GETFL)
         fcntl.fcntl(self.master, fcntl.F_SETFL, flags | os.O_NONBLOCK)
         self.buf = b""
+        self.trace = bytearray()
+        self.consumed = 0
+        self.screen = []
+        self.last_write = b""
+
+    def resize(self, width, height):
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+
+    def project(self, frame):
+        # The main renderer only replaces whole rows, preserving ANSI styling.
+        # Validate the wire format independently of the expected screen text.
+        self.last_write = frame
+        if frame.startswith(b"\x1b[H\x1b[2J"):
+            self.screen = frame[7:].split(b"\r\n")
+        elif frame.startswith(b"\x1b[H"):
+            self.screen = frame[3:].split(b"\r\n")
+            assert all(row.startswith(b"\x1b[2K") for row in self.screen), frame
+        else:
+            positions = list(POSITION.finditer(frame))
+            assert positions and positions[0].start() == 0 and self.screen, frame
+            for i, match in enumerate(positions):
+                row, col = map(int, match.groups())
+                assert 1 <= row <= len(self.screen), frame
+                end = positions[i + 1].start() if i + 1 < len(positions) else len(frame)
+                content = frame[match.end():end]
+                if content:
+                    assert col == 1 and content.startswith(b"\x1b[2K") and b"\n" not in content, frame
+                    self.screen[row - 1] = content
+                else:
+                    assert end == len(frame) and row == len(self.screen), frame
 
     def _drain(self):
         while select.select([self.master], [], [], 0)[0]:
@@ -193,7 +252,13 @@ class Terminal:
                 self.buf += os.read(self.master, 16384)
             except OSError as ex:
                 raise AssertionError(self.buf[-1500:]) from ex
-        self.buf = self.buf.split(needle, 1)[1]
+        prefix, self.buf = self.buf.split(needle, 1)
+        self.trace.extend(prefix + needle)
+        while (end := self.trace.find(END_FRAME, self.consumed)) >= 0:
+            start = self.trace.find(BEGIN_FRAME, self.consumed, end)
+            assert start >= 0
+            self.project(bytes(self.trace[start + len(BEGIN_FRAME):end]))
+            self.consumed = end + len(END_FRAME)
 
     def close(self):
         try:
@@ -282,13 +347,86 @@ assert os.read(0, 1) == bytes([3])
     run("-p", "never-dispatched", "--json", code=2)
     env.pop("LACCOLITH_COMMAND_TIMEOUT_MS")
     assert not requests
+
+    # A rollback-journal writer prevents enabling WAL. Initialization must
+    # fail before the CLI accepts work, and a later clean open can recover.
+    run("sessions")
+    [journal_path] = Path(home, ".local", "state", "laccolith").glob("*/journal.db")
+    writer = sqlite3.connect(journal_path)
+    try:
+        assert writer.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        writer.execute("BEGIN IMMEDIATE")
+        unavailable = json.loads(run("replay", "--json", code=6))
+        assert unavailable == dict(schema_version=1, event="storage_unavailable",
+                                   status="incomplete", exit_code=6), unavailable
+    finally:
+        writer.close()
+    run("sessions")
+    with sqlite3.connect(journal_path) as reopened:
+        assert reopened.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    reopened.close()
+    progress("storage initialization refusal and WAL recovery passed")
+
+    # Neither initial discovery nor an explicit refresh may strand the user
+    # in raw mode when the catalog endpoint accepts but sends no headers.
+    hold_catalog.set()
+    catalog_cwd = Path(home, "catalog-only")
+    catalog_cwd.mkdir()
+    catalog_env = dict(env, XDG_STATE_HOME=str(Path(home, "catalog-state")))
+    catalog_ui = Terminal(dict(cwd=catalog_cwd, env=catalog_env), "tui")
+    try:
+        assert catalog_waiting.wait(5)
+        catalog_ui.wait(b"Loading models")
+        catalog_ui.resize(90, 24)
+        catalog_ui.wait(b"Loading models")
+        catalog_ui.send(b"\x03")
+        catalog_ui.wait(b"Model discovery cancelled", timeout=2)
+        catalog_waiting.clear()
+        catalog_ui.send(b"/models\r")
+        assert catalog_waiting.wait(5)
+        catalog_ui.wait(b"Loading models")
+        catalog_ui.send(b"\x1b")
+        catalog_ui.wait(b"Model refresh cancelled", timeout=2)
+        hold_catalog.clear()
+        catalog_ui.send(b"/models\r")
+        catalog_ui.wait(b"Select a model", timeout=3)
+        catalog_ui.send(b"other\r")
+        catalog_ui.wait(b"Switched model to other")
+        assert not requests
+    finally:
+        hold_catalog.clear()
+        release_catalog.set()
+        catalog_ui.close()
+    # Dropping a PTY during a silent lookup must also cancel and join
+    # the worker. There is no further input to wake a forgotten poll loop.
+    hold_catalog.set()
+    release_catalog.clear()
+    catalog_waiting.clear()
+    dropped = Terminal(dict(cwd=catalog_cwd, env=catalog_env), "tui")
+    try:
+        assert catalog_waiting.wait(5)
+        dropped.wait(b"Loading models")
+        os.close(dropped.master)
+        dropped.master = None
+        assert dropped.process.wait(timeout=3) == 6, dropped.process.returncode
+    finally:
+        if dropped.master is not None:
+            os.close(dropped.master)
+        if dropped.process.poll() is None:
+            dropped.process.kill()
+            dropped.process.wait()
+        hold_catalog.clear()
+        release_catalog.set()
+    assert not requests
+    progress("silent startup and catalog refresh, resize, cancellation and retry passed")
+
     # A file mention never grants workspace disclosure. Redacted data is
     # withheld on both live continuations and history re-use after revocation.
     (cwd / "report.txt").write_text("trusted-only\nAPI_TOKEN=PlantedMarker1234\n")
     assert "trusted=false" in run("trust", "inspect")
     rows("-p", "first launch", "--json")
     assert "trusted=true" in run("trust", "inspect")
-    assert "Use the provided workspace tools" in requests[-1][0]["content"]
+    assert {"read_file", "edit_file", "run_command", "update_plan"} <= offered_tools[-1]
     for flag in ("--model-timeout-ms", "--command-timeout-ms"):
         rows("-p", flag, "--json")
         assert requests[-1][-1]["content"].startswith(flag)
@@ -395,6 +533,73 @@ assert os.read(0, 1) == bytes([3])
     check_timeout(shell_sid, "local", False, 175)
     progress("model and command deadlines, overrides, shell and PTY cleanup passed")
 
+    # An explicit stop after command admission must wait for the native
+    # process group result, stop the rest of the turn and preserve earlier effects.
+    command_sid = rows("-p", "cancel commands", "--json")[0]["session_id"]
+    before = len(requests)
+    command_ui = Terminal(opts, "resume", command_sid)
+    try:
+        command_ui.wait(b"Resumed session")
+        command_ui.send(b"!sleep 10\r")
+        command_ui.wait(b"Running command")
+        command_ui.resize(96, 28)
+        command_ui.wait(b"Running command")
+        command_ui.send(b"\x03")
+        command_ui.wait(b"Command cancelled", timeout=2)
+        command_ui.send(b"timeout-pty\r")
+        command_ui.wait(b"[y] Allow once")
+        command_ui.send(b"y")
+        command_ui.wait(b"Running command")
+        command_ui.send(b"\x1b")
+        command_ui.wait(b"cancelled", timeout=2)
+        command_ui.send(b"after-command-cancel\r")
+        command_ui.wait(b"completed", timeout=4)
+    finally:
+        command_ui.close()
+    assert len(requests) == before + 2 and "timeout-pty" not in json.dumps(requests[-1])
+    command_rows = rows("replay", command_sid, "--json")
+    admissions = [json.loads(r["payload"]) for r in command_rows if r.get("kind") == "process_admitted.v1"]
+    stops = [json.loads(r["payload"]) for r in command_rows if r.get("kind") == "process_cancelled.v1"]
+    assert [(a["origin"], a["pty"]) for a in admissions] == [("local", False), ("model", True)]
+    assert [a["operation_id"] for a in admissions] == [r["operation_id"] for r in stops]
+    assert all(r["cleanup_observed"] and not r["timed_out"] and r["exit_code"] == -1 for r in stops)
+    assert json.loads(run("inspect", command_sid))["pending_effects"] == 0
+    progress("approved PTY and local command cancellation, restart and no continuation passed")
+
+    before = len(requests)
+    with subprocess.Popen([cli, "-p", "timeout-pipe", "--json", "--review"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, **opts) as child:
+        try:
+            command_id = json.loads(child.stdout.readline())["session_id"]
+            proposal = next(row for row in map(json.loads, child.stdout)
+                            if row["event"] == "approval_required")
+            child.stdin.write("approve " + proposal["digest"] + "\n")
+            child.stdin.flush()
+            limit = time.monotonic() + 2
+            while time.monotonic() < limit:
+                if any(r.get("kind") == "process_admitted.v1"
+                       for r in rows("replay", command_id, "--json")):
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError("approved process did not start")
+            child.send_signal(signal.SIGINT)
+            output, error = child.communicate(timeout=3)
+            assert child.returncode == 5, (output, error)
+            result = json.loads(output.splitlines()[-1])
+            assert result["status"] == "cancelled" and "provider_outcome" not in result
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    assert len(requests) == before + 1
+    assert json.loads(run("inspect", command_id))["pending_effects"] == 0
+    [stopped] = [json.loads(r["payload"]) for r in rows("replay", command_id, "--json")
+                 if r.get("kind") == "process_cancelled.v1"]
+    assert stopped["cleanup_observed"] and not stopped["timed_out"]
+    progress("headless SIGINT after command admission, cleanup and stopped turn passed")
+
     seen = review("repeat", ["always"], 0)
     assert "Command timeout 600000 ms" in proposals(seen)[0]["preview"]
     assert len(proposals(seen)) == 1 and sum(e["event"] == "tool_executed" for e in seen) == 2
@@ -455,15 +660,12 @@ assert os.read(0, 1) == bytes([3])
     rows("replay", parity_sid, "--json")
     assert len(requests) == replay_before
 
-    # Inspect the actual terminal byte stream. Start each observation at a
-    # fresh frame so echoed commands cannot masquerade as captured output.
+    # Wait for a new synchronized write, then inspect the entire visible
+    # screen, including retained rows from earlier writes consumed by wait().
     def next_frame(ui):
-        ui.wait(b"\x1b[?2026h")
-        while b"\x1b[?2026l" not in ui.buf:
-            assert select.select([ui.master], [], [], 5)[0], ui.buf[-1000:]
-            ui.buf += os.read(ui.master, 65536)
-        frame, ui.buf = ui.buf.split(b"\x1b[?2026l", 1)
-        return frame
+        ui.wait(BEGIN_FRAME)
+        ui.wait(END_FRAME)
+        return b"\r\n".join(ui.screen)
 
     ui = Terminal(opts, "resume", parity_sid)
     try:
@@ -474,6 +676,15 @@ assert os.read(0, 1) == bytes([3])
         assert b"\x1b[?1003h" not in ui.buf and b"\x1b[?1002h" not in ui.buf
         initial = next_frame(ui)
         assert b"1 command" in initial
+        assert ui.last_write.startswith(b"\x1b[H") and len(ui.screen) == 24
+        ui.resize(30, 9)
+        assert b"Resize to 34x10" in next_frame(ui)
+        assert ui.last_write.startswith(b"\x1b[H\x1b[2J")
+        for width, height in [(52, 12), (80, 12), (80, 24)]:
+            ui.resize(width, height)
+            resized = next_frame(ui)
+            assert ui.last_write.startswith(b"\x1b[H") and len(ui.screen) == height
+            assert b"1 command" in resized
         ui.send(b"\x1b[<35;20;2M")
         assert not select.select([ui.master], [], [], .18)[0], "idle pointer repainted the screen"
         ui.send(b"\x0f")
@@ -481,10 +692,13 @@ assert os.read(0, 1) == bytes([3])
         assert b"Recorded result" in recorded and b"old-tool-result" in recorded
         ui.send(b"qplan-ui\r")
         ui.wait(b"completed")
-        assert "## Plan" in requests[-1][0]["content"]
+        assert "update_plan" in offered_tools[-1] and "## Plan" not in requests[-1][0]["content"]
         ui.send(b"draft")
         draft = next_frame(ui)
         assert b"Fix renderer" in draft.split(b"\r\n")[1] and b"1/3" in draft
+        assert ui.last_write.count(b"\x1b[2K") == 1 and b"draft_" in ui.last_write
+        assert len(ui.last_write) < len(draft) // 2 and b"Fix renderer" not in ui.last_write
+        progress(f"composer update wrote {len(ui.last_write)} bytes for a {len(draft) + 3}-byte frame")
         ui.send(b"\x1b[<0;5;2M")
         plan = next_frame(ui)
         assert b"Assistant checklist" in plan and b"Run tests" in plan
@@ -522,8 +736,10 @@ assert os.read(0, 1) == bytes([3])
         (cwd / "file.txt").write_text("start")
         ui.send(b"qupdate-file\r")
         ui.wait(b"[y] Allow once")
+        ui.wait(END_FRAME)
         ui.send(b"\x0f")
-        assert b"Approval required" in next_frame(ui)
+        assert not ui.buf and not select.select([ui.master], [], [], .18)[0]
+        assert b"Approval required" in b"\r\n".join(ui.screen)
         ui.send(b"y")
         ui.wait(b"completed")
         ui.send(b"\x0f")
@@ -576,7 +792,9 @@ assert os.read(0, 1) == bytes([3])
         ui.send(b"!cat report.txt; echo task-err >&2\r")
         ui.wait(b"Command finished")
         ui.send(b"/verify\r")
-        ui.wait(b"Verify: ")
+        # Progress and the final badge share a prefix. Wait for the actual
+        # outcome before opening the inspector.
+        ui.wait(b"(exit=", timeout=30)
         ui.send(b"\x14")
         plan = next_frame(ui)
         assert b"4 results" in plan and b"1 check" in plan, plan
@@ -743,6 +961,51 @@ assert os.read(0, 1) == bytes([3])
     assert usage_receipts[-1]["cache_read"] == 15
     progress("usage journal replayed")
 
+    ui = Terminal(opts, "resume", usage_sid)
+    try:
+        ui.wait(b"Resumed session")
+        ui.wait(END_FRAME)
+        start = len(ui.trace)
+        ui.send(b"stream-preview\r")
+        ui.wait(b"Safe preview", timeout=4)
+        ui.wait(END_FRAME)
+        assert b"Streaming" in b"\r\n".join(ui.screen)
+        release_preview.set()
+        ui.wait(b"completed")
+        ui.wait(END_FRAME)
+        wire = ui.trace[start:]
+        assert b"AKIAPLANTED" not in wire and b"PlantedMarker" not in wire, wire
+        assert b"Streaming" in wire and wire.count(BEGIN_FRAME) < 30
+        visible = b"\r\n".join(ui.screen)
+        assert visible.count(b"[REDACTED]") >= 2 and b"stream-end" in visible and visible.count(b"word") == 100
+        progress(f"104 text deltas produced {wire.count(BEGIN_FRAME)} synchronized writes ({len(wire)} bytes)")
+    finally:
+        release_preview.set()
+        ui.close()
+    progress("coalesced streaming redraws and split credential redaction passed")
+
+    # Cancel twice in one terminal read. A short-lived check can otherwise
+    # finish before the second key reaches the UI on hosts without a sandbox.
+    verify_input = cwd / "verification-input.txt"
+    verify_input.write_bytes(b"x" * (2 * 1024 * 1024))
+    ui = Terminal(opts, "resume", usage_sid)
+    try:
+        ui.wait(b"Resumed session")
+        ui.send(b"/verify\r\x03\x03")
+        ui.wait(b"Esc or Ctrl+C cancels")
+        ui.wait(b"cancelled", timeout=10)
+        ui.wait(b"(exit=130)")
+        ui.send(b"after-verification\r")
+        ui.wait(b"completed")
+        assert requests[-1][-1]["content"].startswith("after-verification")
+    finally:
+        verify_input.unlink()
+        ui.close()
+    [check] = [json.loads(e["payload"]) for e in rows("replay", usage_sid, "--json")
+               if e.get("kind") == "verification_execution.v1"]
+    assert check["decision"] == "cancelled" and check["exit_code"] == 130 and not check["timed_out"]
+    progress("repeated verification cancellation, receipt and follow-up prompt passed")
+
     # Narrow and wide PTYs both complete and retain the same selected context.
     for width, height in ((40, 12), (160, 48)):
         ui_sid = rows("-p", f"geometry-{width}", "--json")[0]["session_id"]
@@ -771,6 +1034,10 @@ assert os.read(0, 1) == bytes([3])
         tui.send(b"/untrust\r")
         tui.wait(b"Workspace trust revoked; tools disabled")
         assert "trusted=false" in run("trust", "inspect")
+        tui.send(b"untrusted-plan-fallback\r")
+        tui.wait(b"completed")
+        assert requests[-1][-1]["content"].startswith("untrusted-plan-fallback")
+        assert not offered_tools[-1] and "## Plan" in requests[-1][0]["content"]
         tui.send(b"/trust\r")
         tui.wait(b"Grant workspace trust")
         tui.wait(b"Policy digest:")
@@ -938,8 +1205,10 @@ assert os.read(0, 1) == bytes([3])
         (worktree / "retain.private").unlink()
         tui.send(b"/publish\r")
         tui.wait(b"[y] Allow once")
+        tui.wait(END_FRAME)
         tui.send(b"a")  # never auto-approve a publication
-        tui.wait(b"[y] Allow once")
+        assert not tui.buf and not select.select([tui.master], [], [], .18)[0]
+        assert b"[y] Allow once" in b"\r\n".join(tui.screen)
         assert (cwd / "file.txt").read_text() == "original"
         tui.send(b"y")
         tui.wait(b"Published 1 file")

@@ -1,4 +1,5 @@
 """Offline verification replay must not re-run commands or trust bare receipts."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,32 @@ with tempfile.TemporaryDirectory() as tmp:
     assert item["recorded_status"] == "unavailable"
     db = next(Path(tmp).rglob("journal.db"))
     with sqlite3.connect(db) as conn:
+        # Recompute the bundle so these fixtures exercise outcome consistency,
+        # independently of the digest mismatch checks below.
+        def recorded(verdict, code, cleanup, expected):
+            receipt = journal[0]["payload"].split("|")
+            assert receipt[:2] == ["lc1", "receipt"] and receipt[5] == "passed"
+            receipt[5], receipt[-2] = verdict, str(cleanup).lower()
+            receipt = "|".join(receipt)
+            execution = json.dumps(dict(data, exit_code=code, decision=verdict), separators=(",", ":"))
+            bundle = hashlib.blake2b((receipt + "\0" + execution).encode(), digest_size=32).hexdigest()
+            for kind, payload in (("receipt", receipt), ("execution", execution), ("bundle", bundle)):
+                conn.execute("UPDATE journal_events SET payload=? WHERE session_id=? AND kind=?",
+                             (payload, rid, f"verification_{kind}.v1"))
+            conn.commit()
+            [item] = rows("replay", rid)[-1]["evidence"]
+            assert item["recorded_status"] == expected, item
+            assert item["replay"] == ("consistent" if expected else "incomplete"), item
+
+        recorded("uncertain", 17, False, "uncertain")
+        recorded("uncertain", 17, True, None)
+        recorded("cancelled", -1, True, "cancelled")
+        recorded("cancelled", 130, True, "cancelled")
+        recorded("cancelled", -1, False, None)
+        for entry in journal[:3]:
+            conn.execute("UPDATE journal_events SET payload=? WHERE session_id=? AND kind=?",
+                         (entry["payload"], rid, entry["kind"]))
+
         def incomplete():
             conn.commit()
             [item] = rows("replay", rid)[-1]["evidence"]

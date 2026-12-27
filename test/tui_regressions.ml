@@ -362,7 +362,71 @@ let test_checklists () =
   check "later checklist can still appear" (List.length (current_plan
     {reset with messages=reset.messages @ [Chat_user "Again";Chat_assistant "- [ ] Later"]})=1)
 
+let test_frame_diff () =
+  let frame rows = "\x1b[H" ^ String.concat "\r\n" (List.map (fun s -> "\x1b[2K" ^ s) rows) in
+  let update = Frame_diff.update ~cols:40 ~rows:3 in
+  let footer = "\x1b[90m猫e\u{301}\x1b[0m" in
+  let original = frame ["title"; "\x1b[31mold\x1b[0m"; footer] in
+  let first, draw = update Frame_diff.empty original in
+  check "first draw is complete" (draw = original);
+  check "unchanged rows produce no write" (snd (update first original) = "");
+  let styled = "\x1b[38;2;1;2;3mold\x1b[0m" in
+  let second, changes = update first (frame ["title"; styled; footer]) in
+  check "style-only change, erase and restore cursor using display cells"
+    (changes = "\x1b[2;1H\x1b[2K" ^ styled ^ "\x1b[3;4H");
+  let cleared = frame ["title"; ""; footer] in
+  let third, changes = update second cleared in
+  check "clear stale row when text disappears"
+    (changes = "\x1b[2;1H\x1b[2K\x1b[3;4H" && snd (update third cleared) = "");
+  let link = osc8_link ~mode:Native ~uri:"file:///tmp/doc" ~label:"read" in
+  let linked = frame ["T"; ""; link] in
+  let fourth, changes = update third linked in
+  check "disjoint rows and complete link without disturbing final cursor"
+    (changes = "\x1b[1;1H\x1b[2KT\x1b[3;1H\x1b[2K" ^ link
+     && snd (update fourth linked) = "");
+  check "prior state remains usable" (snd (update first original) = "");
+  check "column resize invalidates even identical rows"
+    (snd (Frame_diff.update first ~cols:41 ~rows:3 original) = original);
+  let taller = frame ["title"; ""; ""; footer] in
+  check "row resize forces a full frame"
+    (snd (Frame_diff.update first ~cols:40 ~rows:4 taller) = taller);
+  List.iter (fun unsupported ->
+    let invalid, redraw = update first unsupported in
+    check "unsupported frames pass through and invalidate the cached display"
+      (redraw = unsupported && snd (update invalid original) = original))
+    [""; frame ["short"; "screen"]; taller; original ^ "\r\n";
+     "\x1b[H\x1b[2Jnotice"; "\x1b[H\x1b[2Kfirst\n\x1b[2Ksecond\r\n\x1b[2Kthird";
+     frame ["a"; "hidden\x1b[2J"; ""];
+     frame ["a"; "\x1b[31munclosed"; ""]; frame ["\x1b]8;;file:///tmp/x\x1b\\link"; ""; ""];
+     frame ["a"; "bad\x1b["; ""]; frame ["a"; "\x9b"; ""];
+     frame ["a"; "tab\tstop"; ""]; frame ["a"; String.make 40 'w'; ""]];
+  let redraw state model =
+    let rendered, full = render model in
+    let state, output = Frame_diff.update state ~cols:model.cols ~rows:model.rows full in
+    state, rendered, full, output
+  in
+  List.iter (fun theme_mode ->
+    let initial, m, full, output = redraw Frame_diff.empty {base with theme_mode} in
+    let typed, draft, screen, delta = redraw initial (handle_event m (Key_char 'x')) in
+    check "composer redraw touches one row and preserves hitboxes"
+      (full = output && String.starts_with ~prefix:"\x1b[23;1H\x1b[2K" delta
+       && contains delta "x_" && not (String.contains delta '\n')
+       && String.length delta < String.length screen && draft.hitboxes = m.hitboxes);
+    let app = {call_id="id";title="confirm";preview_lines=["proposal"];always_scope=None;
+               denying_with_feedback=false;feedback_buf=""} in
+    let approval, waiting, _, _ = redraw typed {draft with approval=Some app} in
+    let _, again, _, delta = redraw approval waiting in
+    check "no-op draw preserves approval target"
+      (delta = "" && (handle_event again (click_on again (Click_approval `Allow))).approval_decision
+         = Some Decision_allow);
+    let pager, review, full, output = redraw approval (handle_event waiting (Key_char 'd')) in
+    let _, _, back, redraw = redraw pager (handle_event review Key_esc) in
+    check "approval pager is standalone and forces a full return"
+      (output = full && String.starts_with ~prefix:"\x1b[H\x1b[2J" full && back = redraw))
+    [Obsidian; Chalk; Native; No_color]
+
 let () =
+  test_frame_diff ();
   test_inspection ();
   test_readers ();
   test_checklists ();

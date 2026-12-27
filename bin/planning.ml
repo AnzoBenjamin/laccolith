@@ -9,24 +9,10 @@ type state = { plan:Plan.t; owner:string option; shared:bool;
                turn:int; last_update:int option; cleared_turn:int }
 let empty = {plan=Plan.empty; owner=None; shared=true; turn=0; last_update=None; cleared_turn=0}
 let ( let* ) = Result.bind
-let number s = match int_of_string_opt s with
-  | Some n when n>=0 && string_of_int n=s -> n
-  | _ -> raise Exit
 
 let task_json (t:task) = `Assoc [
   "id", `String (if t.id=0 then "new" else string_of_int t.id);
   "title",`String t.title; "status",`String (name t.status)]
-
-let decode_tasks = function
-  | `List items when List.length items<=100 ->
-      List.map (function
-        | `Assoc fields when List.sort compare (List.map fst fields)=["id";"status";"title"] ->
-            let get k = Json.Util.to_string (List.assoc k fields) in
-            let id = match get "id" with "new" -> 0 | s -> let n = number s in if n=0 then raise Exit else n in
-            let status = match parse (get "status") with Some s -> s | None -> raise Exit in
-            {id;title=get "title";status}
-        | _ -> raise Exit) items
-  | _ -> raise Exit
 
 let encode = function
   | Update ts -> `List [`String "update"; `List (List.map task_json ts)]
@@ -36,7 +22,10 @@ let encode = function
   | Review -> `String "review" | Accept -> `String "accept" | Clear -> `String "clear"
 
 let decode = function
-  | `List [`String "update"; items] -> Update (decode_tasks items)
+  | `List [`String "update"; items] ->
+      (match Laccolith_host.Tool_dispatch.decode_tasks items with
+       | Ok tasks -> Update tasks
+       | Error _ -> raise Exit)
   | `List [`String "add"; `String title] -> Add title
   | `List [`String "set";`Int id;`String s] ->
       (match parse s with Some status -> Set (id,status) | None -> raise Exit)
@@ -91,10 +80,7 @@ let propose state ~scope arguments =
   let* call = Laccolith_host.Tool_dispatch.decode ~name:"update_plan" arguments in
   match call with
   | Tool_registry.Read (Update_plan {revision; tasks}) ->
-      if String.length tasks>65536 then Error "Plan too large" else
-      (try let items = decode_tasks (Json.from_string tasks) in
-         change state ~scope ~revision:(number revision) (Update items)
-       with Exit | Yojson.Json_error _ | Json.Util.Type_error _ -> Error "invalid field tasks")
+      change state ~scope ~revision (Update tasks)
   | _ -> Error "Expected update_plan"
 
 let snapshot_json p =

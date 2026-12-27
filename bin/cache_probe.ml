@@ -25,17 +25,17 @@ let run name model =
      || model = "auto" || String.length model > 128 || String.trim model = ""
      || String.exists (fun c -> c <= ' ' || c = '\127') model || Disclosure_policy.text model <> model
   then raise (Configuration_error "cache test requires a ready Chat Completions route and an explicit model");
-  let headers = Request_builder.build_headers route in
   let emit fields = print_endline (Yojson.Basic.to_string (`Assoc fields)); flush stdout in
   let rec run_one n =
     let body = request model n in
+    let stream = Request_builder.prepare_stream route ~body in
     let attempt = Printf.sprintf "cache-%d" n in
     emit ["event",`String "cache_probe_admitted.v1"; "attempt",`String attempt;
       "time",`Float (Unix.gettimeofday ()); "route",`String name; "model",`String model;
       "endpoint_digest",`String (digest route.url); "prefix_digest",`String (digest synthetic);
       "request_digest",`String (digest body); "bytes",`Int (String.length body)];
     let answer = Buffer.create 8 and usage = ref None and finished = ref false and bad = ref false in
-    let result = Providers.stream_live ~dialect:route.dialect ~url:route.url ~headers ~body
+    let result = Runtime_io.provider_stream stream ~should_cancel:(fun () -> false)
       ~timeout_ms:30000 ~on_event:(fun ev ->
         (match ev with
          | Text_delta text -> Buffer.add_string answer text
@@ -55,5 +55,5 @@ let run name model =
       "complete",`Bool ok; "usage",Option.value ~default:`Null usage_row;
       "repeat_hit",`Bool hit];
     if not ok then exit (if result.cancelled || result.curl_code <> 0 then 6 else 1)
-    else if not hit then (if n >= 3 then exit 4 else (Unix.sleepf 1.; run_one (n+1)))
+    else if not hit then (if n >= 3 then exit 4 else (Eio_unix.sleep 1.; run_one (n+1)))
   in run_one 1

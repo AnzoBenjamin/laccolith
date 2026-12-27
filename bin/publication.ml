@@ -22,7 +22,7 @@ let admission a =
 let settlement a outcome = Json.to_string (`Assoc (describe a @ [
   "admission",`String (hash (admission a)); "state",`String (state outcome)]))
 
-let project entries =
+let project_from seen entries =
   let add (seen,open_ops,errors as acc) (e:Store.journal_entry) =
     if not (String.starts_with ~prefix:"publication_" e.kind) then acc else
     let bad () = seen,open_ops,("invalid_publication:" ^ string_of_int e.seq)::errors in
@@ -46,9 +46,13 @@ let project entries =
            | _ -> bad ())
       | _ -> bad ()
     with Yojson.Json_error _ | Json.Util.Type_error _ -> bad () in
-  let _,ops,errors = List.fold_left add (Ids.empty,Ids.empty,[]) entries in ops,errors
+  List.fold_left add (seen,Ids.empty,[]) entries
 
-let pending rows = let ops,errors = project rows in List.map fst (Ids.bindings ops) @ errors
+let extend seen rows =
+  let seen,ops,errors = project_from seen rows in
+  seen, List.map fst (Ids.bindings ops) @ errors
+
+let pending rows = snd (extend Ids.empty rows)
 let entries (ctx:Workspace_tools.host_ctx) = Store.read_journal ctx.store ~session_id:ctx.session_id
 let valid ctx = identity ctx = Workspace_state.identity ctx.workspace_root
 let append (ctx:Workspace_tools.host_ctx) kind payload =
@@ -71,7 +75,7 @@ let publish ctx (lease:W.lease) ~approved_patch =
     W.publish ~admit lease ~approved_patch
 
 let recover ctx =
-  let ops,errors = project (entries ctx) in
+  let _,ops,errors = project_from Ids.empty (entries ctx) in
   if errors=[] && valid ctx then Ids.iter (fun _ a ->
     if a.workspace=identity ctx && a.session=hash ctx.session_id then
       ignore (W.observe ~base_repo:ctx.workspace_root a.plan (function

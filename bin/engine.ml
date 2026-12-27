@@ -45,8 +45,8 @@ let usage_row attempt (u : Providers.usage) =
     "cache_write", counter u.cache_write_tokens])
 
 (* Ctrl+C arrives as a key in raw mode and as SIGINT in a headless run.
-   Limit the signal handler to the model wait. Interruptions of tool effects
-   must still follow their own admission and recovery protocols. *)
+   Scope the signal handler to a model wait or supervised command. A
+   command interruption must still follow its own settlement protocol. *)
 let with_interrupt f =
   let interrupted = Atomic.make false in
   let previous = Sys.signal Sys.sigint (Sys.Signal_handle (fun _ -> Atomic.set interrupted true)) in
@@ -67,7 +67,7 @@ let compile ~allowed ~tool_calling ~generation ~planning ~scope ~token_budget ~p
   compile_with_budget ~token_budget ~prefix ~transcript
     ~suffix:{dirty_paths=[]; index_freshness; evidence_note=None}
 
-let run ?(on_plan=ignore) ?(on_card=ignore) ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix ~rules ~prompt hooks =
+let run ?(command_wait=fun () -> false) ?(on_plan=ignore) ?(on_card=ignore) ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix ~rules ~prompt hooks =
   ignore (Command_history.limits ());
   let token_budget = Request_builder.request_input_budget_tokens route metadata in
   let tool_calling = Option.bind metadata (fun m -> m.tool_calling) in
@@ -85,9 +85,13 @@ let run ?(on_plan=ignore) ?(on_card=ignore) ~(timeouts : Agent_timeouts.t) ~meta
     let current = ref state in
     let approved : (_, Tool_dispatch.proposal * (Approval_rules.scope * Approval_rules.grant) option) Hashtbl.t =
       Hashtbl.create 4 in
+    let checked state event =
+      match State_machine.checked_step state event with
+      | Ok transition -> transition
+      | Error reason -> failwith ("rejected run transition: " ^
+          State_machine.transition_error_to_string reason) in
     let transition ?card ?(rows=[]) event =
-      let next, commands = State_machine.step !current event in
-      if next == !current then failwith "rejected run transition";
+      let next, commands = checked !current event in
       let events = Recovery.event_row event :: rows in
       (match card with
        | None -> append events
@@ -127,15 +131,14 @@ let run ?(on_plan=ignore) ?(on_card=ignore) ~(timeouts : Agent_timeouts.t) ~meta
           let attempt = Id.to_string (State_machine.attempt_id !current) in
           let text = Buffer.create 256 and events = ref [] and usage = ref [] in
           let failure = ref None and cancelled = ref false in
-          let headers = Request_builder.build_headers ~body route in
+          let stream = Request_builder.prepare_stream route ~body in
           let res = with_interrupt (fun interrupted ->
             let should_cancel () =
               if not !cancelled then cancelled := interrupted () || hooks.should_cancel ();
               !cancelled in
-            append ["attempt_admitted",attempt;
+            append [Recovery_record.encode (Attempt (Admitted, attempt));
                     "request_digest",Content_digest.to_hex (Content_digest.of_string body)];
-            Providers.stream_live_cancellable ~should_cancel ~dialect:route.dialect ~url:route.url
-              ~headers ~body ~timeout_ms:timeouts.model_ms ~on_event:(fun ev ->
+            Runtime_io.provider_stream stream ~should_cancel ~timeout_ms:timeouts.model_ms ~on_event:(fun ev ->
                 events := ev :: !events;
                 (match ev with
                  | Text_delta d -> Buffer.add_string text d
@@ -147,12 +150,12 @@ let run ?(on_plan=ignore) ?(on_card=ignore) ~(timeouts : Agent_timeouts.t) ~meta
                 true)) in
           (* Only an explicit local stop abandons this attempt. A transport
              error or decoder abort alone still requires reconciliation. *)
-          if !cancelled && res.cancelled then
-            stop ~rows:(("attempt_cancelled_local.v1",attempt) :: !usage) Provider_cancelled
+          if !cancelled && res.cancelled && !failure <> Some Uncertain then
+            stop ~rows:(Recovery_record.encode (Attempt (Cancelled_local, attempt)) :: !usage) Provider_cancelled
           else
           let uncertain = res.cancelled || !failure = Some Uncertain || res.curl_code <> 0 in
-          let status = if uncertain then "attempt_uncertain" else "attempt_settled" in
-          let rows = (status, attempt) :: !usage in
+          let status = if uncertain then Recovery_record.Uncertain else Settled in
+          let rows = Recovery_record.encode (Attempt (status, attempt)) :: !usage in
           if uncertain then stop ~rows Uncertain
           else (match !failure with
           | Some error -> stop ~rows error
@@ -232,7 +235,7 @@ let run ?(on_plan=ignore) ?(on_card=ignore) ~(timeouts : Agent_timeouts.t) ~meta
                 let operation = Store.fresh_id ctx.store ~prefix:"tool" in
                 append [Recovery.effect_admitted operation tc];
                 let out =
-                  if req.risk = Read_only then Tool_dispatch.execute_read ctx
+                  if req.risk = Read_only then Tool_dispatch.dispatch Execute_read ctx
                     ~name:req.name ~arguments_json:tc.arguments_json
                   else
                     let proposal, repeat = Hashtbl.find approved req.call_id in
@@ -241,7 +244,11 @@ let run ?(on_plan=ignore) ?(on_card=ignore) ~(timeouts : Agent_timeouts.t) ~meta
                       | None -> true
                       | Some (scope, grant) ->
                           Approval_rules.valid grant && Approval_rules.scope ctx proposal = Some scope in
-                    let out = if valid && trusted () then proposal.apply ~operation_id:operation ()
+                    let out = if valid && trusted () then (
+                        if req.risk <> Process_exec then proposal.apply ~operation_id:operation ()
+                        else with_interrupt (fun interrupted ->
+                          proposal.apply ~operation_id:operation
+                            ~should_cancel:(fun () -> interrupted () || command_wait ()) ()))
                       else {Tool_dispatch.ok=false;display=Model_result;summary="Approval expired or scope changed";
                             detail="Fresh approval required";output_for_model="Approval scope changed";
                             card_kind=`Edit;target_rel_path=None} in
@@ -262,13 +269,25 @@ let run ?(on_plan=ignore) ?(on_card=ignore) ~(timeouts : Agent_timeouts.t) ~meta
                 else if not out.ok && req.risk = Write_workspace &&
                    List.exists ((<>) operation) (pending (Store.read_journal ctx.store ~session_id))
                 then (Command_history.record ctx ~events:[] card; on_card card; Uncertain)
-                else settle ~card req tc rest [Recovery.effect_settled operation] result
-                  (Tool_completed {call_id=req.call_id;outcome}))
+                else match out.display with
+                | Captured {capture={cancelled=true;_};_} ->
+                    (* The child is gone. Settle its observed cancellation and
+                       stop this turn in the same batch. Never send its partial
+                       output back to the model or run a later approved action. *)
+                    Approval_rules.clear rules;
+                    let final,events =
+                      match Recovery.cancelled_command ~observation:operation !current operation tc with
+                      | Ok result -> result
+                      | Error error -> failwith (State_machine.transition_error_to_string error) in
+                    Command_history.record ctx ~events card;
+                    current := final; on_card card; Cancelled
+                | _ -> settle ~card req tc rest [Recovery.effect_settled operation] result
+                    (Tool_completed {call_id=req.call_id;outcome}))
           | Prompt_approval (req :: more) ->
               let tc = find req in
               let prepared = if !planning.plan.review then Error "Plan review active. No execution until user review."
                 else if trusted () then
-                  Tool_dispatch.prepare ~timeouts ctx ~name:req.name ~arguments_json:tc.arguments_json
+                  Tool_dispatch.dispatch (Prepare timeouts) ctx ~name:req.name ~arguments_json:tc.arguments_json
                 else Error "Workspace trust changed" in
               let scope = Option.bind (Result.to_option prepared) (Approval_rules.scope ctx) in
               let remembered = Option.bind scope (Approval_rules.lookup rules) in

@@ -52,10 +52,12 @@ let validate store (r:Evidence.receipt) payload =
   let consistent = match r.verdict with
     | Passed -> code=0 && not timed_out
     | Failed -> code<>0 && not timed_out
-    | Uncertain -> timed_out
+    | Uncertain -> timed_out || not r.cleanup_observed
     | Skipped -> code=125
     | Unavailable -> code=126 || code=127
-    | Cancelled -> code=130 && not timed_out in
+    (* Pre-execution cancellation uses shell status 130. Supervised
+       cancellation returns the native interrupted-process sentinel. *)
+    | Cancelled -> (code=130 || code=(-1)) && not timed_out && r.cleanup_observed in
   let decision = Evidence.reduce_claim ~claim:{claim_id=Id.claim "offline";
     required_level=r.level; required_engine=r.engine; required_scope=r.scope}
     ~current_postimage_digest:r.postimage_digest ~receipts:[r] in

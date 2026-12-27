@@ -14,6 +14,40 @@ let turn i =
    "user_prompt",prompt; "attempt_admitted",prompt; "attempt_settled",prompt;
    Recovery.event_row (Model_text_completed answer); "assistant_reply",answer]
 
+let closed_ids (ctx:Laccolith_host.Workspace_tools.host_ctx) =
+  let module Process = Laccolith_host.Process_record in
+  let module Digest = Laccolith_core.Types.Content_digest in
+  let hash value = Digest.to_hex (Digest.of_string value) in
+  let duplicate session_id first again =
+    let ctx = {ctx with session_id} in
+    Store.create_session ctx.store ~workspace_root:ctx.workspace_root ~session_id;
+    let append = Store.append_events ctx.store ~session_id in
+    let cursor = Session_view.create () in
+    let project cursor = Result.get_ok (Session_view.load cursor ctx) in
+    append first;
+    check (session_id ^ " prefix settled") (Session_view.stable (project cursor));
+    append again;
+    let warm = project cursor and cold = project (Session_view.create ()) in
+    check (session_id ^ " warm replay missed reused identity")
+      (warm.pending<>[] && warm.pending=cold.pending && not (Session_view.stable warm)) in
+  let proc = Process.admission ~workspace:"fixture" ~session_id:"local-process" ~id:"same"
+      ~origin:Local ~pty:false ~argv:["echo";"x"] ~timeout_ms:120 ~max_output_bytes:50 in
+  let pair = [Process.encode proc Admitted; Process.encode proc (Observed
+      {exit_code=0;timed_out=false;truncated=false;cleanup_observed=true})] in
+  duplicate "local-process" pair pair;
+  let tx session id op =
+    let row extra = Yojson.Basic.to_string (`Assoc
+      (["transaction_id",`String id; "workspace_scope",`String (hash "fixture");
+        "session_scope",`String (hash session)] @ extra)) in
+    let link fields = row (("operation_id",`String op) :: fields) in
+    ["tx_intent.v1",link ["index",`Int 0; "path",`String "a"; "mode",`Int 0o644;
+       "preimage",`String (hash "before"); "postimage",`String (hash "after")];
+     "tx_preflight_ok.v1",link ["file_count",`Int 1];
+     "tx_not_applied.v1",row []] in
+  let same = tx "tx-repeat" "a" "operation" in
+  duplicate "tx-repeat" same same;
+  duplicate "tx-link" (tx "tx-link" "a" "operation") (tx "tx-link" "b" "operation")
+
 let run store ws_handle =
   let session_id = "long-session" in
   Store.create_session store ~workspace_root:"fixture" ~session_id;
@@ -32,6 +66,7 @@ let run store ws_handle =
   let ctx : Laccolith_host.Workspace_tools.host_ctx = {
     workspace_id=Laccolith_core.Types.Id.workspace "fixture"; workspace_root="fixture"; ws_handle;
     store; session_id; generation=0} in
+  closed_ids ctx;
   let cursor = Session_view.create () in
   let compare () =
     let p = Result.get_ok (Session_view.load cursor ctx) in
@@ -56,14 +91,15 @@ let run store ws_handle =
   let previous_prompt = Session_history.last_prompt ~scope:"scope" entries in
   let cancel scope =
     let call_id = Laccolith_core.Types.Id.call "read" in
+    let attempt = "cancel-" ^ scope in
     append [Recovery.event_row (User_prompt "interrupted"); "disclosure_scope.v1",scope;
       "user_prompt","interrupted";
       Recovery.event_row (Model_tool_batch [{call_id; name="read_file"; risk=Read_only; summary="read"}]);
       "assistant_reply","reading";
       Recovery.event_row (Tool_completed {call_id;outcome=Tool_ok "contents"});
       "tool_exchange",{|{"call_id":"read","tool":"read_file","args":"{}","result":"contents"}|};
-      "attempt_admitted","cancel-me"; Recovery.event_row (Turn_stopped Cancelled);
-      "attempt_cancelled_local.v1","cancel-me"; "turn_stopped","cancelled"];
+      "attempt_admitted",attempt; Recovery.event_row (Turn_stopped Cancelled);
+      "attempt_cancelled_local.v1",attempt; "turn_stopped","cancelled"];
     compare () in
   cancel "scope";
   let _,after,entries = full () in
@@ -84,7 +120,7 @@ let run store ws_handle =
   append ["rewind","conversation"];
   compare ();
   append ["attempt_admitted","unfinished"];
-  append ["attempt_cancelled_local.v1","cancel-me"];
+  append ["attempt_admitted","separate"; "attempt_cancelled_local.v1","separate"];
   check "open suffix is never checkpointed" ((Result.get_ok (Session_view.load cursor ctx)).pending=["unfinished"]);
   append ["attempt_settled","unfinished"];
   compare ();
@@ -95,6 +131,15 @@ let run store ws_handle =
   check "fork replays with its own run identity"
     (Laccolith_core.Types.Id.to_string branch.state.run_id=child &&
      branch.history=(Result.get_ok (Session_view.load cursor ctx)).history);
+  (* Keep a settled checkpoint, then append a duplicate admission that only
+     the earlier prefix can identify. Cold and incremental views must agree. *)
+  let checkpoint = Result.get_ok (Session_view.load cursor ctx) in
+  check "settled prefix" (Session_view.stable checkpoint);
+  append ["attempt_admitted","unfinished"; "attempt_settled","unfinished"];
+  let hot_view = Result.get_ok (Session_view.load cursor ctx) in
+  let cold_view = Result.get_ok (Session_view.load (Session_view.create ()) ctx) in
+  check "duplicate already closed ID rejected across suffix"
+    (hot_view.pending<>[] && hot_view.pending=cold_view.pending && not (Session_view.stable hot_view));
   append ["run_event.v1","malformed"];
   check "invalid tail refused" (Result.is_error (Session_view.load cursor ctx));
   Printf.printf "Projection fixture: %d rows/full %.1f ms, %d rows/drawer %.2f ms, %d rows/delta %.2f ms, refresh %.2f ms\n%!"

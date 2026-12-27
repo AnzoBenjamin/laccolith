@@ -8,6 +8,7 @@ type sys_error =
   | Io_error
   | Out_of_memory
   | Unavailable
+  | Durability_uncertain  (** The name changed before a directory sync failed. *)
 
 type capabilities = {
   abi_version : int;
@@ -26,6 +27,11 @@ val capabilities : unit -> capabilities
 val error_to_string : sys_error -> string
 
 val open_workspace : string -> (workspace_handle, sys_error) result
+
+(** Recheck durability of an already observed namespace change. The
+    leaf may be absent. A sync never authorizes a mutation. *)
+val sync_parent : workspace_handle -> rel_path:string -> (unit, sys_error) result
+
 val close_workspace : workspace_handle -> (unit, sys_error) result
 
 val read_file_nofollow :
@@ -86,6 +92,10 @@ module Proc : sig
     should_cancel:(unit -> bool) -> cwd:string -> argv:string array ->
     timeout_ms:int -> max_output_bytes:int -> (outcome * bool, sys_error) result
 
+  val run_pty_cancellable :
+    should_cancel:(unit -> bool) -> cwd:string -> argv:string array ->
+    timeout_ms:int -> max_output_bytes:int -> (outcome * bool, sys_error) result
+
   (** Trusted installer only. The child retains the directory lock across exec. *)
   val run_installer : workspace_lock -> cwd:string -> argv:string array ->
     timeout_ms:int -> max_output_bytes:int -> (outcome, sys_error) result
@@ -130,6 +140,10 @@ module Http : sig
     timeout_ms:int ->
     get_result
 
+  val get_cancellable :
+    should_cancel:(unit -> bool) -> url:string -> headers:string array ->
+    timeout_ms:int -> get_result * bool
+
   val post_stream :
     url:string ->
     headers:string array ->
@@ -145,10 +159,14 @@ module Http : sig
 end
 
 module Term : sig
+  val size : unit -> int * int
   val enter_raw : unit -> (unit, sys_error) result
   val leave_raw : unit -> (unit, sys_error) result
   val write_sync : string -> (unit, sys_error) result
-  val read_input : timeout_ms:int -> string
+
+  (** A timeout or interrupted poll yields [Ok ""]. A hung-up terminal is
+      unavailable and must not keep the input loop spinning. *)
+  val read_input : timeout_ms:int -> (string, sys_error) result
 end
 
 type entry_kind = Other | Directory | Regular | Executable

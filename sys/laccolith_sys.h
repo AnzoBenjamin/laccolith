@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define LACCOLITH_SYS_ABI_VERSION 4
+#define LACCOLITH_SYS_ABI_VERSION 5
 
 typedef enum {
     LACCOLITH_OK = 0,
@@ -20,7 +20,9 @@ typedef enum {
     LACCOLITH_ERR_TOO_LARGE = 6,
     LACCOLITH_ERR_IO = 7,
     LACCOLITH_ERR_NO_MEM = 8,
-    LACCOLITH_ERR_UNAVAILABLE = 9
+    LACCOLITH_ERR_UNAVAILABLE = 9,
+    /* The namespace changed. Never classify this outcome as unapplied. */
+    LACCOLITH_ERR_DURABILITY_UNCERTAIN = 10
 } laccolith_sys_err_t;
 
 typedef struct {
@@ -46,6 +48,10 @@ typedef struct {
 
 uint32_t laccolith_sys_abi_version(void);
 void laccolith_sys_capabilities(laccolith_sys_caps_t *out_caps);
+
+/* ABI v5. Query dimensions independently of feature probes. */
+void laccolith_sys_term_size_v5(uint32_t *cols, uint32_t *rows);
+int32_t laccolith_sys_sync_parent_v5(int32_t dirfd, const char *rel_path);
 
 int32_t laccolith_sys_open_workspace(const char *root_path, int32_t *out_dirfd);
 int32_t laccolith_sys_close_workspace(int32_t dirfd);

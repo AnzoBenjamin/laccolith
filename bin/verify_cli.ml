@@ -94,53 +94,42 @@ type session_result =
   | Session_internal_error of string
 
 type verification_job = {
-  cancel : bool Atomic.t;
   progress : string Atomic.t;
-  result : session_result option Atomic.t;
-  domain : unit Domain.t;
+  worker : session_result Runtime_io.job;
 }
 
-let run_in_session ?should_cancel ?on_progress ~workspace_root ~base_workspace_root
+let run_in_session ~should_cancel ~on_progress ~workspace_root ~base_workspace_root
     ~candidate_root =
   let profile = Result.get_ok (Laccolith_verify.profile_of_args []) in
   match candidate_root with
   | Some candidate_root ->
       (match Laccolith_verify.compare_baseline_candidate
-          ?should_cancel ?on_progress ~baseline_cwd:base_workspace_root
+          ~should_cancel ~on_progress ~baseline_cwd:base_workspace_root
           ~candidate_cwd:candidate_root ~profile () with
        | Ok result -> Comparison_result (profile, result)
        | Error error -> Session_error error)
   | None ->
       let digest = Laccolith_verify.workspace_tree_digest ~root:workspace_root in
-      (match Laccolith_verify.run_profile ?should_cancel ?on_progress
+      (match Laccolith_verify.run_profile ~should_cancel ~on_progress
           ~cwd:workspace_root ~postimage_digest:digest ~profile () with
        | Ok result -> Single_result (profile, digest, result)
        | Error error -> Session_error error)
 
-let start_job ~workspace_root ~base_workspace_root ~candidate_root =
-  let cancel = Atomic.make false in
+let start_job jobs ~workspace_root ~base_workspace_root ~candidate_root =
   let progress = Atomic.make "Starting verification" in
-  let result = Atomic.make None in
-  let domain = Domain.spawn (fun () ->
-    let should_cancel () = Atomic.get cancel in
+  let worker = Runtime_io.start jobs (fun ~should_cancel ->
     let on_progress message = Atomic.set progress message in
-    let value =
-      try run_in_session ~should_cancel ~on_progress ~workspace_root
-            ~base_workspace_root ~candidate_root
-      with exn -> Session_internal_error (Printexc.to_string exn)
-    in
-    Atomic.set result (Some value)) in
-  {cancel; progress; result; domain}
+    run_in_session ~should_cancel ~on_progress ~workspace_root ~base_workspace_root ~candidate_root) in
+  {progress; worker}
 
-let cancel_job job = Atomic.set job.cancel true
+let cancel_job job = Runtime_io.cancel job.worker
 let job_progress job = Atomic.get job.progress
 
 let take_job_result job =
-  match Atomic.get job.result with
+  match Runtime_io.peek job.worker with
   | None -> None
-  | Some result ->
-      ignore (Domain.join job.domain);
-      Some result
+  | Some (Ok result) -> Some result
+  | Some (Error exn) -> Some (Session_internal_error (Printexc.to_string exn))
 
 let one_line text =
   let text = Disclosure_policy.text text |> String.trim in

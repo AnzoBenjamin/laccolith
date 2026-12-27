@@ -31,23 +31,27 @@ let sandbox_checks root =
   check "an injected executable cannot impersonate a qualified sandbox"
     (match Sandbox.qualified (Some injected) with
      | Sandbox.Unavailable _ -> true
-     | Bwrap _ | Seatbelt _ -> false);
+     | Bwrap _ | Seatbelt _ | Cleanup_unconfirmed _ -> false);
   check "run_sandboxed independently rejects an unqualified injected backend"
     (match Sandbox.run_sandboxed ~backend:injected ~policy ~argv:[| "/bin/true" |]
              ~timeout_ms:1000 ~max_output_bytes:1024 () with
      | Error (`Unavailable _) -> true
-     | Ok _ | Error (`Sys _) -> false);
+     | Ok _ | Error (`Sys _) | Error `Cancelled | Error (`Cleanup_unconfirmed _) -> false);
   check "immutable execution rejects a substitute wrapper"
-    (match Sandbox.run_dune ~bin:"/usr/bin/true" ~source:workspace_root ~checker:"/usr/bin/true"
+    (match Sandbox.run_dune ~should_cancel:(fun () -> false)
+             ~bin:"/usr/bin/true" ~source:workspace_root ~checker:"/usr/bin/true"
              ~argv:["/bin/true"] ~timeout_ms:1000 ~max_output_bytes:1024 with
      | Error (`Unavailable _) -> true
-     | Ok _ | Error (`Sys _) -> false);
+     | Ok _ | Error (`Sys _) | Error `Cancelled | Error (`Cleanup_unconfirmed _) -> false);
   let backend = Sandbox.detect () in
   Printf.printf "Sandbox observation probe: %s\n%!" (Sandbox.backend_to_string backend);
   let observed = sys (run_profile ~require_sandbox:true ~cwd:workspace_root
       ~postimage_digest:(workspace_tree_digest ~root:workspace_root)
       ~profile:(ok (profile_of_args ["/bin/sh"; "-c"; "printf observed"])) ()) in
   match backend with
+  | Cleanup_unconfirmed _ ->
+      check "unconfirmed qualification blocks command execution"
+        (observed.decision.status = Uncertain && not observed.receipt.cleanup_observed)
   | Unavailable _ ->
       check "unavailable backend cannot run the observation unsandboxed"
         (observed.decision.status = Unavailable && observed.stdout = "")
@@ -80,6 +84,49 @@ let verification root =
   Unix.chmod (root / "input") 0o600;
   check "manifest binds non-executable mode changes"
     (not (Content_digest.equal basis (workspace_tree_digest ~root)));
+  let probe : Laccolith_sys.Proc.outcome =
+    { exit_code=0; timed_out=false; truncated=false; cleanup_observed=true;
+      stdout=""; stderr="" } in
+  check "successful probe admits a check" (Sandbox.check_dune_probe probe ~cancelled:false = Ok ());
+  check "clean cancellation stops before the check"
+    (Sandbox.check_dune_probe probe ~cancelled:true = Error `Cancelled);
+  List.iter (fun out ->
+    check "a failed or timed out clean probe leaves the boundary unavailable"
+      (match Sandbox.check_dune_probe out ~cancelled:false with
+       | Error (`Unavailable _) -> true | _ -> false))
+    [{probe with exit_code=3}; {probe with timed_out=true; exit_code=(-1)}];
+  let check_unconfirmed (out : Laccolith_sys.Proc.outcome) cancelled =
+    let out = {out with cleanup_observed=false} in
+    match Sandbox.check_dune_probe out ~cancelled with
+    | Error (`Cleanup_unconfirmed failure) ->
+        let sandbox_backend = Sandbox.Cleanup_unconfirmed failure in
+        let r = sys (run_profile ~sandbox_backend ~should_cancel:(fun () -> cancelled)
+            ~cwd:root ~postimage_digest:(workspace_tree_digest ~root)
+            ~profile:(ok (profile_of_args ["--profile"; "test"])) ()) in
+        check "missing probe cleanup survives cancellation, timeout, exit status and replay"
+          (r.receipt.verdict = Uncertain && r.decision.status = Uncertain &&
+           not r.receipt.cleanup_observed && r.exit_code = out.exit_code &&
+           r.timed_out = out.timed_out && r.truncated = out.truncated &&
+           restored_status r.receipt = Uncertain && replay_matches r.receipt r.replay)
+    | _ -> failwith "probe discarded unconfirmed cleanup" in
+  check_unconfirmed probe false;
+  check_unconfirmed {probe with exit_code=17; truncated=true} false;
+  check_unconfirmed {probe with exit_code=(-1); timed_out=true} false;
+  check_unconfirmed {probe with exit_code=(-1)} true;
+  let cancel_test ~during_run =
+    let running = ref false in
+    let on_progress msg = if String.starts_with ~prefix:"Running " msg then running := true in
+    let should_cancel () = not during_run || !running in
+    let result = sys (run_profile ~should_cancel ~on_progress ~cwd:root
+        ~postimage_digest:(workspace_tree_digest ~root)
+        ~profile:(ok (profile_of_args ["/bin/sleep"; "4"])) ()) in
+    check "cancellation gives a replayable non-passing receipt, distinct from timeout"
+      (!running = during_run && result.receipt.verdict = Cancelled &&
+       result.receipt.cleanup_observed && not result.timed_out &&
+       restored_status result.receipt = Cancelled && replay_matches result.receipt result.replay)
+  in
+  cancel_test ~during_run:false;
+  cancel_test ~during_run:true;
   let pass = run ["true"] in
   check "fresh observed success survives codec" (restored_status pass.receipt = Satisfied);
   let staged = run ["sh"; "-c"; "printf changed > input; printf observed"] in
@@ -108,7 +155,8 @@ let verification root =
     let replaced = run ["sh"; "-c"; {|dir=$PWD; mv "$dir" "$dir.old" && mkdir "$dir" && printf foreign > "$dir/foreign" && printf %s "$dir"|}] in
     check "cleanup preserves a substituted directory and reports incomplete cleanup"
       (Filename.dirname replaced.stdout = sandbox && read (replaced.stdout / "foreign") = "foreign"
-       && not replaced.receipt.cleanup_observed && replaced.decision.status <> Satisfied));
+       && not replaced.receipt.cleanup_observed && replaced.receipt.verdict = Uncertain
+       && replaced.decision.status = Uncertain && replaced.receipt.revoked));
   check "missing command is unavailable"
     ((run ["nonexistent_laccolith_engine"]).decision.status = Unavailable);
   let arbitrary = { (ok (profile_of_args ["--profile";"test"])) with
@@ -157,6 +205,9 @@ let immutable_checks root =
     (observed.exit_code = 0 && observed.receipt.level = Observed
      && observed.sandbox_backend = None);
   match Sandbox.detect () with
+  | Cleanup_unconfirmed _ ->
+      check "unfinished sandbox qualification cannot validate"
+        ((run profile).decision.status = Uncertain)
   | Seatbelt _ | Unavailable _ ->
       check "no qualified immutable adapter, no successful validation"
         ((run profile).decision.status = Unavailable)
@@ -231,6 +282,9 @@ let comparison root =
   let dune = ["--profile"; "test"] in
   let cmp = compare dune in
   (match Sandbox.detect () with
+  | Cleanup_unconfirmed _ ->
+      check "unfinished sandbox qualification cannot prove an improvement"
+        (match cmp.verdict with Inconclusive _ -> true | _ -> false)
   | Bwrap _ ->
       check "actual dune test run on declared implementation change"
         (cmp.same_scope && cmp.verdict = Improved

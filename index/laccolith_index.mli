@@ -13,15 +13,25 @@ type grep_result = {
   generation_digest : Content_digest.t;
 }
 
+(** Names from the OCaml parser are module-qualified. Ranges use inclusive,
+    one-based physical lines. A baseline match spans only its matching line. *)
 type symbol = {
   kind : string;
   name : string;
   line_no : int;
+  end_line : int;
 }
+
+type fallback_reason = Unsupported_language | Parse_error
+type outline_status = Parsed | Baseline of fallback_reason
 
 type outline_result = {
   rel_path : string;
+  content_digest : Content_digest.t;
   producer : string;
+  compiler_version : string option;
+  status : outline_status;
+  truncated : bool;
   symbols : symbol list;
 }
 
@@ -39,7 +49,12 @@ val grep :
   max_matches:int ->
   grep_result
 
+(** Parsed results describe syntax only. Baseline results are heuristic and
+    can include false positives. [compiler_version] records the compiler used
+    for a parse attempt, even if parsing failed. *)
 val outline : rel_path:string -> content:string -> outline_result
+val outline_summary : outline_result -> string
+val symbol_range : symbol -> string
 
 val default_ignored_dirs : string list
 val protected_path : string -> bool

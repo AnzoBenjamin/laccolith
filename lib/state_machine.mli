@@ -56,6 +56,15 @@ type command =
   | Record_uncertain of { call_id : Id.call Id.t; reason : string }
   | Emit_final_response of string
 
+type transition_error =
+  | Out_of_phase of phase
+  | Invalid_batch
+  | Unknown_call of Id.call Id.t
+  | Pending_effects
+
+val transition_error_to_string : transition_error -> string
+val checked_step : run_state -> event -> (run_state * command list, transition_error) result
+
 val init : run_id:Id.run Id.t -> run_state
 val accepts : run_state -> event -> bool
 val step : run_state -> event -> run_state * command list

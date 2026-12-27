@@ -4,7 +4,26 @@ open Laccolith_core
 open Laccolith_core.Types
 module Native = Laccolith_sys
 module Store = Laccolith_store
-module Capability = Types.Make_capability ()
+module Token = Types.Make_capability ()
+
+module Capability = struct
+  type whole = Token.whole
+  type scoped = Token.scoped
+  type 'scope read_scope = 'scope Token.read_scope =
+    | Whole : whole read_scope
+    | Lines : { start_line : int; end_line : int } -> scoped read_scope
+
+  (* All leases derived from the same observation share a single fence. *)
+  type lifetime = Live | Consumed | Revoked
+  type 'scope read_cap = { source : 'scope Token.read_cap; lifetime : lifetime Atomic.t }
+  type edit_lease = { basis : Token.edit_lease; lifetime : lifetime Atomic.t; issued : bool }
+
+  let read_digest cap = Token.read_digest cap.source
+  let read_scope cap = Token.read_scope cap.source
+  let lease_path lease = Token.lease_path lease.basis
+  let lease_basis lease = Token.lease_basis lease.basis
+  let revoke_lease lease = Atomic.set lease.lifetime Revoked; lease
+end
 
 type tool_error =
   | Sys_error of Native.sys_error
@@ -25,7 +44,8 @@ type host_ctx = {
   mutable generation : int;
 }
 
-type read_result = { content : string; cap : Capability.read_cap }
+type 'scope read_result = { content : string; cap : 'scope Capability.read_cap }
+type line_error = Invalid_range | Read_error of tool_error
 
 type edit_result = {
   receipt_id : string;
@@ -42,6 +62,7 @@ type tx_error =
   | Review_mismatch
   | Empty_transaction
   | Duplicate_target_path of string
+  | Durability_unconfirmed of string
   | Preflight_failed of { rel_path : string; error : tool_error }
   | Commit_failed_rolled_back of {
       failed_path : string; error : tool_error; rolled_back : int;
@@ -50,16 +71,19 @@ type tx_error =
 
 let ( let* ) = Result.bind
 let native result = Result.map_error (fun e -> Sys_error e) result
-let lease_from_read ctx cap =
-  Capability.Host_mint.issue_edit_lease
-    ~workspace:(Capability.read_workspace cap) ~path:(Capability.read_path cap)
-    ~basis:(Capability.read_digest cap) ~run:(Id.run ctx.session_id)
-    ~generation:(Capability.read_generation cap)
+let issue_read ctx path scope digest =
+  let source = Token.Host_mint.issue_read_cap ~workspace:ctx.workspace_id
+      ~run:(Id.run ctx.session_id) ~path ~scope ~digest ~generation:ctx.generation in
+  Capability.{source; lifetime=Atomic.make Live}
 
-let valid_lease ctx lease =
-  Id.equal (Capability.lease_workspace lease) ctx.workspace_id
-  && Id.equal (Capability.lease_run lease) (Id.run ctx.session_id)
-  && Capability.lease_generation lease = ctx.generation
+let current_basis ctx basis =
+  Id.equal (Token.lease_workspace basis) ctx.workspace_id
+  && Id.equal (Token.lease_run basis) (Id.run ctx.session_id)
+  && Token.lease_generation basis = ctx.generation
+
+let lease_from_read ctx (cap : Capability.whole Capability.read_cap) =
+  let basis = Token.Host_mint.issue_edit_lease cap.source in
+  Capability.{basis; lifetime=cap.lifetime; issued=current_basis ctx basis}
 
 let checked_path path =
   if Laccolith_index.protected_path path then Error (Path_error (Rel_path.Invalid_segment "protected path"))
@@ -92,6 +116,18 @@ module Json = struct
   let path fields k = Option.bind (string fields k) (fun s -> Result.to_option (mutation_path s))
   let scoped ctx fields = List.for_all (fun (k, v) -> List.assoc_opt k fields = Some v) (scope ctx)
 end
+
+(* An installed name is observable even when its parent could not be synced.
+   This row is diagnostic only. The admission and private image remain live. *)
+let durability_pending ?(entries=[]) ctx ~id ~action path =
+  let kind = "durability_uncertain.v1" in
+  let payload = Json.encode (["id", `String id; "action", `String action;
+                             "path", `String (Rel_path.to_string path)] @ scope ctx) in
+  if not (List.exists (fun (e : Store.journal_entry) -> e.kind = kind && e.payload = payload) entries)
+  then append ctx kind payload
+
+let sync_parent ctx path =
+  Native.sync_parent ctx.ws_handle ~rel_path:(Rel_path.to_string path) = Ok ()
 
 let max_bytes = 16 * 1024 * 1024
 let check_size data =
@@ -152,9 +188,11 @@ type prepared = {
 }
 
 let prepare ctx { lease; patch } =
-  if Capability.lease_is_revoked lease then Error Revoked_lease
-  else if not (valid_lease ctx lease) then Error Stale_basis
-  else
+  match Atomic.get lease.lifetime with
+  | Revoked -> Error Revoked_lease
+  | Live | Consumed when not lease.issued || not (current_basis ctx lease.basis) -> Error Stale_basis
+  | Consumed -> Error Revoked_lease
+  | Live ->
     let* path = mutation_path (Rel_path.to_string (Capability.lease_path lease)) in
     let* original, mode = native (read ctx path) in
     if not (Content_digest.equal (Content_digest.of_string original) (Capability.lease_basis lease))
@@ -163,7 +201,8 @@ let prepare ctx { lease; patch } =
       let* resolved = Result.map_error (fun e -> Edit_error e) (Edit_patch.apply ~snapshot:original ~patch) in
       (* Enforce the rollback read limit before the first target write. *)
       let* () = check_size resolved.postimage in
-      Ok { path; original; mode; resolved }
+      if Atomic.compare_and_set lease.lifetime Live Consumed then Ok { path; original; mode; resolved }
+      else Error Revoked_lease
 
 let write_prepared ctx item =
   replace ctx item.path ~expected:(item.original, item.mode) ~data:item.resolved.postimage

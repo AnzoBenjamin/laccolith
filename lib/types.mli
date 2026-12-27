@@ -54,45 +54,41 @@ module Id : sig
   val equal : 'a t -> 'a t -> bool
 end
 
+(** Each application creates distinct authority types. Minting in another
+    instance cannot create capabilities accepted by the workspace host. *)
 module Make_capability () : sig
-  type read_scope =
-    | Whole
-    | Lines of { start_line : int; end_line : int }
+  type whole
+  type scoped
+  type _ read_scope =
+    | Whole : whole read_scope
+    | Lines : { start_line : int; end_line : int } -> scoped read_scope
 
-  type read_cap
+  type 'scope read_cap
   type edit_lease
 
-  val read_workspace : read_cap -> Id.workspace Id.t
-  val read_path : read_cap -> Rel_path.t
-  val read_scope : read_cap -> read_scope
-  val read_digest : read_cap -> Content_digest.t
-  val read_generation : read_cap -> int
+  val read_workspace : 'scope read_cap -> Id.workspace Id.t
+  val read_run : 'scope read_cap -> Id.run Id.t
+  val read_path : 'scope read_cap -> Rel_path.t
+  val read_scope : 'scope read_cap -> 'scope read_scope
+  val read_digest : 'scope read_cap -> Content_digest.t
+  val read_generation : 'scope read_cap -> int
 
   val lease_workspace : edit_lease -> Id.workspace Id.t
   val lease_path : edit_lease -> Rel_path.t
   val lease_basis : edit_lease -> Content_digest.t
   val lease_run : edit_lease -> Id.run Id.t
   val lease_generation : edit_lease -> int
-  val lease_is_revoked : edit_lease -> bool
-  val revoke_lease : edit_lease -> edit_lease
 
-  (** Restricted minting module: only [laccolith-host] may invoke this after
-      verifying workspace trust and capability policy. *)
   module Host_mint : sig
     val issue_read_cap :
       workspace:Id.workspace Id.t ->
+      run:Id.run Id.t ->
       path:Rel_path.t ->
-      scope:read_scope ->
+      scope:'scope read_scope ->
       digest:Content_digest.t ->
       generation:int ->
-      read_cap
+      'scope read_cap
 
-    val issue_edit_lease :
-      workspace:Id.workspace Id.t ->
-      path:Rel_path.t ->
-      basis:Content_digest.t ->
-      run:Id.run Id.t ->
-      generation:int ->
-      edit_lease
+    val issue_edit_lease : whole read_cap -> edit_lease
   end
 end

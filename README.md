@@ -1,8 +1,8 @@
 # Laccolith
 
 Laccolith is a local-first, BYOK coding CLI in development. Dune builds
-one native OCaml 5 executable with a Zig static library and system SQLite
-and libcurl bindings. This is a development build, not a packaged release.
+one native OCaml 5 executable with a Zig static library, native ABI v5
+and system SQLite and libcurl bindings. This is a development build.
 
 ## Run the development build
 
@@ -18,9 +18,9 @@ cli="$PWD/_build/default/bin/laccolith.exe"
 ```
 
 Launching `laccolith init` interactively offers provider preset categories and a
-custom endpoint flow for any of the four implemented wire dialects. Custom
-setup asks for a route name, dialect, base URL, model and credential reference;
-it never asks for a raw provider key. `provider add` remains the equivalent
+custom endpoint flow for the supported wire dialects. Custom
+setup asks for a route name, dialect, base URL, model and credential reference.
+Keep raw keys in the referenced environment variables. `provider add` remains the equivalent
 non-interactive path. There is no automatic migration of old flat
 config files; back up an old file before creating a named registry. Inspect
 `"$cli" provider show --effective` before sending prompts. `provider probe`
@@ -117,10 +117,17 @@ path; it does not establish live-provider cache behavior.
 
 Eight route-specific dialect paths are implemented for OpenAI Responses, OpenAI
 Chat Completions, Anthropic Messages, Gemini, Vertex Gemini, native LM Studio,
-Bedrock Converse and supervised CLI bridges. Bedrock credentials use explicit
-AWS environment references; Vertex binds project and location in the route;
-native LM Studio and bridges require explicit route configuration. Generic
-OpenAI compatibility remains separate from the native adapters.
+Bedrock ConverseStream and supervised CLI bridges. Vertex binds the project
+and location in the route. Native LM Studio and bridges require explicit
+route configuration.
+
+The `bedrock_converse` dialect uses the regional Bedrock Runtime endpoint
+and an explicit model ID. The credential reference supplies the access key
+ID. Set `AWS_SECRET_ACCESS_KEY` and, when needed, `AWS_SESSION_TOKEN`.
+[Bedrock generation](docs/roadmap/provider-and-setup-plan.md#bedrock-streaming-contract)
+uses signed requests and checked binary event frames. Catalog discovery is
+unavailable for this route. Local fixtures cover text and client tool calls.
+Live AWS behavior remains unqualified.
 
 Use `"$cli" provider models` to see provider-reported limits, tool support,
 modalities and pricing. `/models` opens the picker; `/model ID` switches
@@ -170,6 +177,12 @@ history, excludes it from future requests and never retries it automatically.
 Earlier completed turns remain available within the same disclosure scope.
 Already executed tools and edits stay in effect.
 
+In the TUI, `Esc` or `Ctrl+C` also cancels a slow model lookup, verification,
+or a running approved command. Headless `Ctrl+C` can stop an approved
+command. Laccolith waits for process cleanup and records the outcome.
+A cancelled command may have changed files. It ends the current agent turn
+without sending a continuation. Unconfirmed cleanup requires inspection.
+
 ## Review actions
 
 Start `"$cli" tui`. On a proposal, press `d` to page through the change,
@@ -206,7 +219,17 @@ needed. Add `--review` to read decisions from stdin: `approve DIGEST`,
 `cancel`. `-p -` instead reserves stdin for the prompt. Review rules do not
 carry into another CLI invocation.
 
+A persistent session requires SQLite WAL, FULL synchronization and foreign
+key enforcement. When storage cannot initialize, the CLI exits with code 6
+and JSON mode reports `storage_unavailable`. Once the competing writer
+releases its lock or storage becomes available, reopen the session.
+
 Use `sessions`, `inspect ID` and `replay ID --json` to examine prior work.
+When a file change is visible but a directory sync fails, the operation
+stays pending. Avoid repeating it. Recovery checks the affected paths and
+syncs their directories before settlement. An interrupted creation can stay
+unresolved even if the contents match, because another writer could have
+created the file.
 `recover ID --confirm --json` reconciles known edits and durable publications.
 Uncertain commands and provider attempts have no inferred result; continuation
 stays blocked until inspection and `resolve ID OP --acknowledge-unknown --json`.
@@ -239,6 +262,12 @@ Changed checkers or undeclared inputs can make a comparison inconclusive.
 ## Repository map
 
 - `lib/` contains the pure run state machine, policy and evidence reducers.
+- `host/` checks capabilities, approvals and the results of filesystem changes.
+- `index/` extracts qualified OCaml declarations and physical line ranges.
+  `outline` reports its producer and compiler version. Unsupported languages
+  and failed parses use a labelled partial fallback.
+- `sys/` contains the Zig and C native boundary.
+- `scripts/validate.sh` runs the development and release checks locally.
 - `bin/` contains the TUI, headless and setup command entry points.
 - `docs/product-vision.md` describes the product, multi-step loop, and UX.
 - `docs/architecture/` describes the OCaml 5 + Zig host, pure state machine,

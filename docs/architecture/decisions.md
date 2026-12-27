@@ -218,8 +218,9 @@ command, capability, journal, and evidence contracts.
 
 **Decision**
 
-Scope `laccolith-sys` (Zig) strictly to low-level OS, terminal, and C-library
-bridging:
+This original platform target is qualified by ADR-027 and ADR-030. The
+current build uses system libraries, a C terminal writer and OCaml row diffs.
+Limit the native layer to low-level OS, terminal and C-library bridging.
 
 1. **Filesystem primitives:** Pinned root directory FDs (`openat` with
    `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`), atomic temp-file + `fsync` +
@@ -576,6 +577,12 @@ A sandboxed arbitrary command produces an observation. The built-in Dune
 profile additionally needs a read-only source mount, separate scratch space
 and a controlled environment. Seatbelt cannot provide that profile here.
 
+An unconfirmed cleanup during qualification, a Dune probe, checker execution
+or staging produces an `Uncertain` verification receipt with
+`cleanup_observed=false`. This takes precedence over cancellation or a failed
+probe. Record the timeout flag independently so replay can distinguish a
+timeout from missing cleanup evidence. Either prevents a successful claim.
+
 ## ADR-023 — Per-operation deadlines and explicit model cancellation
 
 Keep the step index for attempt identity and replay. Remove the eight-step
@@ -587,7 +594,7 @@ Neither project instructions nor tool arguments can change these limits.
 Existing context, request size and authorization checks apply at every step.
 
 Poll for cancellation while waiting for a response, including before the
-first byte. HTTP uses libcurl's progress callback. The supervised provider
+first byte. HTTP uses libcurl's progress callback and a bounded socket poll. The supervised provider
 uses the optional parent-side poll in process ABI v4, which retains the v3
 entry point. Require observed process cleanup before accepting a local stop.
 
@@ -735,3 +742,127 @@ index projections, codemap summaries, retrieval caches, retries, or replay.
 - Add positive, planted-negative, unavailable, stale, overflow, deletion, and
   fresh-rebuild comparison fixtures before treating Phase 7 or Phase 9 as
   accepted.
+
+## ADR-027 — Check the native boundary and preserve uncertain durability
+
+**Decision**
+
+The current build uses ABI v5. Dune translates the C header and Zig compares
+the version, structure sizes, alignment, named field offsets and error values
+at compile time. The C bridge still checks the linked ABI at runtime. Zig owns
+descriptor-relative operations and process supervision. C supplies the OCaml
+bridge, terminal writes and bindings to **system** libcurl
+and SQLite. This qualifies the current scope of ADR-009. Vendoring libraries,
+a Zig cell buffer and additional platform backends remain separate decisions.
+
+Before publishing a SQLite connection, OCaml sets and reads back a 5,000 ms
+busy timeout, FULL synchronization, foreign keys and secure deletion. A file
+database requires WAL. A memory database uses MEMORY and a temporary database
+allows MEMORY or DELETE. An open, configuration or readback failure closes the
+connection. C checks parameter counts, binds and statement completion. The
+store's dedicated writer signals readiness only after schema initialization.
+If it cannot initialize, the CLI reports `storage_unavailable` and exits 6.
+
+Zig distinguishes a failed installation, an applied change and a visible
+change with unconfirmed directory sync. A failed file flush prevents rename
+and removes the temporary file. Ensure every ancestor is synced during a
+creation walk, including a retry after a failed directory flush. After a
+move, confirm both parents. An uncertain outcome invalidates older leases
+and records `durability_uncertain.v1` while retaining the admission and
+private recovery image. This diagnostic grants no authority.
+
+Recovery checks the workspace and session, observes the names and flushes
+the affected directories before recording an installed or undone result.
+Retryable flush failures leave the operation pending. A transaction can
+settle a complete postimage set or compensate a valid installed prefix.
+Recorded rollback intent prevents a later commit. Matching bytes alone never
+establish ownership of an interrupted no-replace creation.
+
+**Checks**
+
+`test/native_abi.sh` tests incompatible versions, equal-size field swaps,
+renumbered errors and the Zig fault paths. The Linux mutation test alone
+wraps `fsync` at link time. It exercises the real host, store and restart
+paths. The SQLite fixture includes a competing writer and an authorizer
+that silently ignores the requested WAL change.
+
+## ADR-028 — Carry tool types and read authority through the host
+
+**Decision**
+
+One declarative registry describes nested task and edit objects, validates
+fields and bounds and returns typed lists. The host translates the JSON tree
+once at the argument boundary. Its dispatch GADT couples read execution to
+an observation and preparation to a fallible proposal. Only the host can
+construct a proposal. Approval remains an explicit user or live grant decision.
+
+A generative OCaml module distinguishes whole snapshots and line slices.
+Only a whole read can supply a whole-file edit lease. A slice covering every
+line is still a slice. The host binds the original session as well as the
+workspace, generation, path and digest. Revocation or successful member
+preflight consumes the shared observation for all aliases. A failed later
+member requires fresh reads on retry.
+
+Reviewed and approved transactions have distinct phantom stages. The review
+challenge binds the ordered file images, scope, generation and a fresh ID.
+The host confirms it inside the approval callback. Both stages and the
+proposal are single-use. Under the workspace lock admission rechecks
+contents, permission bits and the reviewed manifests. The unstaged batch
+runner is confined to the explicit fault-test interface.
+
+The pure core keeps `step` and supplies `checked_step` to live execution and
+replay. Invalid phases, batches, calls and pending effects have explicit
+errors. Typed journal records distinguish malformed data, unsupported versions
+and contradictory ordering. A settled checkpoint retains closed IDs so a
+duplicate in a later suffix cannot reopen a grant. Archived arguments must be
+a valid JSON object. Recovered successful edits require matching stored
+receipts. Replay never executes a command.
+
+## ADR-029 — Scope blocking work to the owning request or session
+
+**Decision**
+
+Keep reducers and durable continuation state in OCaml data. Use Eio switches
+for session jobs, provider requests and supervised commands. Verification
+runs on a separate domain. Metadata requests, provider transports and command
+waits use blocking workers. The session owner alone consumes UI input,
+presents approvals, advances the run and records results in order.
+
+A provider worker delivers ordered events through a bounded queue of 32.
+Backpressure waits on the worker thread. No C callback suspends an Eio fiber.
+The owner polls input during a silent wait and discards late text, tool calls
+and completion after a stop. Observed token accounting and uncertain cleanup
+survive the handoff. Shutdown wakes blocked producers and joins workers before
+releasing the terminal and session. The native curl loop polls at most 50 ms
+between cancellation checks during socket waits.
+
+ADR-023 governs model cancellation. A local command cancellation records
+`process_cancelled.v1` with the exit and cleanup observations. A confirmed
+stop ends the current model turn without a continuation. Live dispatch and
+recovery share one checked settlement and stop batch, including after a crash
+between the native observation and the outer settlement. Prior side effects
+can remain. Unconfirmed cleanup stays pending under the process protocol.
+A cancelled catalog lookup can be retried without sending a completion.
+
+## ADR-030 — Pair wire dialects and version derived observations
+
+**Decision**
+
+Select a first-class provider adapter for each configured dialect. It owns
+URL construction, body encoding, headers and the matching stream decoder.
+Bedrock uses the signed ConverseStream operation and Amazon EventStream.
+Check frame lengths, both CRCs, headers, block indexes, stop reason and final
+metadata before accepting a result. A malformed or truncated reply cannot
+authorize a tool. SSE uses immutable fragments and joins once per line.
+
+OCaml implements both layout and row comparison. The TUI emits changed rows
+only when each row fits and closes its styles and links. Resize, an unsupported
+frame or a failed write invalidates the cache. Querying dimensions is separate
+from PTY capability discovery. Preview coalescing retains the undisclosed word
+and redacts the complete visible prefix.
+
+For `.ml` and `.mli`, the outline producer uses the linked compiler's Parsetree.
+It records its own version, compiler version, physical line ranges and source
+digest. A parse failure or unsupported language selects a labelled partial
+heuristic. These are syntax observations. Type resolution, indexing whole
+repositories and the durable generations of ADR-026 remain separate work.

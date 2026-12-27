@@ -249,7 +249,7 @@ let test_laccolith_sys () =
              ~timeout_ms:75 ~max_output_bytes:1024 with
      | Ok out -> out.timed_out && out.cleanup_observed
      | Error _ -> false);
-  check "zig sys abi version = 4" (Laccolith_sys.abi_version () = 4);
+  check "zig sys abi version = 5" (Laccolith_sys.abi_version () = 5);
   let poll_child should_cancel =
     Laccolith_sys.Proc.run_cancellable ~cwd:"/tmp" ~should_cancel
       ~argv:[|"/bin/sh"; "-c"; "exec 1>&- 2>&-; exec sleep 2"|]
@@ -1192,7 +1192,8 @@ let test_index_tools_and_tui_polish () =
       ~content:"module Inner = struct\nend\ntype item = int\nlet find_needle x = x + 1\n"
   in
   check "index outline extracts OCaml module, type, let"
-    (out_ml.producer = "laccolith-baseline-outline-v1"
+    (out_ml.producer = "laccolith-ocaml-parsetree-v1"
+    && out_ml.status = Laccolith_index.Parsed
     && List.length out_ml.symbols = 3);
 
   let out_zig =
@@ -1305,6 +1306,12 @@ let test_index_tools_and_tui_polish () =
   check "tool_dispatch read_file ok"
     (r_out.ok && has_sub r_out.output_for_model "find_needle");
 
+  let orphan_plan = Tool_dispatch.dispatch Execute_read ctx ~name:"update_plan"
+      ~arguments_json:{|{"revision":"0","tasks":[{"id":"new","title":"Start","status":"pending"}]}|} in
+  check "plan updates need a session owner" (not orphan_plan.ok);
+  check "read-only tools cannot be prepared as mutation proposals"
+    (Result.is_error (Tool_dispatch.dispatch (Prepare Agent_timeouts.defaults) ctx
+       ~name:"read_file" ~arguments_json:{|{"path":"example.txt"}|}));
   let denied = Tool_dispatch.execute_read ctx ~name:"delete_file"
       ~arguments_json:{|{"path":"src/core.ml"}|} in
   check "dispatch refuses unapproved writes without changing the target"
@@ -2085,7 +2092,7 @@ let test_phase6_byok_and_transactions () =
   let la = mint_lease "a.ml" in
   let lb = mint_lease "b.ml" in
   let tx_ok =
-    edit_files_transaction ctx
+    For_testing.edit_files_transaction ~on_boundary:ignore ctx
       [
         {
           lease = la;
@@ -2114,7 +2121,7 @@ let test_phase6_byok_and_transactions () =
   (* Planted negative: 2nd file has stale lease -> 1st file must remain untouched *)
   let la2 = mint_lease "a.ml" in
   let tx_preflight =
-    edit_files_transaction ctx
+    For_testing.edit_files_transaction ~on_boundary:ignore ctx
       [
         {
           lease = la2;
@@ -2138,18 +2145,19 @@ let test_phase6_byok_and_transactions () =
        = Ok "let a = 2\n");
 
   (* Planted negative: duplicate target path rejected *)
+  let duplicate = mint_lease "a.ml" in
   check "tx duplicate target path rejected"
     (match
-       edit_files_transaction ctx
+       For_testing.edit_files_transaction ~on_boundary:ignore ctx
          [
            {
-             lease = la2;
+             lease = duplicate;
              patch =
                Search_replace
                  { old_text = "a = 2"; new_text = "a = 3"; expected_occurrences = 1 };
            };
            {
-             lease = la2;
+             lease = duplicate;
              patch =
                Search_replace
                  { old_text = "a = 2"; new_text = "a = 4"; expected_occurrences = 1 };

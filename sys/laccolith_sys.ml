@@ -8,6 +8,7 @@ type sys_error =
   | Io_error
   | Out_of_memory
   | Unavailable
+  | Durability_uncertain
 
 type capabilities = {
   abi_version : int;
@@ -60,6 +61,7 @@ let decode_err = function
   | 7 -> Io_error
   | 8 -> Out_of_memory
   | 9 -> Unavailable
+  | 10 -> Durability_uncertain
   | _ -> Io_error
 
 let error_to_string = function
@@ -72,6 +74,7 @@ let error_to_string = function
   | Io_error -> "io_error"
   | Out_of_memory -> "out_of_memory"
   | Unavailable -> "unavailable"
+  | Durability_uncertain -> "change visible, directory sync unconfirmed"
 
 let abi_version () = raw_abi_version ()
 
@@ -96,8 +99,10 @@ let capabilities () =
   }
 
 let open_workspace root =
-  let rc, dirfd = raw_open_workspace root in
-  if rc = 0 then Ok dirfd else Error (decode_err rc)
+  if String.contains root '\000' then Error Invalid_path
+  else
+    let rc, dirfd = raw_open_workspace root in
+    if rc = 0 then Ok dirfd else Error (decode_err rc)
 
 let close_workspace dirfd =
   let rc = raw_close_workspace dirfd in
@@ -111,6 +116,13 @@ let read_file_with_mode_nofollow dirfd ~rel_path ~max_bytes =
 
 let read_file_nofollow dirfd ~rel_path ~max_bytes =
   Result.map fst (read_file_with_mode_nofollow dirfd ~rel_path ~max_bytes)
+
+external raw_sync_parent : workspace_handle -> string -> int = "caml_laccolith_sys_sync_parent"
+let sync_parent dirfd ~rel_path =
+  if String.contains rel_path '\000' then Error Invalid_path
+  else match raw_sync_parent dirfd rel_path with
+    | 0 -> Ok ()
+    | code -> Error (decode_err code)
 
 let move_nofollow dirfd ~src_rel ~dst_rel =
   if String.contains src_rel '\000' || String.contains dst_rel '\000' then Error Invalid_path
@@ -138,17 +150,18 @@ let with_install_lock dirfd ~unavailable f =
 let with_workspace_lock dirfd ~unavailable f =
   with_install_lock dirfd ~unavailable (fun _ -> f ())
 
+let mutate_path rel_path run =
+  if String.contains rel_path '\000' then Error Invalid_path
+  else match run () with 0 -> Ok () | rc -> Error (decode_err rc)
+
 let unlink_nofollow dirfd ~rel_path =
-  let rc = raw_unlink dirfd rel_path in
-  if rc = 0 then Ok () else Error (decode_err rc)
+  mutate_path rel_path (fun () -> raw_unlink dirfd rel_path)
 
 let write_atomic_nofollow dirfd ~rel_path ~data =
-  let rc = raw_write_atomic_nofollow dirfd rel_path data in
-  if rc = 0 then Ok () else Error (decode_err rc)
+  mutate_path rel_path (fun () -> raw_write_atomic_nofollow dirfd rel_path data)
 
 let create_atomic_nofollow dirfd ~rel_path ~data =
-  let rc = raw_create_atomic_nofollow dirfd rel_path data in
-  if rc = 0 then Ok () else Error (decode_err rc)
+  mutate_path rel_path (fun () -> raw_create_atomic_nofollow dirfd rel_path data)
 
 module Proc = struct
   type outcome = {
@@ -186,7 +199,7 @@ module Proc = struct
     "CI=1"; "NO_COLOR=1"; "GIT_PAGER=cat"; "GIT_TERMINAL_PROMPT=0"; "TERM=dumb" |]
 
   let run_mode lock_fd pty should_cancel ~cwd ~argv ~timeout_ms ~max_output_bytes =
-    if Array.length argv = 0 || max_output_bytes < 0 || timeout_ms <= 0
+    if Array.length argv = 0 || max_output_bytes < 0 || timeout_ms <= 0 || timeout_ms > 0x7fffffff
        || String.contains cwd '\000' || Array.exists (fun s -> String.contains s '\000') argv
     then Error Invalid_path
     else
@@ -201,6 +214,7 @@ module Proc = struct
       else Error (decode_err rc)
 
   let run_cancellable ~should_cancel = run_mode (-1) false (Some should_cancel)
+  let run_pty_cancellable ~should_cancel = run_mode (-1) true (Some should_cancel)
   let run_uninterrupted fd pty ~cwd ~argv ~timeout_ms ~max_output_bytes =
     Result.map fst (run_mode fd pty None ~cwd ~argv ~timeout_ms ~max_output_bytes)
   let run = run_uninterrupted (-1) false
@@ -214,7 +228,7 @@ end
 module Sqlite = struct
   type db
 
-  external open_db : string -> db = "caml_laccolith_sqlite_open"
+  external raw_open : string -> db = "caml_laccolith_sqlite_open"
   external close_db : db -> unit = "caml_laccolith_sqlite_close"
 
   external raw_exec :
@@ -224,8 +238,40 @@ module Sqlite = struct
     db -> string -> string array -> string array list
     = "caml_laccolith_sqlite_query"
 
-  let exec db ~sql ~params = raw_exec db sql params
-  let query db ~sql ~params = List.rev (raw_query db sql params)
+  let statement sql =
+    if String.contains sql '\000' then invalid_arg "invalid SQLite statement";
+    sql
+
+  let exec db ~sql ~params = raw_exec db (statement sql) params
+  let query db ~sql ~params = List.rev (raw_query db (statement sql) params)
+
+  (* Check the effective connection state before handing the database to
+     the writer. SQLite may accept a PRAGMA but keep the previous mode. *)
+  let configure db path =
+    let set setting = exec db ~sql:("PRAGMA " ^ setting) ~params:[||] in
+    let require name allowed =
+      match query db ~sql:("PRAGMA " ^ name) ~params:[||] with
+      | [[|actual|]] when List.mem (String.lowercase_ascii actual) allowed -> ()
+      | _ -> failwith ("SQLite setting unavailable: " ^ name) in
+    set "busy_timeout=5000";
+    require "busy_timeout" ["5000"];
+    (match path with
+     | ":memory:" -> require "journal_mode" ["memory"]
+     | "" -> require "journal_mode" ["delete"; "memory"]
+     | _ -> set "journal_mode=WAL"; require "journal_mode" ["wal"]);
+    set "synchronous=FULL";
+    require "synchronous" ["2"];
+    set "foreign_keys=ON";
+    require "foreign_keys" ["1"];
+    set "secure_delete=ON";
+    require "secure_delete" ["1"]
+
+  let open_db path =
+    if String.contains path '\000' then invalid_arg "invalid SQLite path";
+    let db = raw_open path in
+    match configure db path with
+    | () -> db
+    | exception exn -> close_db db; raise exn
 end
 
 module Http = struct
@@ -244,7 +290,7 @@ module Http = struct
   }
 
   external raw_get :
-    string -> string array -> int -> int * int * string * string
+    string -> string array -> int -> (unit -> bool) -> int * int * string * string * bool
     = "caml_laccolith_http_get"
 
   external raw_post_stream :
@@ -255,13 +301,22 @@ module Http = struct
     ((string -> bool) * (unit -> bool)) ->
     int * int * bool * string = "caml_laccolith_http_post_stream"
 
-  let get ~url ~headers ~timeout_ms =
-    let http_status, curl_code, body, error_message =
-      raw_get url headers timeout_ms
+  let check_lines url headers =
+    let invalid line = String.exists (function '\000' | '\r' | '\n' -> true | _ -> false) line in
+    if invalid url || Array.exists invalid headers then invalid_arg "invalid HTTP URL or header"
+
+  let get_cancellable ~should_cancel ~url ~headers ~timeout_ms =
+    check_lines url headers;
+    let http_status, curl_code, body, error_message, cancelled =
+      raw_get url headers timeout_ms should_cancel
     in
-    { http_status; curl_code; body; error_message }
+    { http_status; curl_code; body; error_message }, cancelled
+
+  let get ~url ~headers ~timeout_ms =
+    fst (get_cancellable ~should_cancel:(fun () -> false) ~url ~headers ~timeout_ms)
 
   let post_stream_cancellable ~should_cancel ~url ~headers ~body ~timeout_ms ~on_chunk =
+    check_lines url headers;
     let http_status, curl_code, cancelled, error_message =
       raw_post_stream url headers body timeout_ms (on_chunk, should_cancel)
     in
@@ -271,10 +326,11 @@ module Http = struct
 end
 
 module Term = struct
+  external size : unit -> int * int = "caml_laccolith_sys_term_size"
   external raw_enter_raw : unit -> int = "caml_laccolith_term_enter_raw"
   external raw_leave_raw : unit -> int = "caml_laccolith_term_leave_raw"
   external raw_write_sync : string -> int = "caml_laccolith_term_write_sync"
-  external raw_read_input : int -> string = "caml_laccolith_term_read_input"
+  external raw_read_input : int -> int * string = "caml_laccolith_term_read_input"
 
   let enter_raw () =
     let rc = raw_enter_raw () in
@@ -288,7 +344,11 @@ module Term = struct
     let rc = raw_write_sync data in
     if rc = 0 then Ok () else Error (decode_err rc)
 
-  let read_input ~timeout_ms = raw_read_input timeout_ms
+  let read_input ~timeout_ms =
+    if timeout_ms < 0 || timeout_ms > 0x7fffffff then Error Invalid_path else
+    match raw_read_input timeout_ms with
+    | 0, bytes -> Ok bytes
+    | code, _ -> Error (decode_err code)
 end
 
 type entry_kind = Other | Directory | Regular | Executable

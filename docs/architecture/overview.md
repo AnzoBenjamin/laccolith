@@ -4,11 +4,12 @@
 
 The diagram and library inventory describe the target architecture. See the
 [implementation audit](../roadmap/implementation-audit.md) for tested scope.
-The current native build links system curl and SQLite through C bindings.
-`bin/engine.ml` drives synchronous host effects for both clients; SQLite work
-runs on a dedicated Eio domain per open store. The TUI renders text frames,
-not a Zig cell buffer. Neither a managed keychain nor vendored tree-sitter is
-part of this build.
+The current build uses system libcurl and SQLite through C bindings.
+The shared engine orders effects. Eio owns verification domains, blocking
+provider and command workers and a dedicated writer per open store. OCaml
+computes terminal layouts and row changes. C writes synchronized frames.
+Zig supplies the size-only query, filesystem primitives and process supervision.
+See ADR-027 through ADR-030 for the implemented boundaries.
 
 ```text
                          ┌──────────────────────────┐
@@ -33,8 +34,8 @@ part of this build.
                   provider   fs/proc  index   SQLite domain
                       │        │                 (WAL writer)
                    ┌──▼────────▼─────────────────▼─────┐
-                   │   laccolith-sys (Zig static lib)  │
-                   │  openat/PTY/sandbox/VT/curl/sqlite│
+                   │   laccolith-sys (C and Zig)       │
+                   │  openat/PTY/process/VT/curl/sqlite│
                    └───────────────────────────────────┘
 ```
 
@@ -49,12 +50,11 @@ executable**.
   structured edit/patch resolution, shell-permission AST rules, result
   classifications, and the **pure canonical evidence reducer**. Small internal
   GADTs may couple helper requests to results and are erased before persistence.
-- `laccolith-sys` (Zig, `liblaccolith_sys.a`): narrow C-ABI boundary for
-  race-safe filesystem ops (`openat`/`O_NOFOLLOW`/atomic rename), PTY and
-  process-group/Job-Object supervision, OS sandboxes (Landlock/Seatbelt), OS
-  keychain access, raw-mode VT/ConPTY terminal I/O and cell-buffer rendering,
-  and `zig cc`-vendored `sqlite3`, `libcurl`, and `tree-sitter`. Contains zero
-  policy, agent, or evidence logic.
+- `laccolith-sys` uses ABI v5 for pinned workspace handles,
+  descriptor-relative I/O, atomic installation, directory synchronization,
+  process groups, PTYs and terminal dimensions. C bridges the OCaml runtime,
+  raw terminal I/O, system SQLite and libcurl. Policy and evidence stay in
+  OCaml. The current build has no managed keychain or bundled tree-sitter.
 - `laccolith-host` (OCaml + Eio): workspace identity, trust separation, policy
   enforcement, capability leases, mutation transactions, typed process and
   publication journals, network admission, and the Eio command interpreter.
@@ -63,21 +63,20 @@ executable**.
   governed-memory namespaces, content-addressed artifact store (CAS),
   projections, retention, and recovery running on a **dedicated single-writer
   Eio domain** so blocking C SQLite I/O never stalls the main fiber scheduler.
-- `laccolith-provider` (OCaml): route registry, per-dialect encoders and
-  Angstrom SSE decoders, OAuth/credential references, prompt-cache accounting,
-  token counting, retries, and capability catalogs over `laccolith-sys`
-  (`libcurl`).
-- `laccolith-index` (OCaml): repository snapshots, `.gitignore`-aware
-  discovery, file metadata, structural parsing (`tree-sitter` via
-  `laccolith-sys`), symbol/import/call/dependency facts, immutable generations,
-  producer receipts, codemap projections, retrieval, and freshness reporting.
+- `laccolith-provider` selects a first-class OCaml adapter per dialect.
+  It binds URLs, headers, body encoding and the corresponding SSE, EventStream
+  or supervised CLI decoder. It retains prompt-cache and usage observations.
+- `laccolith-index` provides bounded discovery, text search and structural
+  outlines. OCaml implementations and interfaces use `compiler-libs` and
+  Parsetree. Other languages and failed parses use a labelled heuristic.
+  The generation and graph services below remain targets.
 - `laccolith-verify` (OCaml): candidate staging, toolchain adapters,
   baseline/candidate comparisons, bounded investigations, and witness replay.
   Consumes the pure evidence reducer from `laccolith-core`.
 - `laccolith-agents` (OCaml): pure multi-step agent state machine, built-in
   roles, prefix-stable context compiler, compaction, and user agent loading.
 - `laccolith-tui` (OCaml): pure terminal layout, diff/evidence/timeline views,
-  and input state machine rendering through `laccolith-sys` VT cell buffers.
+  input parsing and row comparison with a full-frame fallback.
 - `bin/laccolith` (OCaml): the only user-facing executable (TUI + headless JSON
   + setup/doctor/session subcommands). Focused provider, session, verification,
   headless, live TUI and worktree modules share this entry point and engine.
@@ -146,8 +145,9 @@ Runs follow an explicit hierarchy:
 
 `Session -> Turn (user request to terminal response) -> Step (one model call + 0..N tool calls) -> Command / Attempt`
 
-The pure run core is an explicit state machine:
-`step : run_state -> event -> run_state * command list`
+The pure run core exposes `step : run_state -> event -> run_state * command list`.
+Live execution and replay use `checked_step` to report transition errors.
+Each session caches only settled checkpoints with completed operation IDs.
 
 The host admits each emitted command through policy, executes it with Eio (and
 `laccolith-sys` where OS/network/storage I/O is needed), and feeds back a
@@ -197,7 +197,7 @@ The current host provides bounded whole-file `read_file`, `outline`,
 `create_file`,
 `delete_file`, `move_file` and supervised `run_command` with pipe or PTY capture.
 Read dispatch has no write or process branch. Approved calls use a single-use
-proposal that closes over the reviewed arguments and basis. Scoped reads,
+proposal that closes over the reviewed arguments and basis. Model-facing scoped reads,
 regex search, interactive child input, `ask_user` and `web_fetch` are targets.
 
 When a model emits a parallel tool batch with mixed risk classes (e.g., reads +
@@ -208,9 +208,17 @@ every `tool_call_id` receives a paired response required by provider APIs.
 ## Capability boundary and shell permission parsing
 
 The host instantiates a generative capability module and hides its minting
-functions. Read capabilities bind workspace, path, scope, digest and generation.
-Edit leases also bind the session and revocation state. The proposal enforces
-expiry and single consumption; the mutation broker rechecks the basis.
+functions. Read capabilities bind the workspace, session, path, scope, digest
+and generation. Only a whole-file capability can supply an edit lease.
+The host-only `read_lines` API returns a scoped capability even for a range
+covering the entire file. It bounds the full snapshot and hashes the returned
+lines, preserving their original line endings. Model tools still read whole files.
+
+Lease issuance and use both check ownership and generation. The mutation
+broker rechecks the file digest and consumes the observation when that file
+passes preflight, even if a later transaction member fails. Revocation and
+consumption affect every lease derived from the same read. A retry requires
+a fresh read. Proposals separately enforce expiry and single use.
 
 `Always` reuses a live decision, not a lease. Only an eligible exact command
 vector, mode and executable identity or a same-path edit on the previous
@@ -226,11 +234,16 @@ produce an exact `(preimage_digest, postimage_bytes)` pair before approval and
 write-fence checks.
 
 For `edit_files_transaction`, one approval covers the ordered basis and result
-manifests. The host rechecks every file and its mode before admission. See
+manifests. Only an approved transaction can reach the public apply function.
+The host rechecks every file and its mode before admission. See
 [ADR-021](decisions.md#adr-021--bind-transaction-review-to-ordered-file-images)
 for the encoding and journal fields.
 
-The host exposes three modes through the same admission and receipt contract:
+An installed change whose parent sync failed stays pending with its private
+recovery image. Recovery confirms directory sync and observed state before
+settling. Matching bytes cannot prove ownership of an interrupted creation.
+
+The host exposes three modes through the same admission and receipt contract.
 
 - **Direct guarded edit** (default): applies an approved exact postimage via
   `laccolith-sys` (`openat` + `O_NOFOLLOW` from pinned root dirfd, cooperative

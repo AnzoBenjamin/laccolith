@@ -1,5 +1,7 @@
 open Laccolith_core.Types
 
+exception Initialization_error of string
+
 type t
 
 type journal_entry = {
@@ -29,6 +31,9 @@ type session_summary = {
 val redact_secrets : string -> string
 
 val with_runtime : _ Eio.Domain_manager.t -> (unit -> 'a) -> 'a
+
+(** Return only after configuration readback and schema initialization.
+    Raises [Initialization_error] if a usable database cannot be established. *)
 val open_store : db_path:string -> t
 val close_store : t -> unit
 

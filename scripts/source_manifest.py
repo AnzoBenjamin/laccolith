@@ -163,7 +163,7 @@ def manifest(root_argument: str, revision: str | None) -> dict[str, Any]:
     }
 
 
-def _load_json(path: str) -> dict[str, Any]:
+def load_manifest(path: str) -> dict[str, Any]:
     try:
         with open(path, "r", encoding="utf-8") as source:
             value = json.load(source)
@@ -180,8 +180,8 @@ def _load_json(path: str) -> dict[str, Any]:
 
 
 def compare(before_path: str, after_path: str) -> int:
-    before = _load_json(before_path)
-    after = _load_json(after_path)
+    before = load_manifest(before_path)
+    after = load_manifest(after_path)
     unchanged = before == after
     result = {
         "result": "source_tree_unchanged" if unchanged else "source_tree_changed",

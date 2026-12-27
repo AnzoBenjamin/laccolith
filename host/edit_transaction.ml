@@ -76,100 +76,181 @@ let decode_intent fields =
   let* mode = Json.int fields "mode" in
   if mode < 0 || mode > 0o777 then None else Some { index; path; pre; post; mode }
 
-(* Unknown transaction records stay pending. No free-text record can
-   settle a transaction or grant file authority. *)
+(* Decode each row once. The lifecycle below never infers a missing intent,
+   operation link or terminal event from a receipt ID or a free-text row. *)
 module Transactions = Map.Make(String)
+module Paths = Set.Make(String)
 
-let outstanding entries =
-  List.fold_left (fun acc (e : Store.journal_entry) ->
-    if not (String.starts_with ~prefix:"tx_" e.kind) then acc
-    else
-      let id = match e.kind with
-        | "tx_intent.v1" | "tx_preflight_ok.v1" | "tx_rollback_started.v1"
-        | "tx_recovery_conflict.v1" | "tx_committed.v1" | "tx_not_applied.v1"
-        | "tx_recovered_rollback.v1" | "tx_rolled_back.v1" ->
-            Json.string (Json.parse e.payload) "transaction_id"
-        | _ -> None in
-      match id with
-      | None | Some "" -> Transactions.add (Printf.sprintf "unknown-tx-%d" e.seq) [e] acc
-      | Some id ->
-          match e.kind with
-          | "tx_committed.v1" | "tx_not_applied.v1" | "tx_recovered_rollback.v1"
-          | "tx_rolled_back.v1" -> Transactions.remove id acc
-          | _ -> Transactions.update id (fun prior -> Some (e :: Option.value ~default:[] prior)) acc)
-    Transactions.empty entries
+type owner = {workspace : Content_digest.t; session : Content_digest.t}
+type row = {seq : int; owner : owner; operation : string option; event : event}
+type phase = Ready | Reversing of int | Installed | Unapplied | Blocked
+type transaction = {first : row; items : intent list; phase : phase}
 
-let transaction_effect_outcome entries operation_id =
-  let ids = List.filter_map (fun (e : Store.journal_entry) ->
-    if e.kind <> "tx_intent.v1" then None else
-    let fields = Json.parse e.payload in
-    if Json.string fields "operation_id" = Some operation_id then Json.string fields "transaction_id"
-    else None) entries |> List.sort_uniq String.compare in
-  let unscoped_intent = List.exists (fun (e : Store.journal_entry) ->
-    e.kind="tx_intent.v1" && Json.string (Json.parse e.payload) "operation_id" = None) entries in
-  match ids with
-  | [] when not unscoped_intent -> Some false
-  | [txid] ->
-      let terminal = List.filter_map (fun (e : Store.journal_entry) ->
-        let fields = Json.parse e.payload in
-        if Json.string fields "transaction_id" <> Some txid then None else
-        match e.kind with
-        | "tx_committed.v1" -> Some `Committed
-        | "tx_not_applied.v1" | "tx_rolled_back.v1" | "tx_recovered_rollback.v1" -> Some `Not_applied
-        | "tx_recovery_conflict.v1" -> Some `Conflict
-        | _ -> None) entries in
-      (match terminal with
-       | [`Committed] -> Some true
-       | [`Not_applied] -> Some false
-       | _ -> None)
-  | _ -> None
-
-let pending entries = Transactions.bindings (outstanding entries) |> List.map fst
-
-(* Accept exactly the order, contiguous indexes, unique targets, scope and
-   non-empty count written by run. Never infer missing intents or replay a
-   fork's inherited admissions. A recorded conflict requires inspection. *)
-let decode_pending ctx entries =
+let identifier id = String.trim id <> "" && not (String.contains id '\000')
+let decode_row (e:Store.journal_entry) fields =
   let ( let* ) = Option.bind in
-  let seen = Hashtbl.create 8 in
-  let rec loop acc n = function
-    | [] -> None
-    | (e : Store.journal_entry) :: rest ->
-        let fields = Json.parse e.payload in
-        if not (Json.scoped ctx fields) then None
-        else match e.kind with
-        | "tx_intent.v1" ->
-            let* item = decode_intent fields in
-            if item.index <> n || Hashtbl.mem seen item.path then None
-            else (Hashtbl.add seen item.path (); loop (item :: acc) (n + 1) rest)
-        | "tx_preflight_ok.v1" when n > 0 && Json.int fields "file_count" = Some n ->
-            (match rest with
-             | [] -> Some (List.rev acc, None)
-             | [r] when r.kind = "tx_rollback_started.v1" ->
-                 let fields = Json.parse r.payload in
-                 let* applied = Json.int fields "applied" in
-                 if applied < 0 || applied > n || not (Json.scoped ctx fields) then None
-                 else Some (List.rev acc, Some applied)
-             | _ -> None)
-        | _ -> None in
-  loop [] 0 (List.rev entries)
+  let* workspace = Json.digest fields "workspace_scope" in
+  let* session = Json.digest fields "session_scope" in
+  let* operation = match List.assoc_opt "operation_id" fields with
+    | None -> Some None
+    | Some (`String id) when identifier id -> Some (Some id)
+    | _ -> None in
+  let keys = List.map fst fields in
+  let exact extra =
+    let required = "transaction_id" :: "workspace_scope" :: "session_scope" :: extra in
+    let required = if Option.is_some operation then "operation_id" :: required else required in
+    List.sort String.compare keys = List.sort String.compare required in
+  let counted key make =
+    if not (exact [key]) then None else Option.map make (Json.int fields key) in
+  let* event = match e.kind with
+    | "tx_intent.v1" when exact ["index";"path";"mode";"preimage";"postimage"] ->
+        Option.map (fun item -> Intent item) (decode_intent fields)
+    | "tx_preflight_ok.v1" ->
+        let* n = Json.int fields "file_count" in
+        if exact ["file_count"] then Some (Prepared (n,None))
+        else if exact ["file_count";"approval_digest";"basis_manifest";"result_manifest"] then
+          let* approval = Json.digest fields "approval_digest" in
+          let* basis = Json.digest fields "basis_manifest" in
+          let* result = Json.digest fields "result_manifest" in
+          Some (Prepared (n,Some (Content_digest.to_hex approval,{basis;result})))
+        else None
+    | "tx_rollback_started.v1" -> counted "applied" (fun n -> Rolling_back n)
+    | "tx_committed.v1" -> counted "file_count" (fun n -> Committed n)
+    | "tx_not_applied.v1" when exact [] -> Some Not_applied
+    | "tx_rolled_back.v1" -> counted "file_count" (fun n -> Rolled_back n)
+    | "tx_recovered_rollback.v1" -> counted "file_count" (fun n -> Recovered_rollback n)
+    | "tx_recovery_conflict.v1" when exact ["paths"] ->
+        (match List.assoc_opt "paths" fields with
+         | Some (`List paths) ->
+             let names = List.filter_map (function `String p -> Some p | _ -> None) paths in
+             if names<>[] && List.length names=List.length paths then Some (Conflict names) else None
+         | _ -> None)
+    | _ -> None in
+  Some {seq=e.seq; owner={workspace;session}; operation;event}
+
+(* v1 records the operation on intents and preflight. Subsequent rows
+   normally omit it. Any repeated link must agree with that admission. *)
+let lifecycle first rows =
+  let terminal count = function
+    | [] -> Some Ready
+    | [Committed n] when n=count -> Some Installed
+    | [Not_applied] -> Some Unapplied
+    | [Conflict _] -> Some Blocked
+    | Rolling_back n :: tail when n>=0 && n<=count ->
+        (match tail with
+         | [] -> Some (Reversing n)
+         | [Rolled_back k] | [Recovered_rollback k] when k=n -> Some Unapplied
+         | [Conflict _] -> Some Blocked
+         | _ -> None)
+    | _ -> None in
+  let linked (r:row) =
+    r.owner=first.owner && match r.event with
+    | Intent _ | Prepared _ -> r.operation=first.operation
+    | _ -> r.operation=None || r.operation=first.operation in
+  let rec collect n seen acc = function
+    | Intent i :: rest when i.index=n && not (Paths.mem (Rel_path.to_string i.path) seen) ->
+        collect (n+1) (Paths.add (Rel_path.to_string i.path) seen) (i::acc) rest
+    | Prepared (count,approval) :: rest when n>0 && count=n ->
+        let items = List.rev acc in
+        if Option.fold ~none:false ~some:(fun (_,images) -> images <> manifest items) approval
+        then None
+        else Option.map (fun phase -> {first;items;phase}) (terminal count rest)
+    | _ -> None in
+  if List.for_all linked rows then collect 0 Paths.empty [] (List.map (fun r -> r.event) rows)
+  else None
+
+(* [None] is an invalid or unsupported transaction, retained as pending.
+   A second transaction claiming the same model operation invalidates both. *)
+type checkpoint = { ids : Paths.t; operations : string Transactions.t }
+let empty_checkpoint = {ids=Paths.empty; operations=Transactions.empty}
+
+let project_from checkpoint entries =
+  let add groups (e:Store.journal_entry) =
+    if not (String.starts_with ~prefix:"tx_" e.kind) then groups else
+    let fields = Json.parse e.payload in
+    let id, row = match Json.string fields "transaction_id" with
+      | Some id when identifier id -> id,decode_row e fields
+      | _ -> Printf.sprintf "unknown-tx-%d" e.seq,None in
+    Transactions.update id (fun prior ->
+      Some (match row,prior with
+        | Some r,None -> Some [r]
+        | Some r,Some (Some rows) -> Some (r::rows)
+        | _ -> None)) groups in
+  let groups = List.fold_left add Transactions.empty entries in
+  let operations = ref checkpoint.operations and ids = ref checkpoint.ids in
+  let duplicates = ref Paths.empty in
+  let transactions = Transactions.mapi (fun id group ->
+    if Paths.mem id checkpoint.ids then None
+    else (
+      ids := Paths.add id !ids;
+      match Option.map List.rev group with
+      | None | Some [] -> None
+      | Some (first::_ as rows) ->
+          Option.iter (fun op -> match Transactions.find_opt op !operations with
+            | None -> operations := Transactions.add op id !operations
+            | Some other -> duplicates := Paths.add id (Paths.add other !duplicates)) first.operation;
+          lifecycle first rows)) groups in
+  let projected = Paths.fold (fun id -> Transactions.add id None) !duplicates transactions in
+  {ids= !ids; operations= !operations}, projected
+
+let project rows = snd (project_from empty_checkpoint rows)
+
+let extend checkpoint rows =
+  let checkpoint,transactions = project_from checkpoint rows in
+  let pending = Transactions.bindings transactions |> List.filter_map (function
+    | _,Some {phase=Installed | Unapplied;_} -> None
+    | id,_ -> Some id) in
+  checkpoint,pending
+
+let pending rows = snd (extend empty_checkpoint rows)
+
+let owned ~workspace ~session_id tx =
+  Content_digest.equal tx.first.owner.workspace (Content_digest.of_string workspace) &&
+  Content_digest.equal tx.first.owner.session (Content_digest.of_string session_id)
 
 let receipt_id id i = Printf.sprintf "%s-edit-%d" id i.index
 
-(* Transactions have no direct edit_settled event. Bind undo to the exact
-   typed intent instead of treating a receipt ID prefix as authorization. *)
-let undo_mode ctx entries (r : Store.edit_receipt) =
-  let ( let* ) = Option.bind in
-  List.find_map (fun (entry : Store.journal_entry) ->
-    match entry.kind with
-    | "tx_intent.v1" ->
-        let fields = Json.parse entry.payload in
-        let* id = Json.string fields "transaction_id" in
-        let* i = decode_intent fields in
-        if Json.scoped ctx fields && r.id = receipt_id id i && r.rel_path = Rel_path.to_string i.path
-           && Content_digest.equal i.pre r.preimage_digest && Content_digest.equal i.post r.postimage_digest
-        then Some i.mode else None
-    | _ -> None) entries
+let matches_receipt ~session_id id i (r:Store.edit_receipt) =
+  r.session_id=session_id && r.id=receipt_id id i && r.rel_path=Rel_path.to_string i.path &&
+  Content_digest.equal i.pre r.preimage_digest && Content_digest.equal i.post r.postimage_digest
+
+let transaction_receipts id receipts =
+  List.filter (fun (r:Store.edit_receipt) ->
+    String.starts_with ~prefix:(id ^ "-edit-") r.id) receipts
+
+let complete ~session_id id items receipts =
+  List.length items=List.length receipts &&
+  List.for_all (fun i -> List.exists (matches_receipt ~session_id id i) receipts) items
+
+let transaction_effect_outcome ~workspace ~session_id ~receipts ~after_seq entries operation_id =
+  let transactions = project entries in
+  if Transactions.exists (fun _ tx -> Option.is_none tx) transactions then None else
+  let candidates = Transactions.bindings transactions |> List.filter_map (function
+    | id,Some tx when tx.first.operation=Some operation_id || tx.first.seq>after_seq -> Some (id,tx)
+    | _ -> None) in
+  match candidates with
+  | [] -> Some false (* interrupted before the atomic intent/preflight batch *)
+  | [id,tx] when tx.first.operation=Some operation_id && tx.first.seq>after_seq &&
+                 owned ~workspace ~session_id tx ->
+      let receipts = transaction_receipts id receipts in
+      (match tx.phase with
+       | Installed when complete ~session_id id tx.items receipts -> Some true
+       | Unapplied when receipts=[] -> Some false
+       | _ -> None)
+  | _ -> None
+
+(* A receipt alone cannot authorize an undo. Require the scoped commit,
+   all ordered member receipts and the exact target and images. *)
+let undo_mode ctx entries (r:Store.edit_receipt) =
+  let session_id = ctx.session_id and workspace = Id.to_string ctx.workspace_id in
+  Transactions.bindings (project entries) |> List.find_map (function
+    | id,Some ({phase=Installed;_} as tx) when owned ~workspace ~session_id tx ->
+        (match List.find_opt (fun i -> matches_receipt ~session_id id i r) tx.items with
+         | None -> None
+         | Some i ->
+             let receipts = Store.list_edit_receipts ctx.store ~session_id |> transaction_receipts id in
+             if complete ~session_id id tx.items receipts then Some i.mode else None)
+    | _ -> None)
 
 let settle ctx id items =
   let edits = List.map (fun i -> receipt_id id i, i.path, i.pre, i.post) items in
@@ -201,15 +282,27 @@ let name item = Rel_path.to_string item.path
 
 (* Also used by recovery. Applied members arrive in reverse installation
    order, and each replacement rechecks bytes and permissions immediately. *)
+type rollback_result = Restored | Unsynced of Rel_path.t | Conflicted of string list
+
 let rollback ~on_boundary ctx applied =
+  let unsynced = ref None in
   let failures = List.filter_map (fun (i, undo) ->
     on_boundary (Before_rollback i.index);
     match undo () with
+    | Error (Sys_error Native.Durability_uncertain) -> unsynced := Some i.path; None
     | Error _ -> Some (name i)
     | Ok () -> on_boundary (After_rollback i.index); None) applied in
   let changed_paths = List.filter_map (fun (i, _) ->
     if matches ~mode:i.mode (read ctx i.path) i.pre then None else Some (name i)) applied in
-  List.sort_uniq String.compare (failures @ changed_paths)
+  match List.sort_uniq String.compare (failures @ changed_paths), !unsynced with
+  | [], None -> Restored
+  | [], Some path -> Unsynced path
+  | paths, _ -> Conflicted paths
+
+let unconfirmed ctx id action path =
+  changed ctx;
+  durability_pending ctx ~id ~action path;
+  Error (Durability_unconfirmed (Rel_path.to_string path))
 
 let run ?operation_id ?approval ~on_boundary ?inject_fail_at_index ctx edits =
   let* prepared = prepare_all ctx edits in
@@ -239,29 +332,38 @@ let run ?operation_id ?approval ~on_boundary ?inject_fail_at_index ctx edits =
             on_boundary (After_write i.index);
             let undo () = replace ctx i.path ~expected:(p.resolved.postimage, i.mode) ~data:p.original in
             commit ((i, undo) :: applied) rest
+        | Error (Sys_error Native.Durability_uncertain) ->
+            (* This member is already visible. Reconcile the entire installed
+               prefix under the lock before deciding commit or rollback. *)
+            unconfirmed ctx id "transaction" i.path
         | Error error ->
             let failed_path = name i and rolled_back = List.length applied in
             (* Record the rollback decision before the first compensating
                write. A restart may not commit or touch an unattempted suffix. *)
             record ctx id (Rolling_back rolled_back);
-            let rollback_errors = rollback ~on_boundary ctx applied in
-            if rollback_errors = [] then (
-              finish_rollback ctx id items (Rolled_back rolled_back);
-              Error (Commit_failed_rolled_back {failed_path; error; rolled_back}))
-            else (
-              changed ctx;
-              record ctx id (Conflict rollback_errors);
-              Error (Rollback_conflict {failed_path; rollback_errors})) in
+            match rollback ~on_boundary ctx applied with
+            | Restored ->
+                finish_rollback ctx id items (Rolled_back rolled_back);
+                Error (Commit_failed_rolled_back {failed_path; error; rolled_back})
+            | Unsynced path -> unconfirmed ctx id "rollback" path
+            | Conflicted rollback_errors ->
+                changed ctx;
+                record ctx id (Conflict rollback_errors);
+                Error (Rollback_conflict {failed_path; rollback_errors}) in
   commit [] prepared
 
 (* No mutation until every member and necessary private preimage has been checked.
    A normal commit or reverse rollback always leaves a prefix of postimages.
    Never roll back a postimage outside that prefix (e.g. an external edit). *)
-let recover_one ~on_boundary ctx id items rolling_back =
+let recover_one ~on_boundary ~entries ctx id items rolling_back =
   let applied = ref [] and conflicts = ref [] and prefix = ref true in
+  let unsynced = ref None in
   let all_post = ref true in
   List.iter (fun i ->
     let conflict () = conflicts := name i :: !conflicts in
+    (* This also covers a crash after a compensating rename but before
+       recording its completion. A failed flush is retryable. *)
+    if not (sync_parent ctx i.path) then unsynced := Some i.path;
     let state = read ctx i.path in
     let before = matches ~mode:i.mode state i.pre and after = matches ~mode:i.mode state i.post in
     if not after then all_post := false;
@@ -275,6 +377,10 @@ let recover_one ~on_boundary ctx id items rolling_back =
   let recovered n =
     changed ctx;
     finish_rollback ctx id items (Recovered_rollback n) in
+  let retry path = durability_pending ~entries ctx ~id ~action:"recovery" path in
+  match !unsynced with
+  | Some path -> retry path
+  | None ->
   match List.rev !conflicts, !applied, rolling_back with
   | (_ :: _ as paths), _, _ -> record ctx id (Conflict paths)
   | [], [], None -> finish_rollback ctx id items Not_applied
@@ -285,12 +391,16 @@ let recover_one ~on_boundary ctx id items rolling_back =
         | Some n -> n
         | None -> let n = last.index + 1 in record ctx id (Rolling_back n); n in
       match rollback ~on_boundary ctx applied with
-      | [] -> recovered n
-      | paths -> changed ctx; record ctx id (Conflict paths)
+      | Restored -> recovered n
+      | Unsynced path -> changed ctx; retry path
+      | Conflicted paths -> changed ctx; record ctx id (Conflict paths)
 
 let recover ~on_boundary ctx entries =
-  Transactions.iter (fun id events ->
-    match decode_pending ctx events with
-    | None -> ()
-    | Some (items, rolling_back) -> recover_one ~on_boundary ctx id items rolling_back)
-    (outstanding entries)
+  let workspace = Id.to_string ctx.workspace_id and session_id = ctx.session_id in
+  let transactions = project entries in
+  if not (Transactions.exists (fun _ tx -> Option.is_none tx) transactions) then
+    Transactions.iter (fun id -> function
+      | Some ({phase=(Ready | Reversing _);_} as tx) when owned ~workspace ~session_id tx ->
+          let rolling_back = match tx.phase with Reversing n -> Some n | _ -> None in
+          recover_one ~on_boundary ~entries ctx id tx.items rolling_back
+      | _ -> ()) transactions

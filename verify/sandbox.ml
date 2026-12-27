@@ -1,7 +1,18 @@
+type cleanup_failure = {
+  reason : string;
+  exit_code : int;
+  timed_out : bool;
+  truncated : bool;
+}
+
+type probe_error = [ `Cancelled | `Unavailable of string | `Cleanup_unconfirmed of cleanup_failure ]
+type run_error = [ probe_error | `Sys of Laccolith_sys.sys_error ]
+
 type backend =
   | Bwrap of string
   | Seatbelt of string
   | Unavailable of string
+  | Cleanup_unconfirmed of cleanup_failure
 
 type policy = {
   workspace_root : string;
@@ -13,6 +24,7 @@ let backend_to_string = function
   | Bwrap p -> Printf.sprintf "bwrap (%s)" p
   | Seatbelt p -> Printf.sprintf "seatbelt (%s)" p
   | Unavailable reason -> Printf.sprintf "unavailable (%s)" reason
+  | Cleanup_unconfirmed failure -> failure.reason
 
 let linux_runtime =
   ["/usr";"/bin";"/sbin";"/lib";"/lib64";"/etc/ld.so.cache"]
@@ -41,29 +53,36 @@ let dune_prefix ~bin ~source ~checker =
 
 let bwrap_path = "/usr/bin/bwrap"
 
-let run_dune ?should_cancel ~bin ~source ~checker ~argv ~timeout_ms ~max_output_bytes =
+let cleanup_failure phase (out : Laccolith_sys.Proc.outcome) =
+  {reason=phase ^ ": process cleanup unconfirmed"; exit_code=out.exit_code;
+   timed_out=out.timed_out; truncated=out.truncated}
+
+let check_dune_probe (out : Laccolith_sys.Proc.outcome) ~cancelled =
+  if not out.cleanup_observed then
+    let phase = if cancelled then "immutable sandbox probe cancelled" else "immutable sandbox probe" in
+    Error (`Cleanup_unconfirmed (cleanup_failure phase out))
+  else if cancelled then Error `Cancelled
+  else if out.timed_out then Error (`Unavailable "immutable sandbox probe timed out")
+  else if out.exit_code <> 0 then
+    Error (`Unavailable (Printf.sprintf "immutable sandbox probe exited %d: %s"
+      out.exit_code (Laccolith_core.Disclosure.redact out.stderr)))
+  else Ok ()
+
+let run_dune ~should_cancel ~bin ~source ~checker ~argv ~timeout_ms ~max_output_bytes =
   if bin <> bwrap_path then Error (`Unavailable "sandbox_not_qualified") else
   let prefix = dune_prefix ~bin ~source ~checker in
-  let invoke args ~timeout_ms ~max_output_bytes =
-    match should_cancel with
-    | None ->
-        Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:(Array.of_list (prefix @ args))
-          ~timeout_ms ~max_output_bytes
-        |> Result.map (fun out -> out, false)
-    | Some should_cancel ->
-        Laccolith_sys.Proc.run_cancellable ~should_cancel ~cwd:"/tmp"
-          ~argv:(Array.of_list (prefix @ args)) ~timeout_ms ~max_output_bytes in
+  let run args ~timeout_ms ~max_output_bytes =
+    Laccolith_sys.Proc.run_cancellable ~should_cancel ~cwd:"/tmp"
+      ~argv:(Array.of_list (prefix @ args)) ~timeout_ms ~max_output_bytes
+    |> Result.map_error (fun e -> `Sys e) in
   let probe = ["/bin/sh"; "-ec";
     "test -x /tools/dune; test -r /src; test \"$PWD\" = /src; \
      if (: > /src/.laccolith-write-probe) 2>/dev/null; then exit 1; fi; \
      : > /scratch/write-probe; : > /tmp/write-probe"] in
-  match invoke probe ~timeout_ms:3000 ~max_output_bytes:4096 with
-  | Ok (_, true) -> Error `Cancelled
-  | Ok (out, false) when out.exit_code = 0 && not out.timed_out && out.cleanup_observed ->
-      invoke argv ~timeout_ms ~max_output_bytes
-      |> Result.map_error (fun e -> `Sys e)
-  | Ok (out, false) -> Error (`Unavailable ("immutable_sandbox_probe_failed: " ^ out.stderr))
-  | Error e -> Error (`Unavailable (Laccolith_sys.error_to_string e))
+  let ( let* ) = Result.bind in
+  let* out, cancelled = run probe ~timeout_ms:3000 ~max_output_bytes:4096 in
+  let* () = check_dune_probe out ~cancelled in
+  run argv ~timeout_ms ~max_output_bytes
 
 let escape_seatbelt s =
   let buf = Buffer.create (String.length s) in
@@ -95,6 +114,7 @@ let seatbelt_runtime = {|
 let observation_prefix ~backend ~policy =
   match backend with
   | Unavailable reason -> Error ("sandbox_unavailable: " ^ reason)
+  | Cleanup_unconfirmed failure -> Error failure.reason
   | Bwrap bin ->
       let bind_flag = if policy.writable then "--bind" else "--ro-bind" in
       let net_args = if policy.allow_network then [] else [ "--unshare-net" ] in
@@ -156,7 +176,7 @@ printf qualified
 |}
 
 let probe_command ~backend ~policy ~phase script args =
-  let failure reason = Error (phase ^ ": " ^ reason) in
+  let failure reason = Error (`Unavailable (phase ^ ": " ^ reason)) in
   let argv = Array.of_list ("/bin/bash" :: "--noprofile" :: "--norc" :: "-c" :: script :: "probe" :: args) in
   match wrap_argv ~backend ~policy ~argv with
   | Error reason -> failure reason
@@ -164,8 +184,8 @@ let probe_command ~backend ~policy ~phase script args =
       match Laccolith_sys.Proc.run ~cwd:policy.workspace_root ~argv
               ~timeout_ms:3000 ~max_output_bytes:4096 with
       | Error e -> failure (Laccolith_sys.error_to_string e)
+      | Ok out when not out.cleanup_observed -> Error (`Cleanup_unconfirmed (cleanup_failure phase out))
       | Ok out when out.timed_out -> failure "timed out"
-      | Ok out when not out.cleanup_observed -> failure "process cleanup unconfirmed"
       | Ok out when out.truncated -> failure "output truncated"
       | Ok out when out.exit_code <> 0 ->
           failure (match out.exit_code with
@@ -192,7 +212,7 @@ let with_listener f =
     Unix.bind listener (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
     Unix.listen listener 3;
     match Unix.getsockname listener with
-    | Unix.ADDR_UNIX _ -> Error "invalid loopback address"
+    | Unix.ADDR_UNIX _ -> Error (`Unavailable "invalid loopback address")
     | Unix.ADDR_INET (_, port) ->
         let connected () = match Unix.select [listener] [] [] 0. with
           | [], _, _ -> false | _ -> true in
@@ -213,28 +233,33 @@ let probe_policies backend root =
   with_listener (fun port connected ->
     let test policy phase =
       let* () = probe_command ~backend ~policy ~phase probe_script [outside; phase; port] in
-      if read outside = "outside\n" then Ok () else Error "outside canary changed" in
+      if read outside = "outside\n" then Ok () else Error (`Unavailable "outside canary changed") in
     let* () = test policy "read-only" in
     let* () =
-      if read inside <> "inside\n" || Sys.file_exists output then Error "read-only workspace changed"
+      if read inside <> "inside\n" || Sys.file_exists output then Error (`Unavailable "read-only workspace changed")
       else Ok () in
     let* () = test {policy with writable=true} "writable" in
-    if read output <> "scratch" then Error "scratch write not observed"
-    else if connected () then Error "network-off reached loopback listener"
+    if read output <> "scratch" then Error (`Unavailable "scratch write not observed")
+    else if connected () then Error (`Unavailable "network-off reached loopback listener")
     else
       let* () = probe_command ~backend ~policy:{policy with allow_network=true}
           ~phase:"loopback control" network_control [port] in
-      if connected () then Ok () else Error "loopback control connection not observed")
+      if connected () then Ok () else Error (`Unavailable "loopback control connection not observed"))
 
 let probe_backend backend =
   let failed reason = Unavailable (backend_to_string backend ^ " qualification failed: " ^ reason) in
+  let cleanup_failed = function
+    | Error (`Cleanup_unconfirmed _ as failure) -> Error failure
+    | _ -> Error (`Cleanup_unconfirmed {reason="probe directory cleanup unconfirmed";
+                                      exit_code=126; timed_out=false; truncated=false}) in
   try
     (* Scratch resolves symlinked macOS temp roots and verifies ownership on cleanup. *)
     match Scratch.with_directory "laccolith-sandbox-probe-"
-        ~cleanup_failed:(fun _ -> Error "probe directory cleanup unconfirmed")
+        ~cleanup_failed
         (fun dir -> probe_policies backend dir.path) with
     | Ok () -> backend
-    | Error reason -> failed reason
+    | Error (`Unavailable reason) -> failed reason
+    | Error (`Cleanup_unconfirmed failure) -> Cleanup_unconfirmed failure
   with
   | Unix.Unix_error (e, op, _) -> failed (op ^ ": " ^ Unix.error_message e)
   | Sys_error _ -> failed "probe file I/O failed"
@@ -254,27 +279,23 @@ let detect () =
   else Unavailable "system_sandbox_not_found"
 
 let qualified = function
-  | Some (Unavailable _ as unavailable) -> unavailable
+  | Some ((Unavailable _ | Cleanup_unconfirmed _) as failure) -> failure
   | supplied ->
       let detected = detect () in
-      match supplied with
-      | None -> detected
-      | Some expected when expected = detected -> detected
-      | Some _ -> Unavailable "sandbox_not_qualified"
+      match detected, supplied with
+      | Cleanup_unconfirmed _, _ | _, None -> detected
+      | _, Some expected when expected = detected -> detected
+      | _, Some _ -> Unavailable "sandbox_not_qualified"
 
 let run_sandboxed ?backend ?should_cancel ~policy ~argv ~timeout_ms ~max_output_bytes () =
-  let eff_backend = qualified backend in
-  match wrap_argv ~backend:eff_backend ~policy ~argv with
-  | Error reason -> Error (`Unavailable reason)
-  | Ok wrapped_argv -> (
-      match should_cancel with
-      | None ->
-          Laccolith_sys.Proc.run ~cwd:policy.workspace_root ~argv:wrapped_argv
-            ~timeout_ms ~max_output_bytes
-          |> Result.map (fun out -> out, false)
-          |> Result.map_error (fun e -> `Sys e)
-      | Some should_cancel ->
-          Laccolith_sys.Proc.run_cancellable ~should_cancel
-            ~cwd:policy.workspace_root ~argv:wrapped_argv
-            ~timeout_ms ~max_output_bytes
-          |> Result.map_error (fun e -> `Sys e))
+  let ( let* ) = Result.bind in
+  let* argv = match qualified backend with
+    | Cleanup_unconfirmed failure -> Error (`Cleanup_unconfirmed failure)
+    | backend -> wrap_argv ~backend ~policy ~argv |> Result.map_error (fun e -> `Unavailable e) in
+  let cwd = policy.workspace_root in
+  let result = match should_cancel with
+    | None -> Laccolith_sys.Proc.run ~cwd ~argv ~timeout_ms ~max_output_bytes
+              |> Result.map (fun out -> out, false)
+    | Some should_cancel ->
+        Laccolith_sys.Proc.run_cancellable ~should_cancel ~cwd ~argv ~timeout_ms ~max_output_bytes in
+  Result.map_error (fun e -> `Sys e) result

@@ -51,7 +51,7 @@
  (modules projection_regressions)
  (modes native)
  (libraries laccolith_runtime laccolith_core laccolith_sys laccolith_store laccolith_host
-            laccolith_agents unix eio_main))
+            laccolith_agents unix yojson eio_main))
 
 (test
  (name runtime_regressions)
@@ -60,10 +60,17 @@
  (libraries laccolith_runtime laccolith_core laccolith_sys laccolith_host
             laccolith_store laccolith_agents laccolith_provider eio_main yojson unix))
 
+(rule
+ (target sync_link_flags.sexp)
+ (action (with-stdout-to %{target}
+   (run sh -c "if [ \"$1\" = linux ]; then echo '(-cclib -Wl,--wrap=fsync)'; else echo '()'; fi" flags %{system}))))
+
 (test
  (name mutation_regressions)
  (modules mutation_regressions)
  (modes native)
+ (foreign_stubs (language c) (names sync_fault))
+ (link_flags (:standard (:include sync_link_flags.sexp)))
  (libraries laccolith_core laccolith_sys laccolith_store laccolith_host yojson unix eio_main))
 
 (test
@@ -92,3 +99,69 @@
  (alias runtest)
  (deps provider_fixture.py)
  (action (run python3 %{dep:provider_fixture.py} %{exe:../bin/laccolith.exe})))
+
+(test
+ (name outline_regressions)
+ (modules outline_regressions)
+ (modes native)
+ (libraries laccolith_core laccolith_index laccolith_sys unix))
+
+(test
+ (name sqlite_regressions)
+ (modules sqlite_regressions)
+ (modes native)
+ (foreign_stubs (language c) (names sqlite_fault))
+ (libraries laccolith_sys laccolith_store unix eio_main))
+
+(test
+ (name streaming_regressions)
+ (modules streaming_regressions)
+ (modes native)
+ (libraries laccolith_provider))
+
+(test
+ (name bedrock_regressions)
+ (modules bedrock_regressions)
+ (modes native)
+ (libraries laccolith_provider))
+
+(rule
+ (alias runtest)
+ (deps validation_fixture.py ../scripts/validation.py ../scripts/source_manifest.py)
+ (action (run python3 %{dep:validation_fixture.py} %{dep:../scripts/validation.py})))
+
+(rule
+ (alias runtest)
+ (deps native_abi.sh ../sys/laccolith_sys_stubs.c
+       ../sys/laccolith_sys.h ../sys/laccolith_sys.zig ../sys/laccolith_abi.zig
+       ../sys/liblaccolith_sys.a)
+ (action (chdir .. (run sh test/native_abi.sh sys/liblaccolith_sys.a))))
+
+(test
+ (name capability_regressions)
+ (modules capability_regressions)
+ (modes native)
+ (libraries laccolith_core laccolith_sys laccolith_store laccolith_host unix eio_main))
+
+(rule
+ (alias runtest)
+ (deps capability_types.sh ../lib/.laccolith_core.objs/byte/laccolith_core.cmi
+       ../lib/.laccolith_core.objs/byte/laccolith_core__.cmi
+       ../lib/.laccolith_core.objs/byte/laccolith_core__Types.cmi
+       ../host/.laccolith_host.objs/byte/laccolith_host.cmi
+       ../host/.laccolith_host.objs/byte/laccolith_host__.cmi
+       ../host/.laccolith_host.objs/byte/laccolith_host__Tool_dispatch.cmi
+       ../host/.laccolith_host.objs/byte/laccolith_host__Agent_timeouts.cmi
+       ../host/.laccolith_host.objs/byte/laccolith_host__Workspace_tools.cmi)
+ (action (run sh %{dep:capability_types.sh} ..)))
+
+(test
+ (name runtime_io_regressions)
+ (modules runtime_io_regressions)
+ (modes native)
+ (libraries laccolith_runtime laccolith_sys laccolith_provider eio eio.unix eio_main threads unix))
+
+(rule
+ (alias runtest)
+ (deps source_manifest_fixture.py ../scripts/source_manifest.py)
+ (action (run python3 %{dep:source_manifest_fixture.py} %{dep:../scripts/source_manifest.py})))

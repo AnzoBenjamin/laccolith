@@ -1,5 +1,7 @@
 open Laccolith_core.Types
 
+exception Initialization_error of string
+
 type journal_entry = {
   seq : int;
   session_id : string;
@@ -112,7 +114,6 @@ let init_schema db =
           ON edit_receipts (session_id,rel_path)|};
     ]
   in
-  Sql.exec db ~sql:"PRAGMA secure_delete=ON" ~params:[||];
   List.iter (fun sql -> Sql.exec db ~sql ~params:[||]) ddls;
   Laccolith_sys.Sqlite.exec db
     ~sql:
@@ -181,7 +182,10 @@ let open_store ~db_path =
       if not (Promise.is_resolved ready) then Promise.resolve_error signal exn
       else raise exn)
   in
-  Promise.await_exn ready;
+  (try Promise.await_exn ready with
+   | Failure message -> raise (Initialization_error message)
+   | Unix.Unix_error (err,op,_) ->
+       raise (Initialization_error (op ^ " " ^ Unix.error_message err)));
   let store = {queue; domain; closed=false} in
   rt.stores <- store :: List.filter (fun t -> not t.closed) rt.stores;
   store

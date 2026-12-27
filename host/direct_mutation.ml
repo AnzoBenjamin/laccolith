@@ -22,7 +22,7 @@ let encode ctx ?operation_id a =
   @ (match a.mode with None -> [] | Some mode -> ["mode", `Int mode])
   @ (match a.action with Move dst -> ["destination", `String (Rel_path.to_string dst)] | _ -> [])
 
-let decode ctx fields =
+let decode_fields fields =
   let ( let* ) = Option.bind in
   let* id = Json.string fields "id" in
   let* path = Json.path fields "path" in
@@ -38,8 +38,11 @@ let decode ctx fields =
     | Create, None -> Some None
     | (Edit | Delete | Move _), Some (`Int n) when n >= 0 && n <= 0o777 -> Some (Some n)
     | _ -> None in
-  if id = "" || not (Json.scoped ctx fields) then None
+  if id = "" then None
   else Some { id; path; pre; post; action; mode }
+
+let decode ctx fields =
+  if Json.scoped ctx fields then decode_fields fields else None
 
 let settle ctx a payload =
   let event_kind = match a.action with Move _ -> "move_settled.v1" | _ -> "edit_settled.v1" in
@@ -50,13 +53,17 @@ let not_applied ctx id payload =
   Store.settle_unapplied ctx.store ~session_id:ctx.session_id
     ~event:("edit_not_applied.v1", payload) [id]
 
-(* Native errors are reported before installation. A stopped process, raised
-   exception or unobserved settlement instead leaves the admission pending. *)
+(* A stopped process, failed directory sync or unobserved settlement leaves
+   the admission pending. Never discard its only recovery image. *)
 let commit ?operation_id ctx a ~original install =
   let fields = encode ctx ?operation_id a in
   let payload = Json.encode fields in
   let* () = Result.map_error snd (admit ctx ~events:["edit_admission.v1", payload] [a.id, a.path, original]) in
   match install () with
+  | Error (Sys_error Native.Durability_uncertain) as result ->
+      changed ctx;
+      durability_pending ctx ~id:a.id ~action:(kind a.action) a.path;
+      result
   | Error error -> not_applied ctx a.id payload; Error error
   | Ok () ->
       changed ctx;
@@ -176,6 +183,10 @@ let undo ctx ~rel_path =
         let payload = Json.encode (["id", `String a.id; "path", `String rel_path] @ scope ctx) in
         append ctx "undo_admission.v1" payload;
         match install () with
+        | Error (Sys_error Native.Durability_uncertain as error) ->
+            changed ctx;
+            durability_pending ctx ~id:a.id ~action:"undo" path;
+            Error error
         | Error error -> append ctx "undo_not_applied.v1" payload; Error error
         | Ok () -> changed ctx; undone ctx a; Ok a.pre)
 
@@ -206,6 +217,14 @@ let conflict ctx entries (entry : Store.journal_entry) kind id reason =
   if not (List.exists (fun (e : Store.journal_entry) -> e.kind = kind && e.payload = payload) entries)
   then append ctx kind payload
 
+(* An observed postimage alone cannot prove that a prior directory flush
+   succeeded. A move must be durable at both ends. Recheck after syncing. *)
+let confirm ctx a expected conflict settle =
+  let paths = match a.action with Move dst -> [dst; a.path] | _ -> [a.path] in
+  if not (List.for_all (sync_parent ctx) paths) then conflict "directory_sync_unconfirmed"
+  else if observe ctx a <> expected then conflict "changed_during_reconciliation"
+  else (changed ctx; settle ())
+
 let recover ctx entries =
   Ids.iter (fun id (entry : Store.journal_entry) ->
     let conflict = conflict ctx entries entry "edit_reconcile_conflict.v1" id in
@@ -222,7 +241,7 @@ let recover ctx entries =
         | After ->
             match preimage ctx a.id a.path a.pre with
             | None -> conflict "missing_preimage"
-            | Some _ -> changed ctx; settle ctx a entry.payload)
+            | Some _ -> confirm ctx a After conflict (fun () -> settle ctx a entry.payload))
     (outstanding ~undo:false entries);
   let pending = outstanding ~undo:true entries in
   if not (Ids.is_empty pending) then (
@@ -234,7 +253,7 @@ let recover ctx entries =
       match Option.bind receipt (receipt_admission ctx entries) with
       | Some a when Json.scoped ctx fields && Json.path fields "path" = Some a.path ->
           (match observe ctx a with
-           | Before -> changed ctx; undone ctx a
+           | Before -> confirm ctx a Before conflict (fun () -> undone ctx a)
            | After -> append ctx "undo_not_applied.v1" entry.payload
            | Conflict reason -> conflict reason)
       | _ -> conflict "invalid_or_out_of_scope_receipt") pending)

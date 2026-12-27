@@ -4,12 +4,14 @@ type sse_event = {
 }
 
 type t = {
-  line_buf : string;
+  (* Retain only unfinished line fragments. Scanning a chunk never revisits
+     a previous fragment, including when a CRLF straddles two chunks. *)
+  fragments : string list;
   cur_event : string option;
   cur_data : string list;
 }
 
-let create () = { line_buf = ""; cur_event = None; cur_data = [] }
+let create () = { fragments = []; cur_event = None; cur_data = [] }
 
 let strip_cr s =
   let len = String.length s in
@@ -44,24 +46,29 @@ let process_line st raw_line =
     | "data" -> ({ st with cur_data = value :: st.cur_data }, None)
     | _ -> (st, None)
 
+let join fragments tail =
+  match fragments with
+  | [] -> tail
+  | _ -> String.concat "" (List.rev (tail :: fragments))
+
 let feed st chunk =
-  let combined = st.line_buf ^ chunk in
-  let len = String.length combined in
-  let rec loop pos cur_st acc =
-    match String.index_from_opt combined pos '\n' with
+  let len = String.length chunk in
+  let rec loop pos cur acc =
+    match String.index_from_opt chunk pos '\n' with
+    | None when pos = len -> cur, List.rev acc
     | None ->
-        let rem = String.sub combined pos (len - pos) in
-        ({ cur_st with line_buf = rem }, List.rev acc)
+        let part = if pos = 0 then chunk else String.sub chunk pos (len - pos) in
+        { cur with fragments = part :: cur.fragments }, List.rev acc
     | Some nl ->
-        let line = String.sub combined pos (nl - pos) in
-        let next_st, ev_opt = process_line cur_st line in
-        let acc = match ev_opt with Some e -> e :: acc | None -> acc in
-        loop (nl + 1) next_st acc
+        let line = join cur.fragments (String.sub chunk pos (nl - pos)) in
+        let next, event = process_line {cur with fragments=[]} line in
+        let acc = match event with Some e -> e :: acc | None -> acc in
+        loop (nl + 1) next acc
   in
   loop 0 st []
 
 let finish st =
-  let line = st.line_buf in
+  let line = join st.fragments "" in
   let partial = String.trim line <> "" && line.[0] <> ':' in
   let st = if partial then fst (process_line st line) else st in
   match st.cur_data with

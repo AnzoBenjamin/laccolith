@@ -1,6 +1,6 @@
 open Cli_common
 
-let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
+let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
   match Laccolith_sys.Term.enter_raw () with
   | Error e ->
       Printf.eprintf "laccolith tui unavailable: %s (requires interactive TTY)\n"
@@ -21,16 +21,22 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
       let rules = Approval_rules.create () in
       let ctx_ref = ref base.ctx in
       let verification_job = ref None in
+      let screen = ref Laccolith_tui.Frame_diff.empty in
       let cleanup () =
-        (match !verification_job with
-         | None -> ()
-         | Some job -> Verify_cli.cancel_job job; ignore (Domain.join job.domain);
-             verification_job := None);
-        ignore (Laccolith_sys.Term.leave_raw ());
+        screen := Laccolith_tui.Frame_diff.empty;
+        (match Laccolith_sys.Term.leave_raw () with
+         | Ok () -> ()
+         | Error _ ->
+             (* stderr may be the disconnected PTY. A buffered write
+                would attempt another flush at exit and mask the status. *)
+             let message = "Terminal restoration could not be confirmed.\n" in
+             (try ignore (Unix.write_substring Unix.stderr message 0 (String.length message))
+              with Unix.Unix_error _ -> ()));
         Fun.protect ~finally:(fun () -> Session_owner.close base)
           (fun () -> if !owner != base then Session_owner.close !owner)
       in
       Fun.protect ~finally:cleanup (fun () ->
+          Runtime_io.with_jobs domain_mgr @@ fun jobs ->
           let open Laccolith_tui in
           let open Laccolith_provider in
           let open Laccolith_host in
@@ -40,7 +46,82 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
           let initial = match Session_view.load ~recover:true view !ctx_ref with
             | Ok p -> p
             | Error msg -> raise (Configuration_error msg) in
-          let model_resolution = resolve_model (active_route ()) in
+          let input = Input_parser.create () in
+          let queued = ref [] in
+          let read_input timeout_ms =
+            if timeout_ms > 0 then
+              Eio.Fiber.first
+                (fun () -> Eio_unix.await_readable Unix.stdin)
+                (fun () -> Eio_unix.sleep (float_of_int timeout_ms /. 1000.));
+            match Laccolith_sys.Term.read_input ~timeout_ms:0 with
+            | Ok input -> input
+            | Error _ -> exit 6 in
+          let read_events timeout_ms =
+            let bytes = read_input timeout_ms in
+            let events = Input_parser.feed input bytes in
+            if timeout_ms = 0 && Input_parser.waiting_for_escape input then
+              events @ Input_parser.feed input (read_input 30)
+            else events in
+          (* A submit or cancel may share a terminal read with the next
+             prompt. Never replay queued typing into an approval modal. *)
+          let next_events timeout_ms = match !queued with
+            | [] -> read_events timeout_ms
+            | keys -> queued := []; keys in
+          let resize (m:Tui_model.model) =
+            let cols, rows = Laccolith_sys.Term.size () in
+            if cols=m.cols && rows=m.rows then m
+            else {m with cols; rows; hitboxes=[]} in
+          let draw_frame m =
+            let rendered, frame = Tui_model.render m in
+            let next, bytes = Frame_diff.update !screen ~cols:rendered.cols ~rows:rendered.rows frame in
+            if bytes <> "" then (
+              match Laccolith_sys.Term.write_sync bytes with
+              | Ok () -> screen := next
+              | Error _ ->
+                  (* Never accept a decision against an unobserved screen. *)
+                  screen := Frame_diff.empty;
+                  exit 6);
+            rendered in
+          let fetch_catalog_ui (m:Tui_model.model) route =
+            let job = Runtime_io.start_io jobs (fun ~should_cancel ->
+              Request_builder.fetch_model_catalog ~should_cancel route) in
+            (* Avoid flashing a progress screen on a fast metadata response.
+               Keep the terminal responsive while a slow endpoint is silent.
+               Only cancellation is interpreted here. Other input stays in
+               the normal queue and can never answer an approval prompt. *)
+            let wait () =
+              let rec loop shown deferred =
+                match Runtime_io.peek job with
+                | Some _ ->
+                    queued := !queued @ List.rev deferred;
+                    Runtime_io.await job
+                | None ->
+                    let shown = draw_frame (resize shown) in
+                    let events = read_events 40 in
+                    let cancel, keys = List.partition (function
+                      | Input_parser.Key_esc | Key_ctrl ('c' | 'q') -> true
+                      | _ -> false) events in
+                    let deferred = List.rev_append keys deferred in
+                    if cancel=[] then loop shown deferred
+                    else (
+                      Runtime_io.cancel job;
+                      ignore (Runtime_io.await job);
+                      let quit = List.filter (function Input_parser.Key_ctrl 'q' -> true | _ -> false) cancel in
+                      queued := quit @ !queued @ List.rev deferred;
+                      Error "cancelled")
+              in
+              loop {m with pending_action=None;
+                    status_flash=Some "Loading models · Esc or Ctrl+C cancels"} [] in
+            match Eio.Fiber.first
+                (fun () -> Some (Runtime_io.await job))
+                (fun () -> Eio_unix.sleep 0.1; None) with
+            | Some catalog -> catalog
+            | None -> wait () in
+          let configured = active_route () in
+          let initial_screen = Tui_model.create ~cols:caps.term_cols ~rows:caps.term_rows
+              ~workspace_label:(Filename.basename !ctx_ref.workspace_root)
+              ~model_label:configured.model in
+          let model_resolution = resolve_model ~fetch:(fetch_catalog_ui initial_screen) configured in
           let base_route = model_resolution.route in
           let model_catalog = ref model_resolution.catalog in
           let model_limits catalog = List.filter_map (fun (m : Request_builder.model_metadata) ->
@@ -141,6 +222,9 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
               evidence = None;
               status_flash =
                 (match resume_session_id with
+                | _ when model_resolution.selection_error=Some "cancelled" ||
+                         model_resolution.catalog_warning=Some "cancelled" ->
+                    Some "Model discovery cancelled"
                 | Some sid ->
                     Some
                       (Printf.sprintf "Resumed session %s (%d entries)" sid
@@ -155,23 +239,6 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
             }
             |> refresh_drawer
           in
-          let input = Input_parser.create () in
-          let queued = ref [] in
-          let read_events timeout_ms =
-            let bytes = Laccolith_sys.Term.read_input ~timeout_ms in
-            let events = Input_parser.feed input bytes in
-            if timeout_ms = 0 && Input_parser.waiting_for_escape input then
-              events @ Input_parser.feed input (Laccolith_sys.Term.read_input ~timeout_ms:30)
-            else events in
-          (* A submit or cancel may share a terminal read with the next
-             prompt. Never replay queued typing into an approval modal. *)
-          let next_events timeout_ms = match !queued with
-            | [] -> read_events timeout_ms
-            | keys -> queued := []; keys in
-          let resize (m:Tui_model.model) =
-            let caps = Laccolith_sys.capabilities () in
-            if caps.term_cols=m.cols && caps.term_rows=m.rows then m
-            else {m with cols=caps.term_cols; rows=caps.term_rows; hitboxes=[]} in
           let rec wait_input next m =
             let events = next 50 in
             let sized = resize m in
@@ -181,8 +248,7 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
             else sized,events in
           let wait_for_approval (m : Tui_model.model) =
             let rec modal_loop cur =
-              let rendered, frame = Tui_model.render cur in
-              ignore (Laccolith_sys.Term.write_sync frame);
+              let rendered = draw_frame (resize cur) in
               if rendered.quit_requested then
                 (rendered, Tui_model.Decision_cancel)
               else
@@ -203,6 +269,15 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
           let base_pending () = !owner != base && match Session_view.load base_view base.ctx with
             | Ok p -> not (Session_view.stable p)
             | Error _ -> true in
+          let command_wait (live:Tui_model.model ref) () =
+            let message = Some "Running command · Esc or Ctrl+C cancels" in
+            let sized = resize !live in
+            if sized != !live || sized.status_flash <> message then
+              live := draw_frame {sized with status_flash=message};
+            let stop, deferred = List.partition (function
+              | Input_parser.Key_ctrl 'c' | Key_esc -> true | _ -> false) (read_events 0) in
+            if deferred <> [] then queued := !queued @ deferred;
+            stop <> [] in
           let run_agent_turn (m : Tui_model.model) prompt =
             if base_pending () then {m with pending_prompt=None; streaming_reply=None;
               status_flash=Some ("Unresolved publication; inspect " ^ base.ctx.session_id)} else
@@ -237,10 +312,22 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                     detail="Attached with the prompt"; file_uri=file_uri_of_rel (Some path);
                     failed=false; result=File content})) m attached_files in
                 let live = ref m and text = Buffer.create 256 in
-                let draw () =
-                  let updated, frame = Tui_model.render (resize !live) in
-                  live := updated;
-                  ignore (Laccolith_sys.Term.write_sync frame)
+                let draw () = live := draw_frame (resize !live) in
+                (* A credential prefix can be split across provider events.
+                   Keep the final word private and redact the entire prefix,
+                   including earlier lines, on each visible preview. *)
+                let safe_end = ref 0 and displayed_end = ref 0 and last_draw = ref 0. in
+                let preview ~redraw =
+                  let before = !live in
+                  if !safe_end > !displayed_end && !live.panel = None then (
+                    let now = Unix.gettimeofday () in
+                    if now < !last_draw || now -. !last_draw >= 1. /. 30. then (
+                      let reply = Disclosure_policy.text (Buffer.sub text 0 !safe_end) in
+                      live := { !live with streaming_reply=Some reply;
+                        status_flash=Some "Streaming (Esc to cancel)" };
+                      displayed_end := !safe_end;
+                      last_draw := now));
+                  if redraw || before != !live then draw ()
                 in
                 (* Only inspection and scroll keys reach the reducer while
                    waiting. Never queue inspector input for a later grant. *)
@@ -259,17 +346,19 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                         scan rest in
                   let cancel = scan (next_events 0) in
                   live := resize !live;
-                  if not cancel && before != !live then draw ();
+                  if not cancel then preview ~redraw:(before != !live);
                   cancel in
                 if attached_files<>[] then draw ();
                 let interruption = ref "Outcome uncertain" in
                 let stream (ev : Providers.normalized_event) =
                   match ev with
                   | Text_delta d ->
+                      let start = Buffer.length text in
                       Buffer.add_string text d;
-                      live := { !live with streaming_reply=Some (Disclosure_policy.text (Buffer.contents text));
-                        status_flash=Some "Streaming (Esc to cancel)" };
-                      if !live.panel=None then draw ()
+                      String.iteri (fun i -> function
+                        | ' ' | '\t' | '\r' | '\n' -> safe_end := start + i + 1
+                        | _ -> ()) d;
+                      preview ~redraw:false
                   | Usage u ->
                       let input = match route.dialect, u.input_tokens with
                         | Anthropic_messages, Some n ->
@@ -289,6 +378,9 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                 in
                 let reply s =
                   Buffer.clear text;
+                  safe_end := 0;
+                  displayed_end := 0;
+                  last_draw := 0.;
                   let messages = if s="" then !live.messages
                     else !live.messages @ [Tui_model.Chat_assistant s] in
                   live := { !live with streaming_reply=Some ""; messages;
@@ -320,7 +412,7 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                     evidence=(if card.kind=`Edit || card.kind=`Shell then None else !live.evidence);
                     status_flash=Some "Waiting for model (Esc to cancel)" };
                   draw () in
-                let result = Engine.run ~on_card ~on_plan ~timeouts ~metadata ~view ~ctx:!ctx_ref ~route ~scope ~prefix ~rules
+                let result = Engine.run ~command_wait:(command_wait live) ~on_card ~on_plan ~timeouts ~metadata ~view ~ctx:!ctx_ref ~route ~scope ~prefix ~rules
                   ~prompt:expanded_prompt {should_cancel;stream;reply;approve;reused;tool} in
                 refresh_drawer { !live with streaming_reply=None;pending_prompt=None;
                   status_flash=Some (match result with
@@ -413,7 +505,7 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
             | Tui_model.Action_verify ->
                 let candidate_root = Option.map (fun lease -> lease.Laccolith_verify.Worktree.path)
                   !active_worktree in
-                let job = Verify_cli.start_job
+                let job = Verify_cli.start_job jobs
                   ~workspace_root:!ctx_ref.workspace_root
                   ~base_workspace_root ~candidate_root in
                 verification_job := Some job;
@@ -423,7 +515,7 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                when m.plan.review ->
                 {m with pending_action=None;status_flash=Some "Execution paused · Ctrl+T to review plan"}
             | Tui_model.Action_open_models -> (
-                match Request_builder.fetch_model_catalog base_route with
+                match fetch_catalog_ui m base_route with
                 | Ok catalog ->
                     model_catalog := catalog;
                     let models = List.map (fun (m : Request_builder.model_metadata) -> m.id) catalog in
@@ -439,6 +531,9 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                       models_selected = 0;
                       status_flash = Some (Printf.sprintf "Loaded %d model records with provider metadata" (List.length catalog));
                     }
+                | Error "cancelled" ->
+                    {m with pending_action=None; models_picker_open=false;
+                      status_flash=Some "Model refresh cancelled"}
                 | Error msg ->
                     {
                       m with
@@ -482,6 +577,9 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                           status_flash = Some ("Restored " ^ rel);
                         }
                         |> refresh_drawer
+                    | Error (Workspace_tools.Sys_error Laccolith_sys.Durability_uncertain) ->
+                        {m with pending_action=None;
+                          status_flash=Some ("Undo visible, pending directory sync and recovery for " ^ rel)}
                     | Error _ ->
                         {
                           m with
@@ -520,17 +618,22 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                 |> refresh_drawer
             | Tui_model.Action_shell_escape cmd ->
                 Approval_rules.clear rules;
+                let live = ref m in
                 let arguments_json = Yojson.Basic.to_string (`Assoc ["command", `String cmd]) in
                 let out = match Tool_dispatch.prepare ~timeouts !ctx_ref ~name:"run_command" ~arguments_json with
                   | Error message -> {Tool_dispatch.ok=false; display=Model_result;
                       summary=message; detail="Command unavailable";
                       output_for_model=message; card_kind=`Shell; target_rel_path=None}
-                  | Ok proposal -> proposal.apply () in
+                  | Ok proposal -> proposal.apply ~should_cancel:(command_wait live) () in
+                let m = !live in
                 let card = Command_history.of_outcome ~task_id:None ~id:(next_card_id ()) ~prefix:""
                     ~file_uri:None out in
                 let card = Command_history.local !ctx_ref m.plan card in
                 refresh_drawer { (Tui_model.add_card m card) with pending_action=None;
-                  status_flash=Some (if card.failed then "Command failed" else "Command finished") }
+                  status_flash=Some (match out.display with
+                    | Captured {capture={cleanup_observed=false;_};_} -> "Command cleanup uncertain. Inspect the session."
+                    | Captured {capture={cancelled=true;_};_} -> "Command cancelled. Earlier effects may remain."
+                    | _ -> if card.failed then "Command failed" else "Command finished") }
             | Tui_model.Action_worktree -> Terminal_worktree.enter checkout m
             | Tui_model.Action_publish -> Terminal_worktree.publish checkout m
             | Tui_model.Action_discard -> Terminal_worktree.discard checkout m
@@ -552,8 +655,7 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
           in
           let rec loop m =
             let m_sized = poll_verification (resize m) in
-            let m_rendered, frame = Tui_model.render m_sized in
-            ignore (Laccolith_sys.Term.write_sync frame);
+            let m_rendered = draw_frame m_sized in
             if m_rendered.quit_requested then ()
             else
               match m_rendered.pending_action with

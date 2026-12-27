@@ -110,7 +110,7 @@ let make_result ~scope ~profile ~postimage_digest ~skipped_inputs ~verdict ~clea
 let invalidate reason result =
   let receipt = {result.receipt with revoked=true} in
   let decision : Evidence.decision =
-    {status=(if result.timed_out then Uncertain else Stale); achieved_level=Unverified;
+    {status=(if result.timed_out || not receipt.cleanup_observed then Uncertain else Stale); achieved_level=Unverified;
      supporting_receipts=[]; reasons=reason :: result.decision.reasons} in
   {result with receipt; decision}
 
@@ -118,35 +118,29 @@ let recheck_source ~root result =
   if Content_digest.equal result.receipt.postimage_digest (workspace_tree_digest ~root)
   then result else invalidate "source_changed_during_verification" result
 
-let execute_profile ?should_cancel ~cwd ~backend ~profile ~checker ~actual_argv =
+let execute_profile ~should_cancel ~cwd ~backend ~profile ~checker ~actual_argv =
   let max_output_bytes = Replay.output_limit in
   let argv = profile.argv and timeout_ms = profile.timeout_ms in
   match backend with
   | Some (Sandbox.Bwrap bin) when profile.level = Evidence.Validated ->
-      Sandbox.run_dune ?should_cancel ~bin ~source:cwd ~checker ~argv:actual_argv
+      Sandbox.run_dune ~should_cancel ~bin ~source:cwd ~checker ~argv:actual_argv
         ~timeout_ms ~max_output_bytes
   | _ when profile.level = Evidence.Validated -> Error (`Unavailable "immutable check boundary unavailable")
   | Some backend ->
       let policy : Sandbox.policy =
         { workspace_root = cwd; writable = true; allow_network = false } in
-      Sandbox.run_sandboxed ?should_cancel ~backend ~policy ~argv ~timeout_ms
+      Sandbox.run_sandboxed ~should_cancel ~backend ~policy ~argv ~timeout_ms
         ~max_output_bytes ()
   | None ->
-      match should_cancel with
-      | None ->
-          Laccolith_sys.Proc.run ~cwd ~argv ~timeout_ms ~max_output_bytes
-          |> Result.map (fun out -> out, false)
-          |> Result.map_error (fun e -> `Sys e)
-      | Some should_cancel ->
-          Laccolith_sys.Proc.run_cancellable ~should_cancel ~cwd ~argv
-            ~timeout_ms ~max_output_bytes
-          |> Result.map_error (fun e -> `Sys e)
+      Laccolith_sys.Proc.run_cancellable ~should_cancel ~cwd ~argv
+        ~timeout_ms ~max_output_bytes
+      |> Result.map_error (fun e -> `Sys e)
 
 (* Each command runs in a fresh disposable copy. The source and the copy
    must agree at admission. Only the Dune adapter requires a read-only mount. *)
 let cleanup_failed = Result.map (fun result ->
   let invalid = invalidate "staging_cleanup_unconfirmed" result in
-  { invalid with receipt = {invalid.receipt with cleanup_observed=false};
+  { invalid with receipt = {invalid.receipt with cleanup_observed=false; verdict=Uncertain};
                  decision = {invalid.decision with status=Uncertain} })
 
 let run ~declared ?sandbox_backend ?(require_sandbox=false) ?should_cancel ?on_progress
@@ -167,6 +161,11 @@ let run ~declared ?sandbox_backend ?(require_sandbox=false) ?should_cancel ?on_p
       ~backend ~inputs:(Some inputs) in
   let scope,replay,checker,actual_argv = capture () in
   let make = make_result ~profile ~postimage_digest ~sandbox_backend ~scope ~replay in
+  let uncertain (failure : Sandbox.cleanup_failure) =
+    Ok (make ~truncated:failure.truncated ~skipped_inputs:inputs.skipped ~verdict:Uncertain
+          ~cleanup_observed:false ~exit_code:failure.exit_code ~timed_out:failure.timed_out
+          ~stdout:"" ~stderr:failure.reason)
+  in
   let unavailable reason =
     Ok (make ~truncated:false ~skipped_inputs:inputs.skipped ~verdict:Unavailable
           ~cleanup_observed:true ~exit_code:126 ~timed_out:false ~stdout:"" ~stderr:reason)
@@ -176,8 +175,9 @@ let run ~declared ?sandbox_backend ?(require_sandbox=false) ?should_cancel ?on_p
           ~cleanup_observed:true ~exit_code:130 ~timed_out:false ~stdout:""
           ~stderr:"verification cancelled")
   in
-  if should_cancel () then cancelled () else
   match backend with
+  | Some (Sandbox.Cleanup_unconfirmed failure) -> uncertain failure
+  | _ when should_cancel () -> cancelled ()
   | Some (Sandbox.Unavailable reason) -> unavailable ("sandbox_unavailable: " ^ reason)
   | Some (Sandbox.Seatbelt _) when profile.level=Validated -> unavailable "immutable check boundary unavailable"
   | _ ->
@@ -201,13 +201,14 @@ let run ~declared ?sandbox_backend ?(require_sandbox=false) ?should_cancel ?on_p
                 on_progress ("Running " ^ profile.name);
                 match execute_profile ~should_cancel ~cwd:root ~backend ~profile ~checker ~actual_argv with
                 | Error `Cancelled -> cancelled ()
+                | Error (`Cleanup_unconfirmed failure) -> uncertain failure
                 | Error (`Sys e) -> Error e
                 | Error (`Unavailable reason) -> unavailable reason
                 | Ok (out, cancelled) ->
                     on_progress "Finalizing verification";
                     let verdict : Evidence.verdict =
-                      if cancelled then Cancelled
-                      else if out.timed_out then Uncertain
+                      if not out.cleanup_observed || out.timed_out then Uncertain
+                      else if cancelled then Cancelled
                       else if out.exit_code = 127 then Unavailable
                       else if out.exit_code = 0 then Passed
                       else Failed in
@@ -263,10 +264,10 @@ let compare_baseline_candidate ?(implementation_paths=[]) ?sandbox_backend
             && baseline.receipt.skipped_inputs = 0 && candidate.receipt.skipped_inputs = 0
           in
           let verdict =
-            if candidate.receipt.verdict = Cancelled then Cancelled
-            else if not same_scope then Inconclusive "scope_mismatch"
-            else if not (baseline.receipt.cleanup_observed && candidate.receipt.cleanup_observed) then
+            if not (baseline.receipt.cleanup_observed && candidate.receipt.cleanup_observed) then
               Inconclusive "cleanup_unconfirmed"
+            else if candidate.receipt.verdict = Cancelled then Cancelled
+            else if not same_scope then Inconclusive "scope_mismatch"
             else
               match (baseline.decision.status, candidate.decision.status) with
               | Satisfied, Satisfied -> Preserved_pass

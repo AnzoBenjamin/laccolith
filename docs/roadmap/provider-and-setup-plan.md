@@ -43,7 +43,7 @@ These are test requirements. Current support is tracked in the
 | Chat Completions | Correlate interleaved tool deltas by choice and call index, then submit grouped assistant calls and matching results | Duplicate ID or finish before all arguments arrive |
 | Anthropic compatibility | Show feature losses before dispatch and validate arguments locally | Request a required native-only feature and check refusal before sending |
 | Gemini | Preserve ordered parts, function responses, usage and thought signatures where required | Malformed part, blocked candidate or missing completion |
-| Bedrock | Bind region, model and signing identity to a request and decode the chosen binary event stream | Corrupt frame, expired credentials or partial exception stream |
+| Bedrock | Sign a ConverseStream request and replay indexed tool calls and correlated results | Corrupt checksum, missing credentials or partial exception stream |
 | Vertex AI | Bind project, location and model to the selected credential identity | Wrong project, token expiry or unavailable endpoint |
 | Azure OpenAI | Resolve resource, deployment, API version and authentication mode explicitly | Unknown deployment or accidental header selection by URL substring |
 | OpenRouter Responses | Replay full local history, omit unsupported state fields and report router and upstream identities separately | Unapproved upstream or unsupported retention requirement |
@@ -54,7 +54,7 @@ These are test requirements. Current support is tracked in the
 The route registry supports eight explicit wire/transport paths. Azure OpenAI,
 OpenRouter, Anthropic compatibility and local OpenAI-compatible services use
 the applicable generic dialect and have narrower route-specific coverage.
-Bedrock Converse, Vertex Gemini, native LM Studio and supervised CLI bridges
+Bedrock ConverseStream, Vertex Gemini, native LM Studio and supervised CLI bridges
 have deterministic loopback fixtures and explicit unavailable behavior for
 missing credentials, malformed streams or unavailable executables. Live
 service qualification remains separate.
@@ -66,6 +66,40 @@ Verify no tool is admitted from partial or invalid input, including after
 an HTTP error with a valid-looking body. Require one correlated success,
 denial or error per admitted batch member. Preserve unknown optional fields
 without using them for authority. Reject unsupported mandatory semantics.
+
+### Bedrock streaming contract
+
+Each dialect selects an OCaml adapter for its URL, headers, request encoding
+and response decoder. The existing `bedrock_converse` configuration selects
+[ConverseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html).
+Use a regional Bedrock Runtime base URL and an explicit model. The route's
+environment reference supplies the access key ID. Signing also uses
+`AWS_SECRET_ACCESS_KEY` and the optional `AWS_SESSION_TOKEN`. The runtime
+route reports catalog discovery unavailable. An explicitly authorized
+billable probe can still check generation for the selected model.
+
+The adapter sends a signed JSON POST to `/model/{modelId}/converse-stream`.
+The model ID occupies one escaped URL segment. The body contains system
+blocks, messages and, when permitted, native `toolConfig.tools` declarations.
+A continuation sends the assistant's `toolUse` blocks followed by one user
+message containing the corresponding `toolResult` blocks.
+
+The [EventStream decoder](https://smithy.io/2.0/aws/amazon-eventstream.html)
+checks both CRCs, lengths, typed headers and unwrapped JSON payloads. The
+local response budget is 8 MiB. The decoder follows the
+[documented event order](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html),
+joining tool input fragments within the current indexed block. Only client
+tool calls and text are supported. Server-side tool requests and unsupported
+content such as reasoning blocks fail closed. Success requires a matching
+stop reason, final usage metadata, clean EOF and a successful HTTP status.
+A partial stream leaves the attempt uncertain. A late exception prevents
+tool admission even if usage was already reported.
+
+`test/provider_fixture.py` exercises this path against a local server with
+synthetic credentials, independent request signing checks and binary frames.
+It tests split delivery, cancellation, corrupt headers and checksums, late
+errors, incomplete output and multiple tool batches. Live AWS qualification
+and Bedrock control-plane catalog discovery remain open.
 
 ## Protocol fixtures
 

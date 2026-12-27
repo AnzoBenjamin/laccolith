@@ -28,6 +28,156 @@ let fixture f =
   Unix.mkdir root 0o700;
   f root
 
+let recovery_codec () =
+  let open Recovery_record in
+  let call : Laccolith_provider.Providers.assembled_tool_call =
+    {call_id="c";name="edit_file";arguments_json="{}"} in
+  let admitted = Effect_admitted {id="op";protocol=Write_intent;call} in
+  check "effect admission preserves v1 wire bytes"
+    (encode admitted = ("effect_admitted.v1",
+      {|{"operation_id":"op","protocol":"write-intent-v1","call_id":"c","tool":"edit_file","arguments":"{}"}|}));
+  check "effect settlement preserves v1 wire bytes"
+    (encode (Effect_settled "op") = ("effect_settled.v1", {|{"operation_id":"op"}|}));
+  let events = List.map (fun status -> Attempt (status,"op"))
+    [Admitted; Uncertain; Cancelled_local; Acknowledged; Settled; Settled_v1] in
+  List.iter (fun event -> check "recovery record round trip" (decode (encode event) = Ok (Dispatch event)))
+    (admitted :: Effect_settled "op" :: events);
+  List.iter (fun kind ->
+    check "unsupported settlement cannot be mistaken for metadata" (decode (kind,"{}") = Error Unsupported))
+    ["effect_settled"; "effect_admitted.v2"; "attempt_settled.v9"; "edit_admission.v2";
+     "edit_undone.v2"; "move_settled.v2"; "undo_not_applied.v2"];
+  List.iter (fun row -> check "malformed recovery record" (decode row = Error Malformed))
+    ["effect_settled.v1", {|{"operation_id":"op","operation_id":"op"}|};
+     "effect_settled.v1", {|{"operation_id":"op","extra":null}|};
+     "effect_admitted.v1", {|{"operation_id":"op"}|};
+     "effect_admitted.v1",
+       {|{"operation_id":"op","protocol":"read","call_id":"c","tool":"edit_file","arguments":"{}"}|};
+     "attempt_admitted", ""; "edit_settled.v1", {|{"operation_id":"op","id":"receipt"}|};
+     "edit_admission.v1", "{"];
+  let rows = List.mapi (fun seq (kind,payload) : Store.journal_entry ->
+    {seq;session_id=sid;kind;payload;created_at=""}) in
+  let pending events = Recovery.pending (rows events) in
+  check "attempt and tool settlements have separate namespaces"
+    (pending [encode admitted; encode (Attempt (Settled_v1,"op"))] =
+       ["invalid_attempt_transition:1";"op"] &&
+     pending [encode (Attempt (Admitted,"op")); encode (Effect_settled "op")] =
+       ["invalid_effect_transition:1";"op"]);
+  check "unknown and malformed settlements stay pending and distinguishable"
+    (pending [encode admitted; "effect_settled.v2","{}"; "effect_settled.v1","{}"] =
+      ["invalid_record:2"; "op"; "unsupported_effect:1"]);
+  check "observations have no admission or settlement authority"
+    (pending ["durability_uncertain.v1","{}"; "edit_reconcile_conflict.v1","{}"] = [] &&
+     pending [encode admitted; "durability_uncertain.v1", {|{"operation_id":"op"}|}] = ["op"]);
+  check "replay distinguishes malformed, unsupported and out-of-phase run events"
+    (Recovery.replay ~session_id:sid (rows ["run_event.v1","?"]) = Error "invalid journal event" &&
+     Recovery.replay ~session_id:sid (rows ["run_event.v2","?"]) = Error "unsupported journal version" &&
+     Result.is_error (Recovery.replay ~session_id:sid (rows [Recovery.event_row (Approval_granted {call_id})])))
+
+let ledger_properties () =
+  let open Recovery_record in
+  let rows = List.mapi (fun seq (kind,payload) : Store.journal_entry ->
+      {seq;session_id=sid;kind;payload;created_at=""}) in
+  (* Enumerate all histories up to four rows. The expected language includes
+     interrupted prefixes as well as complete operations. At every split,
+     extending the prefix must agree with replay from the beginning. *)
+  let verify label alphabet valid =
+    let rec visit depth history =
+      let entries = rows history in
+      let full,pending = Recovery.extend Recovery.empty entries in
+      let expected = List.assoc_opt history valid in
+      check (label ^ " checked transition")
+        (match expected with
+         | None -> full.problems<>[] && pending<>[]
+         | Some ids -> full.problems=[] && pending=ids);
+      for split = 0 to depth do
+        let prefix = Recovery.project (List.take split entries) in
+        let suffix = List.drop split entries in
+        check (label ^ " replay across checkpoint")
+          (Recovery.extend prefix suffix = (full,pending))
+      done;
+      if depth < 4 then List.iter (fun row -> visit (depth+1) (history @ [row])) alphabet
+    in visit 0 [] in
+  let op = "shared-id" in
+  let attempt state = encode (Attempt (state,op)) in
+  let start = attempt Admitted and unknown = attempt Uncertain and ack = attempt Acknowledged in
+  let terminals = [ack;attempt Settled;attempt Settled_v1;attempt Cancelled_local] in
+  verify "attempt" (start::unknown::terminals)
+    ([[],[]; [start],[op]; [start;unknown],[op]; [start;unknown;ack],[]] @
+     List.map (fun terminal -> [start;terminal],[]) terminals);
+  let call : Laccolith_provider.Providers.assembled_tool_call =
+    {call_id="call";name="read_file";arguments_json="{}"} in
+  let dispatch = Recovery.effect_admitted op call and finish = Recovery.effect_settled op in
+  verify "effect" [dispatch;finish] [[],[]; [dispatch],[op]; [dispatch;finish],[]];
+  let payload = Yojson.Basic.to_string (`Assoc ["id",`String op; "path",`String "a";
+    "workspace_scope",`String (digest "ws");"session_scope",`String (digest sid)]) in
+  let undo = "undo_admission.v1",payload and failed = "undo_not_applied.v1",payload
+  and done_undo = "edit_undone.v1",Yojson.Basic.to_string (`Assoc ["id",`String op]) in
+  verify "undo" [undo;failed;done_undo]
+    [[],[]; [undo],[op]; [undo;failed],[]; [undo;done_undo],[]; [undo;failed;undo],[op];
+     [undo;failed;undo;failed],[]; [undo;failed;undo;done_undo],[]];
+  let interleaved = rows [start;dispatch;undo;unknown;finish;failed;undo;ack;done_undo] in
+  check "equal IDs in independent protocols settle in any order" (Recovery.pending interleaved=[])
+
+let interrupted_arguments (arguments_json,valid) root = session root @@ fun ctx ->
+  let tc : Laccolith_provider.Providers.assembled_tool_call =
+    {call_id="call-1";name="read_file";arguments_json} in
+  let read = {request with name=tc.name; risk=Read_only} in
+  Store.append_events ctx.store ~session_id:sid [
+    Recovery.event_row (User_prompt "read"); Recovery.event_row (Model_tool_batch [read]);
+    Recovery.effect_admitted "op" tc];
+  let before = Store.read_journal ctx.store ~session_id:sid in
+  let state,entries = ok (Recovery.recover ctx) in
+  let exchanges = List.filter (fun (e:Store.journal_entry) -> e.kind="tool_exchange") entries in
+  if valid then (
+    check "well-formed but rejected read arguments remain replayable"
+      (Result.is_error (Tool_dispatch.decode ~name:tc.name arguments_json) &&
+       state.in_flight=[] && Recovery.pending entries=[] &&
+       match exchanges,state.settled_results with
+       | [e], [_,Tool_error _] -> Tool_dispatch.extract_json_string "args" e.payload=Some arguments_json
+       | _ -> false))
+  else (
+    check "malformed nested arguments cannot be published or settled"
+      (entries=before && exchanges=[] && state.in_flight=[read] && state.settled_results=[] &&
+       Recovery.pending entries<>[]);
+    let view = ok (Session_view.load ~recover:true (Session_view.create ()) ctx) in
+    check "subsequent request blocked by unresolved admission"
+      (view.pending<>[] && Store.read_journal ctx.store ~session_id:sid=before);
+    Store.append_events ctx.store ~session_id:sid [Recovery.exchange tc "legacy result"];
+    check "malformed historical exchange never reaches request construction"
+      (Session_view.load (Session_view.create ()) ctx = Error "invalid journal tool exchange"))
+
+let unproven_settlement scenario root = session root @@ fun ctx ->
+  let tc : Laccolith_provider.Providers.assembled_tool_call =
+    {call_id="call-1";name="edit_file";arguments_json={|{"path":"a","old_text":"before","new_text":"after"}|}} in
+  let edit ?(session=sid) post = Yojson.Basic.to_string (`Assoc [
+    "operation_id",`String "op"; "id",`String "receipt"; "path",`String "a";
+    "kind",`String "edit"; "mode",`Int 0o644;
+    "workspace_scope",`String (digest (Id.to_string ctx.workspace_id));
+    "session_scope",`String (digest session); "preimage",`String (digest "before");
+    "postimage",`String (digest post)]) in
+  let admission,settlement = match scenario with
+    | `Missing_receipt -> edit "after", ("edit_settled.v1",edit "after")
+    | `Different_postimage -> edit "after", ("edit_settled.v1",edit "unrelated")
+    | `Foreign_settlement -> edit "after", ("edit_settled.v1",edit ~session:"other" "after")
+    | `Foreign_pair ->
+        let other = edit ~session:"other" "after" in other, ("edit_settled.v1",other)
+    | `Unknown_version -> edit "after", ("edit_settled.v2",edit "after")
+    | `Malformed -> edit "after", ("edit_settled.v1", {|{"id":"receipt","operation_id":"op"}|}) in
+  Store.append_events ctx.store ~session_id:sid [
+    Recovery.event_row (User_prompt "change"); Recovery.event_row (Model_tool_batch [request]);
+    Recovery.event_row (Approval_granted {call_id}); Recovery.effect_admitted "op" tc;
+    "edit_admission.v1",admission; settlement];
+  let before = Store.read_journal ctx.store ~session_id:sid in
+  let state,rows = ok (Recovery.recover ctx) in
+  let pending = Recovery.pending rows in
+  check "unproven receipts cannot reconcile a pending admission"
+    (rows=before && List.mem "op" pending &&
+     (List.mem scenario [`Foreign_pair; `Missing_receipt] || List.mem "receipt" pending) &&
+     state.settled_results=[] && state.in_flight=[request]);
+  check "malformed settlement cannot be acknowledged as a provider or command"
+    (Result.is_error (Recovery.acknowledge ctx.store ~workspace:(Id.to_string ctx.workspace_id)
+       ~session_id:sid "op") && Store.read_journal ctx.store ~session_id:sid=before)
+
 let plan_context () =
   let scope = "a" in
   let row (kind,payload) : Store.journal_entry = {seq=0;session_id=sid;kind;payload;created_at=""} in
@@ -183,19 +333,66 @@ let interrupted boundary root =
      | Conflict -> check "do not invent a result" (pending<>[] && receipts=[] && content="other"));
     check "second recovery changes nothing" (ok (Recovery.recover ctx) = (state,entries)))
 
+let interrupted_transaction damage root =
+  let files = ["a";"b"] in
+  List.iter (fun name -> Out_channel.with_open_bin (Filename.concat root name)
+    (fun ch -> output_string ch "old")) files;
+  let operation_id = "tx-operation" in
+  let tc : Laccolith_provider.Providers.assembled_tool_call = {
+    call_id="call-1"; name="edit_files_transaction";
+    arguments_json={|{"edits":[{"path":"a","old_text":"old","new_text":"new"},{"path":"b","old_text":"old","new_text":"new"}]}|}} in
+  session root (fun ctx ->
+    Store.append_events ctx.store ~session_id:sid [
+      Recovery.event_row (User_prompt "edit"); Recovery.event_row (Model_tool_batch [{request with name=tc.name}]);
+      Recovery.event_row (Approval_granted {call_id}); Recovery.effect_admitted operation_id tc];
+    let review = ok (Tool_dispatch.prepare ctx ~name:tc.name ~arguments_json:tc.arguments_json) in
+    check "reviewed transaction member writes" (review.apply ~operation_id ()).ok);
+  (* Reopen after the inner commit but before the model effect was settled. *)
+  Option.iter (fun sql ->
+    let module Db = Laccolith_sys.Sqlite in
+    let db = Db.open_db (Workspace_state.db_path ~workspace_root:root) in
+    Fun.protect ~finally:(fun () -> Db.close_db db)
+      (fun () -> Db.exec db ~sql ~params:[||])) damage;
+  session root (fun ctx ->
+    let before = Store.read_journal ctx.store ~session_id:sid in
+    let state,entries = ok (Recovery.recover ctx) in
+    check "exact transaction receipts required to settle the model effect"
+      (match damage,state.settled_results with
+       | None,[_,Tool_ok _] -> Recovery.pending entries=[] &&
+           List.length (List.filter (fun (e:Store.journal_entry) -> e.kind="effect_settled.v1") entries)=1
+       | Some _,[] -> before=entries && List.mem operation_id (Recovery.pending entries)
+       | _ -> false);
+    check "transaction recovery never replays an install"
+      (ok (Recovery.recover ctx)=(state,entries) &&
+       List.for_all (fun name -> In_channel.with_open_bin (Filename.concat root name)
+         In_channel.input_all="new") files))
+
 let interrupt_process root boundary = session root (fun ctx ->
   let operation = "tool-1" in
+  let cancelled = boundary="cancelled" || boundary="cancelled-batch" in
+  let arguments_json = if cancelled then {|{"command":"sleep 5"}|} else {|{"command":"echo done"}|} in
   let tc : Laccolith_provider.Providers.assembled_tool_call =
-    {call_id="call-1";name="run_command";arguments_json={|{"command":"echo done"}|}} in
+    {call_id="call-1";name="run_command";arguments_json} in
   let req = {request with name=tc.name; risk=Process_exec} in
+  let batch = if boundary="cancelled-batch" then
+    [req; {req with call_id=Id.call "later"}] else [req] in
     Store.append_events ctx.store ~session_id:sid [Recovery.event_row (User_prompt "run");
-      Recovery.event_row (Model_tool_batch [req]); Recovery.event_row (Approval_granted {call_id});
+      "disclosure_scope.v1","scope"; "user_prompt","run";
+      Recovery.event_row (Model_tool_batch batch); Recovery.event_row (Approval_granted {call_id});
       Recovery.effect_admitted operation tc];
     if boundary = "admitted" then (
       let a = Process_record.admission ~workspace:(Id.to_string ctx.workspace_id)
           ~session_id:sid ~id:operation ~origin:Model ~pty:false ~argv:["echo";"done"]
           ~timeout_ms:30000 ~max_output_bytes:65536 in
       Store.append_events ctx.store ~session_id:sid [Process_record.encode a Admitted])
+    else if cancelled then (
+      let proposal = ok (Tool_dispatch.prepare ctx ~name:tc.name ~arguments_json:tc.arguments_json) in
+      let result = proposal.apply ~operation_id:operation ~should_cancel:(fun () -> true) () in
+      check "command cancellation boundary" (match result.display with
+        | Captured {capture={cancelled=true;cleanup_observed=true;_};_} -> true | _ -> false);
+      let rows = Store.read_journal ctx.store ~session_id:sid in
+      check "cancel happened before outer settlement"
+        ((List.hd (List.rev rows)).kind="process_cancelled.v1" && Recovery.pending rows=[operation]))
     else if boundary = "result" then (
       let proposal = ok (Tool_dispatch.prepare ctx ~name:tc.name ~arguments_json:tc.arguments_json) in
       check "command returned" (proposal.apply ~operation_id:operation ()).ok;
@@ -221,6 +418,12 @@ let process boundary root =
     check "no inferred process success" (match boundary,state.settled_results with
     | "before", [_,Tool_error _] | "result", [_,Tool_ok _] -> Recovery.pending rows=[]
     | "admitted", [] -> Recovery.pending rows=["tool-1"]
+    | ("cancelled" | "cancelled-batch"), [_,Tool_error _] ->
+        state.phase = Stopped Cancelled && state.pending_approvals=[] && state.in_flight=[] &&
+        Recovery.pending rows=[] && Session_history.project ~scope:"scope" rows=[] &&
+        (List.hd (List.rev rows)).kind="turn_stopped" &&
+        (match checked_step state (User_prompt "fresh") with
+         | Ok (_, [Dispatch_model {turn=2;note="fresh";_}]) -> true | _ -> false)
     | _ -> false))
 
 let () = Eio_main.run @@ fun env ->
@@ -228,7 +431,19 @@ let () = Eio_main.run @@ fun env ->
   match Sys.argv with
   | [|_;"--interrupt";root;boundary|] -> interrupt_process root boundary
   | _ ->
-  List.iter (fun b -> fixture (process b)) ["before"; "admitted"; "result"];
+  List.iter (fun b -> fixture (process b)) ["before"; "admitted"; "result"; "cancelled"; "cancelled-batch"];
+  List.iter (fun damage -> fixture (interrupted_transaction damage))
+    [None; Some "DELETE FROM edit_receipts";
+     Some "DELETE FROM edit_receipts WHERE rel_path='b'";
+     Some "UPDATE edit_receipts SET rel_path='other' WHERE rel_path='b'";
+     Some "UPDATE edit_receipts SET postimage_digest=preimage_digest WHERE rel_path='a'"];
+  recovery_codec ();
+  ledger_properties ();
+  List.iter (fun case -> fixture (interrupted_arguments case))
+    ["{",false; "null",false; "[]",false; {|{"a":{"x":1,"x":2}}|},false;
+     "{unquoted:1}",false; "{}",true; {|{"path":false}|},true];
+  List.iter (fun scenario -> fixture (unproven_settlement scenario))
+    [`Missing_receipt; `Different_postimage; `Foreign_settlement; `Foreign_pair; `Unknown_version; `Malformed];
   plan_context ();
   fixture inspections;
   fixture approvals;

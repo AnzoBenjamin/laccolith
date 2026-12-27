@@ -17,11 +17,19 @@ type symbol = {
   kind : string;
   name : string;
   line_no : int;
+  end_line : int;
 }
+
+type fallback_reason = Unsupported_language | Parse_error
+type outline_status = Parsed | Baseline of fallback_reason
 
 type outline_result = {
   rel_path : string;
+  content_digest : Content_digest.t;
   producer : string;
+  compiler_version : string option;
+  status : outline_status;
+  truncated : bool;
   symbols : symbol list;
 }
 
@@ -172,9 +180,8 @@ let after ~prefix s =
   let pl = String.length prefix in
   String.sub s pl (String.length s - pl)
 
-let outline ~rel_path ~content =
+let baseline ~rel_path ~content ~emit =
   let lines = String.split_on_char '\n' content in
-  let syms = ref [] in
   let is_zig = ends_with ~suffix:".zig" rel_path in
   let is_ml =
     ends_with ~suffix:".ml" rel_path || ends_with ~suffix:".mli" rel_path
@@ -185,7 +192,7 @@ let outline ~rel_path ~content =
       let s = String.trim raw in
       let add kind rest =
         match first_ident rest with
-        | Some name -> syms := { kind; name; line_no } :: !syms
+        | Some name -> emit kind name line_no line_no
         | None -> ()
       in
       if is_ml then (
@@ -203,9 +210,53 @@ let outline ~rel_path ~content =
       else if starts_with ~prefix:"def " s then add "fn" (after ~prefix:"def " s)
       else if starts_with ~prefix:"function " s then add "fn" (after ~prefix:"function " s)
       else if starts_with ~prefix:"class " s then add "class" (after ~prefix:"class " s))
-    lines;
-  {
-    rel_path;
-    producer = "laccolith-baseline-outline-v1";
-    symbols = List.rev !syms;
-  }
+    lines
+
+let outline ~rel_path ~content =
+  let content_digest = Content_digest.of_string content in
+  (* Nested qualification can expand a small file into many megabytes of
+     repeated prefixes. Stop before constructing an unbounded response. *)
+  let collect ~producer ~compiler_version status extract =
+    let symbols = ref [] and remaining = ref (256 * 1024) in
+    let exception Limit in
+    let emit kind name line_no end_line =
+      remaining := !remaining - String.length name - 32;
+      if !remaining < 0 then raise Limit;
+      symbols := { kind; name; line_no; end_line } :: !symbols
+    in
+    let truncated = try extract ~emit; false with Limit -> true in
+    { rel_path; content_digest; producer; compiler_version; status; truncated;
+      symbols = List.rev !symbols }
+  in
+  let fallback compiler_version reason =
+    collect ~producer:"laccolith-baseline-outline-v1" ~compiler_version
+      (Baseline reason) (baseline ~rel_path ~content)
+  in
+  let interface = ends_with ~suffix:".mli" rel_path in
+  if interface || ends_with ~suffix:".ml" rel_path then
+    let compiler_version = Some Sys.ocaml_version in
+    try
+      collect ~producer:"laccolith-ocaml-parsetree-v1" ~compiler_version Parsed
+        (Ocaml_outline.extract ~interface ~rel_path ~content)
+    with
+    | Syntaxerr.Error _ | Syntaxerr.Escape_error | Lexer.Error _ | Parser.Error
+    | Location.Error _ | Stack_overflow -> fallback compiler_version Parse_error
+  else fallback None Unsupported_language
+
+let symbol_range symbol =
+  if symbol.line_no = symbol.end_line then string_of_int symbol.line_no
+  else Printf.sprintf "%d-%d" symbol.line_no symbol.end_line
+
+let outline_summary result =
+  let compiler = match result.compiler_version with
+    | Some version -> " · OCaml " ^ version
+    | None -> ""
+  in
+  let status = match result.status with
+    | Parsed -> "parsed · syntax only, no type checking, include resolution or PPX expansion"
+    | Baseline Parse_error -> "partial · OCaml parse failed, heuristic line matches only"
+    | Baseline Unsupported_language -> "partial · unsupported language, heuristic line matches only"
+  in
+  Printf.sprintf "producer=%s%s · %s%s · digest=%s" result.producer compiler status
+    (if result.truncated then " · truncated" else "")
+    (Content_digest.to_hex result.content_digest)

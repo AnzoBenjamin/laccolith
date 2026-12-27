@@ -2,7 +2,8 @@
 
 This document defines the visual design system, layout geometry, custom glyph
 tiers, mouse + keyboard interaction model, and terminal rendering pipeline for
-`laccolith-tui` (pure OCaml layout/state) + `laccolith-sys` (Zig VT cell buffer).
+`laccolith-tui` (pure OCaml layout, state and row comparison) and
+`laccolith-sys` (native terminal I/O).
 
 The goal is an **award-winning, craft-grade terminal interface**: calm,
 high-density without clutter, flicker-free, instantly navigable by both mouse
@@ -25,6 +26,13 @@ shared window. When only an input ceiling is known, it compares input alone
 against `input`. `?` denotes a missing limit or usage count; changing models
 clears prior usage, cache and cost indicators. `/untrust` disables workspace
 tools across launches; `/trust` opens the workspace and policy digest review.
+
+A slow initial model lookup or `/models` refresh shows a cancellable status.
+The terminal still handles resize. Press `Esc` or `Ctrl+C` to cancel a lookup,
+verification or a running approved command. The owner waits for cleanup
+before continuing. A cancelled command can leave earlier effects in place.
+A lost terminal ends the session with status 6 and cancels active workers.
+An interrupted poll with a connected terminal remains an ordinary input wait.
 
 While the model is waiting or streaming, `Esc` closes an open inspector.
 In the conversation it stops the turn locally. `Ctrl+C` stops the model
@@ -139,15 +147,38 @@ current file or executes a historical command. See the [retention
 settings](../../README.md#retained-command-output).
 Pending approval and full proposal review take priority over every inspector.
 
+### Current rendering pipeline
+
+The host discovers terminal capabilities at startup. The input loop checks
+the window size through a separate Zig call on its 50 ms idle poll. This
+avoids opening a new pseudoterminal during each poll. A resize clears stale
+mouse targets and forces a full redraw.
+
+OCaml lays out a complete screen and computes hitboxes on each render.
+`Frame_diff` compares the styled rows with the last successful write.
+Changed rows are addressed by position, erased, then rewritten. The cursor
+ends in the same place as after a full draw. An unchanged screen needs no
+write. The C terminal bridge encloses each nonempty update in synchronized
+output (`CSI ? 2026 h/l`). The first draw, a resize, a failed write or a
+return from a standalone view such as the proposal pager requires a fresh
+frame. If terminal output fails during a session, the host stops accepting
+input and releases the session. Rows that might wrap or leave a style or hyperlink open bypass the
+cache. Per-cell comparison in Zig remains a design target.
+
+During a streamed reply the host coalesces text previews to at most 30 per
+second. Each preview ends at a whitespace boundary and applies redaction
+to the whole prefix, so credentials split across chunks stay withheld.
+The final reply uses the complete redacted text. Input, cancellation,
+approval and completion updates do not wait for the preview timer.
+
 The following sections include further design targets. See the
 [gate audit](../roadmap/implementation-audit.md).
 
 ### Scrollback & Modal Strategy
 
-- **Main surface:** Uses a synchronized-output (`CSI ? 2026 h/l`) cell-buffer
-  renderer in `laccolith-sys` with smooth virtual scrolling, mouse-wheel
-  support, and **OSC 52 clipboard copy** (plus `Shift+Drag` passthrough to
-  native terminal selection).
+- **Main surface:** Future work includes smooth virtual scrolling and
+  **OSC 52 clipboard copy** with `Shift+Drag` passthrough to native terminal
+  selection.
 - **Full-screen overlays:** Side-by-side diff review (`d`), full Evidence graph
   inspector (`e`), `/replay` timeline scrubber, and session picker open as
   focused full-screen overlays and restore exact scroll position on `Esc`/`q`.
@@ -163,8 +194,8 @@ The following sections include further design targets. See the
 - **Restrained borders:** Rounded corners (`╭─╮╰─╯`) are reserved strictly for
   interactive focus surfaces (Approval Cards, Composer, Modals, Command
   Palette). Ordinary stream content relies on spacing and hairline rails.
-- **Syntax & diff craft:** Uses the `tree-sitter` already vendored in
-  `laccolith-sys` for real syntax-highlighted markdown code fences and
+- **Syntax & diff craft:** The design calls for `tree-sitter` in
+  `laccolith-sys` for syntax-highlighted markdown code fences and
   **word-level inline diff highlights** (highlighting the exact changed tokens
   within a modified line, not just full-line red/green).
 - **Evidence without banner blindness:**

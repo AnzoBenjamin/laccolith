@@ -132,7 +132,57 @@ let size_limit path =
   check "64 KiB registry" (String.length bytes = limit && load_routes ~path () = Ok [full]);
   check "oversize write" (Result.is_error (add_route ~path first) && read path = bytes)
 
+let tool_arguments () =
+  let open Laccolith_core.Tool_registry in
+  let decode = Laccolith_host.Tool_dispatch.decode in
+  let plan tasks = decode ~name:"update_plan" ({|{"revision":"2","tasks":|} ^ tasks ^ "}") in
+  let transaction edits = decode ~name:"edit_files_transaction" ({|{"edits":|} ^ edits ^ "}") in
+  let task = {|{"id":"7","title":"Read","status":"completed"}|} in
+  let edit = {|{"path":"a","old_text":"old","new_text":"new"}|} in
+  let items n item = "[" ^ String.concat "," (List.init n (fun _ -> item)) ^ "]" in
+  check "ordered task proposals with existing and new IDs"
+    (plan ("[" ^ task ^ {|,{"id":"new","title":"Test","status":"in_progress"}]|}) =
+      Ok (Read (Update_plan {revision=2; tasks=[
+        {id=7; title="Read"; status=Completed}; {id=0; title="Test"; status=Active}]})));
+  check "ordered transaction edits with decoded text"
+    (match transaction ("[" ^ edit ^ {|,{"path":"b","old_text":"α","new_text":"a\nb"}]|}) with
+     | Ok (Write (Edit_files_transaction [{path=a;_}; {path=b;old_text="α";new_text="a\nb"}])) ->
+         Laccolith_core.Types.Rel_path.to_string a = "a" &&
+         Laccolith_core.Types.Rel_path.to_string b = "b"
+     | _ -> false);
+  check "bounded task count" (Result.is_ok (plan (items 100 task)) && Result.is_error (plan (items 101 task)));
+  check "bounded edit count" (Result.is_ok (transaction (items 16 edit)) && Result.is_error (transaction (items 17 edit)));
+  List.iter (fun bad -> check ("invalid task " ^ bad) (Result.is_error (plan (items 1 bad)))) [
+    {|{"id":"new","id":"1","title":"x","status":"pending"}|};
+    {|{"id":"0","title":"x","status":"pending"}|};
+    {|{"id":"01","title":"x","status":"pending"}|};
+    {|{"id":"new","title":"x","status":"active"}|};
+    {|{"id":"new","title":"x","status":null}|};
+  ];
+  List.iter (fun bad -> check ("invalid edit " ^ bad) (Result.is_error (transaction (items 1 bad)))) [
+    {|{"path":"a","path":"b","old_text":"x","new_text":"y"}|};
+    {|{"path":"../a","old_text":"x","new_text":"y"}|};
+    {|{"path":"a","old_text":" \t","new_text":"y"}|};
+    {|{"path":"a","old_text":"x","new_text":"\u0000"}|};
+    {|{"path":"a","old_text":"x","new_text":{"a":true}}|};
+  ];
+  check "malformed plan arguments" (Result.is_error (plan "["));
+  check "unavailable tool" (decode ~name:"not_registered" "{}" = Error "unknown tool");
+  (* These bounds cover the array alone, with compact escapes. Plan title
+     validation and duplicate target checks belong to the respective owners. *)
+  let boundary parse limit encode =
+    let escaped = {|\n\\\"\u007fλ|} in
+    let overhead = String.length (encode escaped) in
+    let make extra = encode (escaped ^ String.make (limit - overhead + extra) 'x') in
+    check "exact compact byte limit" (Result.is_ok (parse (make 0)));
+    check "one byte over compact limit" (Result.is_error (parse (make 1)))
+  in
+  boundary plan 65536 (fun s -> {|[{"id":"new","title":"|} ^ s ^ {|","status":"pending"}]|});
+  boundary transaction (1024 * 1024)
+    (fun s -> {|[{"path":"a","old_text":"x","new_text":"|} ^ s ^ {|"}]|})
+
 let () =
+  tool_arguments ();
   let root = Unix.realpath (Filename.temp_dir "laccolith-registry-" "") in
   let dir = Filename.concat root "laccolith" in
   let path = Filename.concat dir "config.toml" in

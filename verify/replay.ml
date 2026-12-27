@@ -61,7 +61,7 @@ let capture ~cwd ~name ~engine ~level ~timeout_ms ~argv ~declared ~backend ~inpu
           {workspace_root="{stage}"; writable=true; allow_network=false} in
         let prefix = Sandbox.observation_prefix ~backend ~policy |> Result.get_ok in
         prefix, [bin]
-    | Some (Sandbox.Unavailable _) | None -> [], [] in
+    | Some (Sandbox.Unavailable _ | Sandbox.Cleanup_unconfirmed _) | None -> [], [] in
   let declared = List.sort_uniq String.compare declared in
   let files, skipped = match inputs with
     | None -> [], 0

@@ -64,7 +64,7 @@ val credential_kind : resolved_route -> string
 val redacted_summary : resolved_route -> string
 val extract_model_catalog : ?dialect:Providers.dialect -> string -> model_metadata list
 val extract_model_ids : string -> string list
-val fetch_model_catalog : resolved_route -> (model_metadata list, string) result
+val fetch_model_catalog : ?should_cancel:(unit -> bool) -> resolved_route -> (model_metadata list, string) result
 val fetch_models : resolved_route -> (string list, string) result
 val find_model_metadata : model_metadata list -> string -> model_metadata option
 val model_input_budget_tokens : ?dialect:Providers.dialect -> model_metadata -> int option
@@ -105,3 +105,10 @@ val build_request_body :
 (** OpenAI dialects use Azure API-key auth only on a matching HTTPS
     resource endpoint at [<resource>.openai.azure.com/openai/v1]. *)
 val build_headers : ?body:string -> resolved_route -> string array
+
+(** Select the endpoint, auth headers and decoder together. Preparing a request
+    signs the encoded body before admission. Running the closure performs I/O. *)
+val prepare_stream :
+  resolved_route -> body:string ->
+  should_cancel:(unit -> bool) -> timeout_ms:int ->
+  on_event:(Providers.normalized_event -> bool) -> Laccolith_sys.Http.stream_result

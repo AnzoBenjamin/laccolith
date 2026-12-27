@@ -193,68 +193,6 @@ let endpoint base_url =
          | _ -> Other)
   | _ -> Other
 
-let endpoint_url ~dialect ~base_url ~model =
-  let clean = strip_trailing_slash base_url in
-  match dialect with
-  | Providers.Openai_responses -> clean ^ "/responses"
-  | Providers.Openai_chat_completions -> clean ^ "/chat/completions"
-  | Providers.Anthropic_messages -> clean ^ "/messages"
-  | Providers.Google_gemini ->
-      Printf.sprintf "%s/models/%s:streamGenerateContent?alt=sse" clean model
-  | Providers.Vertex_gemini ->
-      Printf.sprintf "%s/models/%s:streamGenerateContent?alt=sse" clean model
-  | Providers.Lmstudio_native -> clean ^ "/api/v1/chat"
-  | Providers.Bedrock_converse -> Printf.sprintf "%s/model/%s/converse" clean model
-  | Providers.Supervised_cli -> clean
-
-let with_model (route : resolved_route) model =
-  let url = endpoint_url ~dialect:route.dialect ~base_url:route.base_url ~model in
-  {route with model; url}
-
-let route_of_user_config ~name ~dialect ~base_url ~model ~credential_ref =
-  let dialect_t =
-    match dialect with
-    | "openai_responses" -> Providers.Openai_responses
-    | "openai_chat_completions" -> Providers.Openai_chat_completions
-    | "anthropic_messages" -> Providers.Anthropic_messages
-    | "google_gemini" -> Providers.Google_gemini
-    | "vertex_gemini" -> Providers.Vertex_gemini
-    | "lmstudio_native" -> Providers.Lmstudio_native
-    | "bedrock_converse" -> Providers.Bedrock_converse
-    | "supervised_cli" -> Providers.Supervised_cli
-    | _ -> invalid_arg "expected a validated provider dialect"
-  in
-  let clean_base = strip_trailing_slash (String.trim base_url) in
-  let ref_s = String.trim credential_ref in
-  let requires_auth =
-    not (ref_s = "" || String.lowercase_ascii ref_s = "none")
-  in
-  let api_key =
-    if not requires_auth then None
-    else if String.length ref_s > 4 && String.sub ref_s 0 4 = "env:" then
-      let env_name = String.sub ref_s 4 (String.length ref_s - 4) in
-      match Sys.getenv_opt env_name with
-      | Some v when String.trim v <> "" -> Some (String.trim v)
-      | _ -> None
-    else None
-  in
-  let eff_model =
-    match Sys.getenv_opt "LACCOLITH_MODEL" with
-    | Some m when String.trim m <> "" -> String.trim m
-    | _ -> model
-  in
-  {
-    name;
-    dialect = dialect_t;
-    base_url = clean_base;
-    url = endpoint_url ~dialect:dialect_t ~base_url:clean_base ~model:eff_model;
-    model = eff_model;
-    credential_source = if requires_auth then ref_s else "none (local)";
-    api_key;
-    requires_auth;
-    store_remote = false;
-  }
-
 (* A key in the environment supplies a selected route, not a destination.
    In particular, removing the final route must leave the client offline. *)
 let unconfigured = {
@@ -435,57 +373,6 @@ let request_input_budget_tokens (route : resolved_route) metadata =
 
 let find_model_metadata catalog id = List.find_opt (fun m -> m.id = id) catalog
 
-let route_headers ?body (r : resolved_route) =
-  let key = Option.value ~default:"" r.api_key in
-  let base = if r.dialect = Providers.Anthropic_messages then
-      ["anthropic-version: 2023-06-01"] else [] in
-  let auth =
-    if not r.requires_auth then []
-    else
-      match r.dialect with
-      | Providers.Openai_responses | Providers.Openai_chat_completions ->
-          if endpoint r.base_url = Azure_openai &&
-             r.url = endpoint_url ~dialect:r.dialect ~base_url:r.base_url ~model:r.model
-          then [ "api-key: " ^ key ]
-          else [ "Authorization: Bearer " ^ key ]
-      | Providers.Anthropic_messages -> [ "x-api-key: " ^ key ]
-      | Providers.Google_gemini -> [ "x-goog-api-key: " ^ key ]
-      | Providers.Vertex_gemini -> [ "Authorization: Bearer " ^ key ]
-      | Providers.Lmstudio_native -> if key = "" then [] else [ "Authorization: Bearer " ^ key ]
-      | Providers.Bedrock_converse ->
-          (match body, r.api_key, Sys.getenv_opt "AWS_SECRET_ACCESS_KEY" with
-           | Some body, Some access_key, Some secret when secret <> "" ->
-               Sigv4.sign ~url:r.url ~body
-                 ~credentials:{Sigv4.access_key; secret_key=secret;
-                               session_token=Sys.getenv_opt "AWS_SESSION_TOKEN"}
-           | _ -> [])
-      | Providers.Supervised_cli -> []
-  in
-  base @ auth
-
-let build_headers ?body r =
-  Array.of_list ("Content-Type: application/json" :: "Accept: text/event-stream" :: route_headers ?body r)
-
-let catalog_url (r : resolved_route) =
-  match r.dialect with
-  | Providers.Lmstudio_native -> strip_trailing_slash r.base_url ^ "/api/v1/models"
-  | Providers.Supervised_cli -> r.base_url
-  | _ -> r.base_url ^ "/models"
-
-let fetch_model_catalog (r : resolved_route) =
-  if not (route_is_ready r) then Error "route_unconfigured"
-  else
-    let headers = Array.of_list ("Accept: application/json" :: route_headers r) in
-    let res = Laccolith_sys.Http.get ~url:(catalog_url r) ~headers ~timeout_ms:15000 in
-    if res.curl_code <> 0 then Error (Printf.sprintf "transport_error(curl=%d)" res.curl_code)
-    else if res.http_status < 200 || res.http_status >= 300 then
-      Error (Printf.sprintf "http_%d" res.http_status)
-    else match extract_model_catalog ~dialect:r.dialect res.body with
-      | [] -> Error "empty_or_invalid_catalog"
-      | models -> Ok models
-
-let fetch_models route = Result.map (List.map (fun m -> m.id)) (fetch_model_catalog route)
-
 let native_tools (dialect : Providers.dialect) =
   let open Laccolith_core.Tool_registry in
   let strings xs = `List (List.map (fun s -> `String s) xs) in
@@ -514,7 +401,10 @@ let native_tools (dialect : Providers.dialect) =
     | Openai_responses -> `Assoc (("type", `String "function") :: fn)
     | Openai_chat_completions -> `Assoc ["type", `String "function"; "function", `Assoc fn]
     | Anthropic_messages | Google_gemini | Vertex_gemini -> `Assoc fn
-    | Lmstudio_native | Bedrock_converse | Supervised_cli -> `Assoc ["type",`String "function"; "function", `Assoc fn]
+    | Bedrock_converse ->
+        `Assoc ["toolSpec", `Assoc ["name", `String schema.name; "description", `String schema.description;
+          "inputSchema", `Assoc ["json", params]]]
+    | Lmstudio_native | Supervised_cli -> `Assoc ["type",`String "function"; "function", `Assoc fn]
   in
   let declarations = `List (List.map declaration schemas) in
   match dialect with
@@ -528,6 +418,7 @@ let native_history dialect compiled =
   let plain role text = match dialect with
     | Google_gemini | Vertex_gemini -> parts (if role="assistant" then "model" else role)
         [`Assoc ["text",`String text]]
+    | Bedrock_converse -> message role (`List [`Assoc ["text", `String text]])
     | _ -> message role (`String text)
   in
   (* Step_boundary is a journal projection marker, never provider content.
@@ -547,7 +438,10 @@ let native_history dialect compiled =
           | Openai_responses ->
               `Assoc ["type",`String "function_call";"call_id",id;"name",name;"arguments",`String arguments],
               `Assoc ["type",`String "function_call_output";"call_id",id;"output",output]
-          | Openai_chat_completions | Lmstudio_native | Bedrock_converse | Supervised_cli ->
+          | Bedrock_converse ->
+              `Assoc ["toolUse", `Assoc ["toolUseId",id;"name",name;"input",input]],
+              `Assoc ["toolResult", `Assoc ["toolUseId",id;"content",`List [`Assoc ["text",output]]]]
+          | Openai_chat_completions | Lmstudio_native | Supervised_cli ->
               `Assoc ["id",id;"type",`String "function";"function",
                 `Assoc ["name",name;"arguments",`String arguments]],
               `Assoc ["role",`String "tool";"tool_call_id",id;"content",output]
@@ -563,7 +457,10 @@ let native_history dialect compiled =
               let content = prefix (fun t -> `Assoc ["text",`String t]) @ calls in
               [parts "model" content;parts "user" results]
           | Openai_responses -> prefix (plain "assistant") @ calls @ results
-          | Lmstudio_native | Bedrock_converse | Supervised_cli | Openai_chat_completions ->
+          | Bedrock_converse ->
+              let content = prefix (fun t -> `Assoc ["text",`String t]) @ calls in
+              [message "assistant" (`List content);message "user" (`List results)]
+          | Lmstudio_native | Supervised_cli | Openai_chat_completions ->
               let content = prefix (fun t -> "content",`String t) in
               `Assoc (["role",`String "assistant";"tool_calls",`List calls] @ content) :: results
         in batch @ history remaining
@@ -605,29 +502,19 @@ let encode ?(include_tools=false) ?store_remote ?(max_tokens=anthropic_default_o
         let fields = [model;stream;"input",`List history;"system_prompt",system] in
         Option.fold ~none:fields ~some:(fun n -> fields @ ["max_output_tokens",`Int n]) max_output_tokens
     | Bedrock_converse ->
-        let converse_messages = List.filter_map (function
-          | `Assoc fields ->
-              (match List.assoc_opt "role" fields, List.assoc_opt "content" fields with
-               | Some (`String role), Some (`String content) ->
-                   Some (`Assoc ["role",`String role; "content",`List [`Assoc ["text",`String content]]])
-               | Some (`String role), Some (`List content) ->
-                   Some (`Assoc ["role",`String role; "content",`List content])
-               | _ -> None)
-          | _ -> None) history in
-        let fields = ["modelId",snd model;"messages",`List converse_messages;
-                      "system",`List [`Assoc ["text",system]]] in
+        let fields = ["messages",`List history; "system",`List [`Assoc ["text",system]]] in
         Option.fold ~none:fields ~some:(fun n -> fields @ ["inferenceConfig",`Assoc ["maxTokens",`Int n]]) max_output_tokens
     | Supervised_cli ->
         let sys = `Assoc ["role",`String "system";"content",system] in
         let fields = [model;stream;"messages",`List (sys::history)] in
         Option.fold ~none:fields ~some:(fun n -> fields @ ["max_tokens",`Int n]) max_output_tokens
   in
-  to_string (`Assoc (if include_tools then ("tools",native_tools dialect)::fields else fields))
-
-let build_request_body ?include_tools ?metadata (r : resolved_route) ~compiled =
-  let store_remote = if endpoint r.base_url = Openrouter then None else Some r.store_remote in
-  let max_output_tokens = Option.bind metadata (output_allowance ~dialect:r.dialect) in
-  encode ?include_tools ?store_remote ?max_output_tokens ~model:r.model ~compiled r.dialect
+  let fields = if not include_tools then fields else
+      let tools = "tools", native_tools dialect in
+      match dialect with
+      | Bedrock_converse -> ("toolConfig", `Assoc [tools]) :: fields
+      | _ -> tools :: fields in
+  to_string (`Assoc fields)
 
 let build_openai_responses_body ~model ~store_remote ~compiled =
   encode ~model ~store_remote ~compiled Openai_responses
@@ -639,3 +526,152 @@ let build_anthropic_messages_body ~model ~max_tokens ~compiled =
   encode ~model ~max_tokens ~compiled Anthropic_messages
 
 let build_gemini_body ~compiled = encode ~model:"" ~compiled Google_gemini
+
+(* A single selection binds a dialect's endpoint, authentication, payload and
+   transport decoder. Generation and discovery share authentication, but only
+   generation signs a body and negotiates a stream. *)
+module type Adapter = sig
+  val url : base_url:string -> model:string -> string
+  val headers : ?body:string -> resolved_route -> string array
+  val catalog_headers : resolved_route -> string array
+  val body : ?include_tools:bool -> ?metadata:model_metadata ->
+    resolved_route -> compiled:compiled_prompt -> string
+  val prepare : resolved_route -> body:string -> should_cancel:(unit -> bool) ->
+    timeout_ms:int -> on_event:(normalized_event -> bool) -> Laccolith_sys.Http.stream_result
+end
+
+let bearer _ _ key = ["Authorization: Bearer " ^ key]
+let openai_auth (route : resolved_route) body key =
+  if endpoint route.base_url = Azure_openai then ["api-key: " ^ key]
+  else bearer route body key
+
+let bedrock_auth (route : resolved_route) body access_key =
+  match body, Sys.getenv_opt "AWS_SECRET_ACCESS_KEY" with
+  | Some body, Some secret when String.trim secret <> "" ->
+      Sigv4.sign ~url:route.url ~body
+        ~credentials:{Sigv4.access_key; secret_key=secret;
+                      session_token=Sys.getenv_opt "AWS_SESSION_TOKEN"}
+  | _ -> []
+
+let adapter dialect =
+  let bind ?(extra=[]) ?(accept="text/event-stream") url auth =
+    (module struct
+      let url ~base_url ~model = url (strip_trailing_slash base_url) model
+      let auth ?body (r : resolved_route) =
+        match r.requires_auth, r.api_key with
+        | true, Some key when r.url = url ~base_url:r.base_url ~model:r.model ->
+            extra @ auth r body key
+        | _ -> extra
+      let headers ?body r =
+        Array.of_list ("Content-Type: application/json" :: ("Accept: " ^ accept) :: auth ?body r)
+      let catalog_headers r = Array.of_list ("Accept: application/json" :: auth r)
+      let body ?include_tools ?metadata (r : resolved_route) ~compiled =
+        let store_remote = if endpoint r.base_url = Openrouter then None else Some r.store_remote in
+        let max_output_tokens = Option.bind metadata (output_allowance ~dialect) in
+        encode ?include_tools ?store_remote ?max_output_tokens ~model:r.model ~compiled dialect
+      let prepare (r : resolved_route) ~body =
+        (* Sign and dispatch the same URL even after a model change. *)
+        let url = url ~base_url:r.base_url ~model:r.model in
+        let headers = headers ~body {r with url} in
+        fun ~should_cancel ~timeout_ms ~on_event ->
+          Providers.stream_live_cancellable ~should_cancel ~dialect ~url ~headers ~body ~timeout_ms ~on_event
+    end : Adapter)
+  in
+  let suffix path base _ = base ^ path in
+  let gemini base model = Printf.sprintf "%s/models/%s:streamGenerateContent?alt=sse" base model in
+  match dialect with
+  | Openai_responses -> bind (suffix "/responses") openai_auth
+  | Openai_chat_completions -> bind (suffix "/chat/completions") openai_auth
+  | Anthropic_messages -> bind ~extra:["anthropic-version: 2023-06-01"] (suffix "/messages")
+      (fun _ _ key -> ["x-api-key: " ^ key])
+  | Google_gemini -> bind gemini (fun _ _ key -> ["x-goog-api-key: " ^ key])
+  | Vertex_gemini -> bind gemini bearer
+  | Lmstudio_native -> bind (suffix "/api/v1/chat") bearer
+  | Bedrock_converse ->
+      bind ~accept:"application/vnd.amazon.eventstream" (fun base model ->
+        Printf.sprintf "%s/model/%s/converse-stream" base (Sigv4.encode_label model)) bedrock_auth
+  | Supervised_cli -> bind (suffix "") (fun _ _ _ -> [])
+
+let endpoint_url ~dialect =
+  let module A = (val adapter dialect) in A.url
+
+let build_request_body ?include_tools ?metadata (r : resolved_route) ~compiled =
+  let module A = (val adapter r.dialect) in A.body ?include_tools ?metadata r ~compiled
+
+let build_headers ?body (r : resolved_route) =
+  let module A = (val adapter r.dialect) in A.headers ?body r
+
+let prepare_stream (r : resolved_route) ~body =
+  let module A = (val adapter r.dialect) in A.prepare r ~body
+
+let with_model (route : resolved_route) model =
+  let url = endpoint_url ~dialect:route.dialect ~base_url:route.base_url ~model in
+  {route with model; url}
+
+let route_of_user_config ~name ~dialect ~base_url ~model ~credential_ref =
+  let dialect_t =
+    match dialect with
+    | "openai_responses" -> Providers.Openai_responses
+    | "openai_chat_completions" -> Providers.Openai_chat_completions
+    | "anthropic_messages" -> Providers.Anthropic_messages
+    | "google_gemini" -> Providers.Google_gemini
+    | "vertex_gemini" -> Providers.Vertex_gemini
+    | "lmstudio_native" -> Providers.Lmstudio_native
+    | "bedrock_converse" -> Providers.Bedrock_converse
+    | "supervised_cli" -> Providers.Supervised_cli
+    | _ -> invalid_arg "expected a validated provider dialect"
+  in
+  let clean_base = strip_trailing_slash (String.trim base_url) in
+  let ref_s = String.trim credential_ref in
+  let requires_auth =
+    not (ref_s = "" || String.lowercase_ascii ref_s = "none")
+  in
+  let api_key =
+    if not requires_auth then None
+    else if String.length ref_s > 4 && String.sub ref_s 0 4 = "env:" then
+      let env_name = String.sub ref_s 4 (String.length ref_s - 4) in
+      match Sys.getenv_opt env_name with
+      | Some v when String.trim v <> "" -> Some (String.trim v)
+      | _ -> None
+    else None
+  in
+  let eff_model =
+    match Sys.getenv_opt "LACCOLITH_MODEL" with
+    | Some m when String.trim m <> "" -> String.trim m
+    | _ -> model
+  in
+  {
+    name;
+    dialect = dialect_t;
+    base_url = clean_base;
+    url = endpoint_url ~dialect:dialect_t ~base_url:clean_base ~model:eff_model;
+    model = eff_model;
+    credential_source = if requires_auth then ref_s else "none (local)";
+    api_key;
+    requires_auth;
+    store_remote = false;
+  }
+
+let catalog_url (r : resolved_route) =
+  match r.dialect with
+  | Providers.Lmstudio_native -> strip_trailing_slash r.base_url ^ "/api/v1/models"
+  | Providers.Supervised_cli -> r.base_url
+  | _ -> r.base_url ^ "/models"
+
+let fetch_model_catalog ?(should_cancel=fun () -> false) (r : resolved_route) =
+  if not (route_is_ready r) then Error "route_unconfigured"
+  else if r.dialect = Bedrock_converse then Error "bedrock_catalog_unavailable"
+  else
+    let module A = (val adapter r.dialect) in
+    let headers = A.catalog_headers r in
+    let res, cancelled = Laccolith_sys.Http.get_cancellable ~should_cancel
+        ~url:(catalog_url r) ~headers ~timeout_ms:15000 in
+    if cancelled then Error "cancelled"
+    else if res.curl_code <> 0 then Error (Printf.sprintf "transport_error(curl=%d)" res.curl_code)
+    else if res.http_status < 200 || res.http_status >= 300 then
+      Error (Printf.sprintf "http_%d" res.http_status)
+    else match extract_model_catalog ~dialect:r.dialect res.body with
+      | [] -> Error "empty_or_invalid_catalog"
+      | models -> Ok models
+
+let fetch_models route = Result.map (List.map (fun m -> m.id)) (fetch_model_catalog route)

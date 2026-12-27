@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
+const header = @import("laccolith_abi.zig");
 
 const StatInfo = struct {
     mode: u32,
@@ -48,7 +49,7 @@ fn statAtNofollow(dirfd: i32, path: [*:0]const u8) StatAtResult {
     }
 }
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 pub const Err = enum(i32) {
     ok = 0,
@@ -61,6 +62,7 @@ pub const Err = enum(i32) {
     io = 7,
     no_mem = 8,
     unavailable = 9,
+    durability_uncertain = 10,
 };
 
 pub const Caps = extern struct {
@@ -73,8 +75,38 @@ pub const Caps = extern struct {
     term_rows: u32,
 };
 
+// Compare independently compiled declarations, including equal-sized swaps.
+fn checkLayout(comptime Z: type, comptime C: type) void {
+    if (@sizeOf(Z) != @sizeOf(C) or @alignOf(Z) != @alignOf(C) or
+        std.meta.fieldNames(Z).len != std.meta.fieldNames(C).len)
+        @compileError("laccolith-sys ABI layout mismatch");
+    for (std.meta.fieldNames(Z)) |field| {
+        const native = @FieldType(Z, field);
+        const other = @FieldType(C, field);
+        if (@offsetOf(Z, field) != @offsetOf(C, field) or
+            @sizeOf(native) != @sizeOf(other) or
+            (@typeInfo(native) == .int and native != other))
+            @compileError("laccolith-sys ABI field mismatch: " ++ field);
+    }
+}
+
+comptime {
+    if (ABI_VERSION != header.LACCOLITH_SYS_ABI_VERSION)
+        @compileError("laccolith-sys ABI version mismatch");
+    checkLayout(Caps, header.laccolith_sys_caps_t);
+    checkLayout(ProcResult, header.laccolith_sys_proc_result_t);
+    for (std.meta.fieldNames(Err)) |field| {
+        var upper: [field.len]u8 = undefined;
+        for (field, 0..) |ch, i| upper[i] = std.ascii.toUpper(ch);
+        const value = @backingInt(@field(Err, field));
+        const name = if (value == 0) "LACCOLITH_OK" else "LACCOLITH_ERR_" ++ upper;
+        if (@field(header, name) != value)
+            @compileError("laccolith-sys ABI error mismatch: " ++ name);
+    }
+}
+
 fn lastErrno() c.E {
-    return @enumFromInt(c._errno().*);
+    return @fromBackingInt(@intCast(c._errno().*));
 }
 
 fn mapErrno(e: c.E) Err {
@@ -93,21 +125,22 @@ export fn laccolith_sys_abi_version() u32 {
     return ABI_VERSION;
 }
 
+export fn laccolith_sys_term_size_v5(cols: *u32, rows: *u32) void {
+    var ws: c.winsize = std.mem.zeroes(c.winsize);
+    const valid = c.ioctl(1, c.T.IOCGWINSZ, @intFromPtr(&ws)) == 0;
+    cols.* = if (valid and ws.col > 0) ws.col else 80;
+    rows.* = if (valid and ws.row > 0) ws.row else 24;
+}
+
 export fn laccolith_sys_capabilities(out_caps: ?*Caps) void {
     const caps = out_caps orelse return;
-    const tty: u32 = if (c.isatty(1) == 1) 1 else 0;
-    var cols: u32 = 80;
-    var rows: u32 = 24;
-    if (tty == 1) {
-        var ws: c.winsize = std.mem.zeroes(c.winsize);
-        if (c.ioctl(1, c.T.IOCGWINSZ, @intFromPtr(&ws)) == 0) {
-            if (ws.col > 0) cols = ws.col;
-            if (ws.row > 0) rows = ws.row;
-        }
-    }
+    const tty: u32 = @intFromBool(c.isatty(1) == 1);
+    var cols: u32 = undefined;
+    var rows: u32 = undefined;
+    laccolith_sys_term_size_v5(&cols, &rows);
     const is_posix: u32 = if (builtin.os.tag == .linux or builtin.os.tag == .macos) 1 else 0;
     var probe: [2]c_int = undefined;
-    const has_pty = laccolith_openpty(&probe) == 0;
+    const has_pty = openPty(&probe);
     if (has_pty) {
         _ = c.close(probe[0]);
         _ = c.close(probe[1]);
@@ -124,23 +157,23 @@ export fn laccolith_sys_capabilities(out_caps: ?*Caps) void {
 }
 
 export fn laccolith_sys_open_workspace(root_path: ?[*:0]const u8, out_dirfd: ?*i32) i32 {
-    const path = root_path orelse return @intFromEnum(Err.invalid_path);
-    const out = out_dirfd orelse return @intFromEnum(Err.invalid_path);
+    const path = root_path orelse return @backingInt(Err.invalid_path);
+    const out = out_dirfd orelse return @backingInt(Err.invalid_path);
     const flags: c.O = .{
         .ACCMODE = .RDONLY,
         .DIRECTORY = true,
         .CLOEXEC = true,
     };
     const fd = c.open(path, flags);
-    if (fd < 0) return @intFromEnum(mapErrno(lastErrno()));
+    if (fd < 0) return @backingInt(mapErrno(lastErrno()));
     out.* = fd;
-    return @intFromEnum(Err.ok);
+    return @backingInt(Err.ok);
 }
 
 export fn laccolith_sys_close_workspace(dirfd: i32) i32 {
-    if (dirfd < 0) return @intFromEnum(Err.invalid_path);
-    if (c.close(dirfd) != 0) return @intFromEnum(mapErrno(lastErrno()));
-    return @intFromEnum(Err.ok);
+    if (dirfd < 0) return @backingInt(Err.invalid_path);
+    if (c.close(dirfd) != 0) return @backingInt(mapErrno(lastErrno()));
+    return @backingInt(Err.ok);
 }
 
 const ParentWalk = struct {
@@ -149,70 +182,113 @@ const ParentWalk = struct {
     leaf: []const u8,
 };
 
-const ParentWalkOutcome = union(enum) {
-    ok: ParentWalk,
-    err: Err,
+const FileError = error{
+    InvalidPath,
+    SymlinkRejected,
+    NonRegularFile,
+    NotFound,
+    Permission,
+    TooLarge,
+    Io,
+    NoMem,
+    Unavailable,
 };
 
-fn walkParentDirs(root_dirfd: i32, rel_slice: []const u8) ParentWalkOutcome {
-    if (root_dirfd < 0 or rel_slice.len == 0) return .{ .err = .invalid_path };
-    if (rel_slice[0] == '/') return .{ .err = .invalid_path };
-    if (rel_slice[rel_slice.len - 1] == '/') return .{ .err = .invalid_path };
+fn asError(code: Err) FileError {
+    return switch (code) {
+        .invalid_path => error.InvalidPath,
+        .symlink_rejected => error.SymlinkRejected,
+        .non_regular_file => error.NonRegularFile,
+        .not_found => error.NotFound,
+        .permission => error.Permission,
+        .too_large => error.TooLarge,
+        .io => error.Io,
+        .no_mem => error.NoMem,
+        .unavailable => error.Unavailable,
+        .ok, .durability_uncertain => unreachable,
+    };
+}
 
-    var cur_fd: i32 = root_dirfd;
-    var owned: bool = false;
+fn abiError(e: FileError) i32 {
+    const code: Err = switch (e) {
+        error.InvalidPath => .invalid_path,
+        error.SymlinkRejected => .symlink_rejected,
+        error.NonRegularFile => .non_regular_file,
+        error.NotFound => .not_found,
+        error.Permission => .permission,
+        error.TooLarge => .too_large,
+        error.Io => .io,
+        error.NoMem => .no_mem,
+        error.Unavailable => .unavailable,
+    };
+    return @backingInt(code);
+}
 
-    var it = std.mem.splitScalar(u8, rel_slice, '/');
-    var prev: ?[]const u8 = null;
+fn walkParentDirs(root_dirfd: i32, rel: []const u8) FileError!ParentWalk {
+    if (root_dirfd < 0) return error.InvalidPath;
+    var fd = root_dirfd;
+    errdefer if (fd != root_dirfd) {
+        _ = c.close(fd);
+    };
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or part.len >= 256 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, ".."))
+            return error.InvalidPath;
+        if (it.index == null) return .{ .parent_fd = fd, .owned_parent = fd != root_dirfd, .leaf = part };
+        var buf: [256]u8 = undefined;
+        @memcpy(buf[0..part.len], part);
+        buf[part.len] = 0;
+        const next = c.openat(fd, @ptrCast(&buf), .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        });
+        if (next < 0) return asError(mapErrno(lastErrno()));
+        if (fd != root_dirfd) _ = c.close(fd);
+        fd = next;
+    }
+    return error.InvalidPath;
+}
 
-    while (it.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
-            if (owned) _ = c.close(cur_fd);
-            return .{ .err = .invalid_path };
-        }
-        if (prev) |dir_seg| {
-            if (dir_seg.len >= 256) {
-                if (owned) _ = c.close(cur_fd);
-                return .{ .err = .invalid_path };
-            }
-            var seg_buf: [256]u8 = undefined;
-            @memcpy(seg_buf[0..dir_seg.len], dir_seg);
-            seg_buf[dir_seg.len] = 0;
+// A failed sync after namespace installation cannot be reported as a
+// pre-installation error. Injection points exist only in Zig test builds.
+const SyncPoint = enum { file, parent, destination, source };
+var injected_sync_failure: ?SyncPoint = null;
 
-            const dir_flags: c.O = .{
-                .ACCMODE = .RDONLY,
-                .DIRECTORY = true,
-                .NOFOLLOW = true,
-                .CLOEXEC = true,
-            };
-            const next_fd = c.openat(cur_fd, @ptrCast(&seg_buf), dir_flags);
-            if (next_fd < 0) {
-                const err = mapErrno(lastErrno());
-                if (owned) _ = c.close(cur_fd);
-                return .{ .err = err };
-            }
-            if (owned) _ = c.close(cur_fd);
-            cur_fd = next_fd;
-            owned = true;
-        }
-        prev = seg;
+fn synced(fd: i32, point: SyncPoint) bool {
+    if (builtin.is_test and injected_sync_failure == point) return false;
+    while (c.fsync(fd) != 0) if (lastErrno() != .INTR) return false;
+    return true;
+}
+
+// The ABI maps two distinct phases to integer codes. Keep them separate
+// internally so a failed directory sync can never enter a cleanup path.
+const Installation = union(enum) {
+    failed: FileError,
+    applied,
+    durability_uncertain,
+
+    fn code(self: Installation) i32 {
+        return switch (self) {
+            .failed => |err| abiError(err),
+            .applied => @backingInt(Err.ok),
+            .durability_uncertain => @backingInt(Err.durability_uncertain),
+        };
     }
 
-    const leaf = prev orelse {
-        if (owned) _ = c.close(cur_fd);
-        return .{ .err = .invalid_path };
-    };
-    if (leaf.len >= 256) {
-        if (owned) _ = c.close(cur_fd);
-        return .{ .err = .invalid_path };
+    fn installed(synced_all: bool) Installation {
+        return if (synced_all) .applied else .durability_uncertain;
     }
-    return .{
-        .ok = .{
-            .parent_fd = cur_fd,
-            .owned_parent = owned,
-            .leaf = leaf,
-        },
+};
+
+export fn laccolith_sys_sync_parent_v5(dirfd: i32, rel_path: ?[*:0]const u8) i32 {
+    const path = rel_path orelse return @backingInt(Err.invalid_path);
+    const walk = walkParentDirs(dirfd, std.mem.span(path)) catch |e| return abiError(e);
+    defer if (walk.owned_parent) {
+        _ = c.close(walk.parent_fd);
     };
+    return if (synced(walk.parent_fd, .parent)) @backingInt(Err.ok) else @backingInt(Err.io);
 }
 
 export fn laccolith_sys_read_file_nofollow(
@@ -234,17 +310,14 @@ export fn laccolith_sys_read_file_mode_nofollow_v2(
     out_len: ?*usize,
     out_mode: ?*u32,
 ) i32 {
-    const path_ptr = rel_path orelse return @intFromEnum(Err.invalid_path);
-    const out_b = out_buf orelse return @intFromEnum(Err.invalid_path);
-    const out_l = out_len orelse return @intFromEnum(Err.invalid_path);
+    const path_ptr = rel_path orelse return @backingInt(Err.invalid_path);
+    const out_b = out_buf orelse return @backingInt(Err.invalid_path);
+    const out_l = out_len orelse return @backingInt(Err.invalid_path);
     out_b.* = null;
     out_l.* = 0;
 
     const rel_slice = std.mem.span(path_ptr);
-    const walk = switch (walkParentDirs(dirfd, rel_slice)) {
-        .ok => |w| w,
-        .err => |e| return @intFromEnum(e),
-    };
+    const walk = walkParentDirs(dirfd, rel_slice) catch |e| return abiError(e);
     defer if (walk.owned_parent) {
         _ = c.close(walk.parent_fd);
     };
@@ -261,20 +334,20 @@ export fn laccolith_sys_read_file_mode_nofollow_v2(
         .CLOEXEC = true,
     };
     const fd = c.openat(walk.parent_fd, @ptrCast(&leaf_buf), open_flags);
-    if (fd < 0) return @intFromEnum(mapErrno(lastErrno()));
+    if (fd < 0) return @backingInt(mapErrno(lastErrno()));
     defer _ = c.close(fd);
 
-    const st = statFd(fd) orelse return @intFromEnum(Err.io);
+    const st = statFd(fd) orelse return @backingInt(Err.io);
 
     const file_type = st.mode & c.S.IFMT;
-    if (file_type == c.S.IFLNK) return @intFromEnum(Err.symlink_rejected);
-    if (file_type != c.S.IFREG or st.nlink != 1) return @intFromEnum(Err.non_regular_file);
+    if (file_type == c.S.IFLNK) return @backingInt(Err.symlink_rejected);
+    if (file_type != c.S.IFREG or st.nlink != 1) return @backingInt(Err.non_regular_file);
 
     const file_size: usize = if (st.size > 0) @intCast(st.size) else 0;
-    if (file_size > max_bytes) return @intFromEnum(Err.too_large);
+    if (file_size > max_bytes) return @backingInt(Err.too_large);
 
     const alloc_size: usize = if (file_size == 0) 1 else file_size;
-    const raw_ptr = c.malloc(alloc_size) orelse return @intFromEnum(Err.no_mem);
+    const raw_ptr = c.malloc(alloc_size) orelse return @backingInt(Err.no_mem);
     const buf: [*]u8 = @ptrCast(raw_ptr);
 
     var total: usize = 0;
@@ -284,7 +357,7 @@ export fn laccolith_sys_read_file_mode_nofollow_v2(
             const e = lastErrno();
             if (e == .INTR) continue;
             c.free(raw_ptr);
-            return @intFromEnum(mapErrno(e));
+            return @backingInt(mapErrno(e));
         }
         if (n == 0) break;
         total += @intCast(n);
@@ -293,15 +366,16 @@ export fn laccolith_sys_read_file_mode_nofollow_v2(
     out_b.* = buf;
     out_l.* = total;
     if (out_mode) |mode| mode.* = st.mode & 0o777;
-    return @intFromEnum(Err.ok);
+    return @backingInt(Err.ok);
 }
 
 export fn laccolith_sys_unlink_nofollow(dirfd: i32, rel_path: ?[*:0]const u8) i32 {
-    const path = rel_path orelse return @intFromEnum(Err.invalid_path);
-    const walk = switch (walkParentDirs(dirfd, std.mem.span(path))) {
-        .ok => |w| w,
-        .err => |e| return @intFromEnum(e),
-    };
+    return unlinkNoFollow(dirfd, rel_path).code();
+}
+
+fn unlinkNoFollow(dirfd: i32, rel_path: ?[*:0]const u8) Installation {
+    const path = rel_path orelse return .{ .failed = error.InvalidPath };
+    const walk = walkParentDirs(dirfd, std.mem.span(path)) catch |e| return .{ .failed = e };
     defer if (walk.owned_parent) {
         _ = c.close(walk.parent_fd);
     };
@@ -311,14 +385,13 @@ export fn laccolith_sys_unlink_nofollow(dirfd: i32, rel_path: ?[*:0]const u8) i3
     const leaf: [*:0]const u8 = @ptrCast(&buf);
     switch (statAtNofollow(walk.parent_fd, leaf)) {
         .ok => |st| {
-            if (st.mode & c.S.IFMT != c.S.IFREG or st.nlink != 1) return @intFromEnum(Err.non_regular_file);
+            if (st.mode & c.S.IFMT != c.S.IFREG or st.nlink != 1) return .{ .failed = error.NonRegularFile };
         },
-        .not_found => return @intFromEnum(Err.not_found),
-        .err => |e| return @intFromEnum(e),
+        .not_found => return .{ .failed = error.NotFound },
+        .err => |e| return .{ .failed = asError(e) },
     }
-    if (c.unlinkat(walk.parent_fd, leaf, 0) != 0) return @intFromEnum(mapErrno(lastErrno()));
-    _ = c.fsync(walk.parent_fd);
-    return @intFromEnum(Err.ok);
+    if (c.unlinkat(walk.parent_fd, leaf, 0) != 0) return .{ .failed = asError(mapErrno(lastErrno())) };
+    return Installation.installed(synced(walk.parent_fd, .parent));
 }
 
 var tmp_counter = std.atomic.Value(u64).init(1);
@@ -338,17 +411,15 @@ fn renameExclusive(from: i32, src: [*:0]const u8, to: i32, dst: [*:0]const u8) E
 
 // No copy/unlink fallback: an interruption must not leave two visible names.
 export fn laccolith_sys_move_nofollow_v2(dirfd: i32, src: ?[*:0]const u8, dst: ?[*:0]const u8) i32 {
-    const from = switch (walkParentDirs(dirfd, std.mem.span(src orelse return @intFromEnum(Err.invalid_path)))) {
-        .ok => |w| w,
-        .err => |e| return @intFromEnum(e),
-    };
+    return moveNoFollow(dirfd, src, dst).code();
+}
+
+fn moveNoFollow(dirfd: i32, src: ?[*:0]const u8, dst: ?[*:0]const u8) Installation {
+    const from = walkParentDirs(dirfd, std.mem.span(src orelse return .{ .failed = error.InvalidPath })) catch |e| return .{ .failed = e };
     defer if (from.owned_parent) {
         _ = c.close(from.parent_fd);
     };
-    const to = switch (walkParentDirs(dirfd, std.mem.span(dst orelse return @intFromEnum(Err.invalid_path)))) {
-        .ok => |w| w,
-        .err => |e| return @intFromEnum(e),
-    };
+    const to = walkParentDirs(dirfd, std.mem.span(dst orelse return .{ .failed = error.InvalidPath })) catch |e| return .{ .failed = e };
     defer if (to.owned_parent) {
         _ = c.close(to.parent_fd);
     };
@@ -362,30 +433,29 @@ export fn laccolith_sys_move_nofollow_v2(dirfd: i32, src: ?[*:0]const u8, dst: ?
     const new: [*:0]const u8 = @ptrCast(&dst_buf);
     switch (statAtNofollow(from.parent_fd, old)) {
         .ok => |st| {
-            if (st.mode & c.S.IFMT != c.S.IFREG or st.nlink != 1) return @intFromEnum(Err.non_regular_file);
+            if (st.mode & c.S.IFMT != c.S.IFREG or st.nlink != 1) return .{ .failed = error.NonRegularFile };
         },
-        .not_found => return @intFromEnum(Err.not_found),
-        .err => |e| return @intFromEnum(e),
+        .not_found => return .{ .failed = error.NotFound },
+        .err => |e| return .{ .failed = asError(e) },
     }
     const result = renameExclusive(from.parent_fd, old, to.parent_fd, new);
-    if (result == .ok) {
-        _ = c.fsync(to.parent_fd);
-        if (from.parent_fd != to.parent_fd) _ = c.fsync(from.parent_fd);
-    }
-    return @intFromEnum(result);
+    if (result != .ok) return .{ .failed = asError(result) };
+    const destination = synced(to.parent_fd, .destination);
+    const source = from.parent_fd == to.parent_fd or synced(from.parent_fd, .source);
+    return Installation.installed(destination and source);
 }
 
 export fn laccolith_sys_create_atomic_nofollow(dirfd: i32, rel_path: ?[*:0]const u8, data: ?[*]const u8, len: usize) i32 {
-    return writeAtomic(dirfd, rel_path, data, len, false, null);
+    return writeAtomic(dirfd, rel_path, data, len, false, null).code();
 }
 
 export fn laccolith_sys_create_atomic_mode_nofollow_v2(dirfd: i32, rel_path: ?[*:0]const u8, data: ?[*]const u8, len: usize, mode: u32) i32 {
-    if (mode > 0o777) return @intFromEnum(Err.invalid_path);
-    return writeAtomic(dirfd, rel_path, data, len, false, @intCast(mode));
+    if (mode > 0o777) return @backingInt(Err.invalid_path);
+    return writeAtomic(dirfd, rel_path, data, len, false, @intCast(mode)).code();
 }
 
 export fn laccolith_sys_write_atomic_nofollow(dirfd: i32, rel_path: ?[*:0]const u8, data: ?[*]const u8, len: usize) i32 {
-    return writeAtomic(dirfd, rel_path, data, len, true, null);
+    return writeAtomic(dirfd, rel_path, data, len, true, null).code();
 }
 
 fn writeAtomic(
@@ -395,15 +465,12 @@ fn writeAtomic(
     len: usize,
     replace: bool,
     restore_mode: ?c.mode_t,
-) i32 {
-    const path_ptr = rel_path orelse return @intFromEnum(Err.invalid_path);
-    if (len > 0 and data == null) return @intFromEnum(Err.invalid_path);
+) Installation {
+    const path_ptr = rel_path orelse return .{ .failed = error.InvalidPath };
+    if (len > 0 and data == null) return .{ .failed = error.InvalidPath };
 
     const rel_slice = std.mem.span(path_ptr);
-    const walk = switch (walkParentDirs(dirfd, rel_slice)) {
-        .ok => |w| w,
-        .err => |e| return @intFromEnum(e),
-    };
+    const walk = walkParentDirs(dirfd, rel_slice) catch |e| return .{ .failed = e };
     defer if (walk.owned_parent) {
         _ = c.close(walk.parent_fd);
     };
@@ -417,13 +484,13 @@ fn writeAtomic(
     switch (statAtNofollow(walk.parent_fd, @ptrCast(&leaf_buf))) {
         .ok => |existing_st| {
             const ftype = existing_st.mode & c.S.IFMT;
-            if (ftype == c.S.IFLNK) return @intFromEnum(Err.symlink_rejected);
-            if (ftype != c.S.IFREG or existing_st.nlink != 1) return @intFromEnum(Err.non_regular_file);
-            if (!replace) return @intFromEnum(Err.io);
+            if (ftype == c.S.IFLNK) return .{ .failed = error.SymlinkRejected };
+            if (ftype != c.S.IFREG or existing_st.nlink != 1) return .{ .failed = error.NonRegularFile };
+            if (!replace) return .{ .failed = error.Io };
             exact_mode = @intCast(existing_st.mode & 0o777);
         },
         .not_found => {},
-        .err => |e| return @intFromEnum(e),
+        .err => |e| return .{ .failed = asError(e) },
     }
 
     // Create unique temp file in parent directory without following symlinks.
@@ -431,7 +498,7 @@ fn writeAtomic(
     const seq: u64 = tmp_counter.fetchAdd(1, .monotonic);
     var tmp_name_buf: [128]u8 = undefined;
     const tmp_slice = std.fmt.bufPrint(tmp_name_buf[0..127], ".laccolith.tmp.{d}.{d}", .{ pid, seq }) catch {
-        return @intFromEnum(Err.io);
+        return .{ .failed = error.Io };
     };
     tmp_name_buf[tmp_slice.len] = 0;
     const tmp_ptr: [*:0]const u8 = @ptrCast(&tmp_name_buf);
@@ -444,47 +511,42 @@ fn writeAtomic(
         .CLOEXEC = true,
     };
     const initial_mode: c.mode_t = if (exact_mode != null) 0o600 else 0o644;
-    const tmp_fd = c.openat(walk.parent_fd, tmp_ptr, create_flags, initial_mode);
-    if (tmp_fd < 0) return @intFromEnum(mapErrno(lastErrno()));
+    const bytes = if (data) |src| src[0..len] else &.{};
+    installTemp(walk.parent_fd, tmp_ptr, @ptrCast(&leaf_buf), bytes, create_flags, initial_mode, exact_mode, replace) catch |e| return .{ .failed = e };
+    return Installation.installed(synced(walk.parent_fd, .parent));
+}
 
-    var written: usize = 0;
-    if (data) |src| {
-        while (written < len) {
-            const n = c.write(tmp_fd, src + written, len - written);
+// All fallible operations here precede the atomic rename. Cleanup must
+// never remove a new object that reused the temporary name afterwards.
+fn installTemp(parent: i32, tmp: [*:0]const u8, leaf: [*:0]const u8, data: []const u8, flags: c.O, initial_mode: c.mode_t, exact_mode: ?c.mode_t, replace: bool) FileError!void {
+    const fd = c.openat(parent, tmp, flags, initial_mode);
+    if (fd < 0) return asError(mapErrno(lastErrno()));
+    errdefer _ = c.unlinkat(parent, tmp, 0);
+    {
+        errdefer _ = c.close(fd);
+        var written: usize = 0;
+        while (written < data.len) {
+            const n = c.write(fd, data.ptr + written, data.len - written);
             if (n < 0) {
                 const e = lastErrno();
                 if (e == .INTR) continue;
-                _ = c.close(tmp_fd);
-                _ = c.unlinkat(walk.parent_fd, tmp_ptr, 0);
-                return @intFromEnum(mapErrno(e));
+                return asError(mapErrno(e));
             }
+            if (n == 0) return error.Io;
             written += @intCast(n);
         }
-    }
-
-    // Restore ordinary permissions after writing, independent of the caller's umask.
-    if ((exact_mode != null and c.fchmod(tmp_fd, exact_mode.?) != 0) or c.fsync(tmp_fd) != 0) {
-        const e = lastErrno();
-        _ = c.close(tmp_fd);
-        _ = c.unlinkat(walk.parent_fd, tmp_ptr, 0);
-        return @intFromEnum(mapErrno(e));
-    }
-    _ = c.close(tmp_fd);
-
-    if (!replace) {
-        // Atomically install the complete file only if the name is absent.
-        const result = renameExclusive(walk.parent_fd, tmp_ptr, walk.parent_fd, @ptrCast(&leaf_buf));
-        if (result != .ok) {
-            _ = c.unlinkat(walk.parent_fd, tmp_ptr, 0);
-            return @intFromEnum(result);
+        if (exact_mode) |mode| {
+            if (c.fchmod(fd, mode) != 0) return asError(mapErrno(lastErrno()));
         }
-    } else if (c.renameat(walk.parent_fd, tmp_ptr, walk.parent_fd, @ptrCast(&leaf_buf)) != 0) {
-        const e = lastErrno();
-        _ = c.unlinkat(walk.parent_fd, tmp_ptr, 0);
-        return @intFromEnum(mapErrno(e));
+        if (!synced(fd, .file)) return error.Io;
     }
-    _ = c.fsync(walk.parent_fd);
-    return @intFromEnum(Err.ok);
+    if (c.close(fd) != 0) return error.Io;
+    if (replace) {
+        if (c.renameat(parent, tmp, parent, leaf) != 0) return asError(mapErrno(lastErrno()));
+    } else {
+        const result = renameExclusive(parent, tmp, parent, leaf);
+        if (result != .ok) return asError(result);
+    }
 }
 
 export fn laccolith_sys_free(ptr: ?*anyopaque) void {
@@ -503,14 +565,80 @@ pub const ProcResult = extern struct {
 };
 
 extern "c" fn pipe(fds: *[2]c_int) c_int;
-extern "c" fn laccolith_openpty(fds: *[2]c_int) c_int;
-extern "c" fn laccolith_child_stdio(out: c_int, err: c_int, pty: c_int, retained_lock_fd: c_int) c_int;
+extern "c" fn openpty(master: *c_int, slave: *c_int, name: ?[*:0]u8, attrs: ?*const c.termios, size: ?*const c.winsize) c_int;
+extern "c" fn closefrom(low_fd: c_int) void;
+extern "c" fn getdtablesize() c_int;
 extern "c" fn chdir(path: [*:0]const u8) c_int;
 extern "c" fn setsid() c.pid_t;
 extern "c" fn execve(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
 extern "c" fn kill(pid: c.pid_t, sig: c_int) c_int;
 extern "c" fn waitpid(pid: c.pid_t, status: *c_int, options: c_int) c.pid_t;
 extern "c" fn _exit(status: c_int) noreturn;
+
+fn openPty(fds: *[2]c_int) bool {
+    return openpty(&fds[0], &fds[1], null, null, null) == 0;
+}
+
+// Set up descriptors in the child without allocating. The installer
+// alone may retain its inherited open file description as descriptor 3.
+fn childStdio(out: c_int, err: c_int, pty: bool, retained_lock_fd: c_int) error{Io}!void {
+    const input = if (pty) out else c.open("/dev/null", .{ .ACCMODE = .RDONLY });
+    if (input < 0 or (pty and c.ioctl(input, header.LACCOLITH_TIOCSCTTY, @as(usize, 0)) < 0)) return error.Io;
+    if (c.dup2(input, 0) < 0 or c.dup2(out, 1) < 0 or c.dup2(if (pty) out else err, 2) < 0)
+        return error.Io;
+    const first: c_int = if (retained_lock_fd >= 0) blk: {
+        if (retained_lock_fd < 3 or c.dup2(retained_lock_fd, 3) < 0 or
+            c.fcntl(3, c.F.SETFD, @as(c_int, 0)) < 0) return error.Io;
+        break :blk 4;
+    } else 3;
+    if (builtin.os.tag == .macos) {
+        var fd = getdtablesize();
+        if (fd < 0) return error.Io;
+        while (fd > first) {
+            fd -= 1;
+            _ = c.close(fd);
+        }
+    } else closefrom(first);
+}
+
+const Child = struct { pid: c.pid_t, stdout: c_int, stderr: c_int };
+
+fn closePair(fds: [2]c_int) void {
+    _ = c.close(fds[0]);
+    _ = c.close(fds[1]);
+}
+
+fn spawnChild(
+    cwd: ?[*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    pty: bool,
+    retained_lock_fd: c_int,
+) FileError!Child {
+    const prog = argv[0] orelse return error.InvalidPath;
+    var out_pipe: [2]c_int = undefined;
+    if (pty) {
+        if (!openPty(&out_pipe)) return error.Unavailable;
+    } else if (pipe(&out_pipe) != 0) return asError(mapErrno(lastErrno()));
+    errdefer closePair(out_pipe);
+    var err_pipe: [2]c_int = undefined;
+    if (pipe(&err_pipe) != 0) return asError(mapErrno(lastErrno()));
+    errdefer closePair(err_pipe);
+    const pid = c.fork();
+    if (pid < 0) return asError(mapErrno(lastErrno()));
+    if (pid == 0) {
+        if (setsid() < 0) _exit(126);
+        childStdio(out_pipe[1], err_pipe[1], pty, retained_lock_fd) catch _exit(126);
+        if (cwd) |dir| {
+            if (chdir(dir) != 0) _exit(126);
+        }
+        _ = execve(prog, argv, envp);
+        _exit(127);
+    }
+    _ = c.close(out_pipe[1]);
+    _ = c.close(err_pipe[1]);
+    return .{ .pid = pid, .stdout = out_pipe[0], .stderr = err_pipe[0] };
+}
 
 fn monotonicMs() i64 {
     var ts: c.timespec = std.mem.zeroes(c.timespec);
@@ -582,49 +710,13 @@ export fn laccolith_sys_run_process_v4(
     userdata: ?*anyopaque,
     out_res: ?*ProcResult,
 ) i32 {
-    const out = out_res orelse return @intFromEnum(Err.invalid_path);
+    const out = out_res orelse return @backingInt(Err.invalid_path);
     out.* = std.mem.zeroes(ProcResult);
     out.exit_code = -1;
 
-    const argv_ptr = argv orelse return @intFromEnum(Err.invalid_path);
-    const prog = argv_ptr[0] orelse return @intFromEnum(Err.invalid_path);
-
-    var out_pipe: [2]c_int = .{ -1, -1 };
-    var err_pipe: [2]c_int = .{ -1, -1 };
-    if (pty != 0) {
-        if (laccolith_openpty(&out_pipe) != 0) return @intFromEnum(Err.unavailable);
-    } else if (pipe(&out_pipe) != 0) return @intFromEnum(mapErrno(lastErrno()));
-    if (pipe(&err_pipe) != 0) {
-        _ = c.close(out_pipe[0]);
-        _ = c.close(out_pipe[1]);
-        return @intFromEnum(mapErrno(lastErrno()));
-    }
-
-    const pid = c.fork();
-    if (pid < 0) {
-        const e = mapErrno(lastErrno());
-        _ = c.close(out_pipe[0]);
-        _ = c.close(out_pipe[1]);
-        _ = c.close(err_pipe[0]);
-        _ = c.close(err_pipe[1]);
-        return @intFromEnum(e);
-    }
-
-    if (pid == 0) {
-        // Child: isolate into its own session / process group for guaranteed cleanup.
-        if (setsid() < 0) _exit(126);
-        if (laccolith_child_stdio(out_pipe[1], err_pipe[1], pty, retained_lock_fd) != 0) _exit(126);
-        if (cwd) |dir| {
-            if (chdir(dir) != 0) _exit(126);
-        }
-        _ = execve(prog, argv_ptr, envp);
-        _exit(127);
-    }
-
-    // Parent: close write ends, poll read ends with deadline.
-    _ = c.close(out_pipe[1]);
-    _ = c.close(err_pipe[1]);
-
+    const argv_ptr = argv orelse return @backingInt(Err.invalid_path);
+    const child = spawnChild(cwd, argv_ptr, envp, pty != 0, retained_lock_fd) catch |e| return abiError(e);
+    const pid = child.pid;
     const start_ms = monotonicMs();
     const deadline_ms: i64 = start_ms + @as(i64, timeout_ms);
 
@@ -632,8 +724,8 @@ export fn laccolith_sys_run_process_v4(
     var stderr_cap: usize = 0;
     var open_fds: usize = 2;
     var pfds: [2]c.pollfd = .{
-        .{ .fd = out_pipe[0], .events = c.POLL.IN, .revents = 0 },
-        .{ .fd = err_pipe[0], .events = c.POLL.IN, .revents = 0 },
+        .{ .fd = child.stdout, .events = c.POLL.IN, .revents = 0 },
+        .{ .fd = child.stderr, .events = c.POLL.IN, .revents = 0 },
     };
     var tmp_buf: [4096]u8 = undefined;
 
@@ -691,18 +783,21 @@ export fn laccolith_sys_run_process_v4(
     while (out.timed_out == 0 and !cancelled) {
         const rc = waitpid(pid, &status, c.W.NOHANG);
         if (rc == pid) {
-            _ = kill(-pid, @intCast(@intFromEnum(c.SIG.KILL)));
+            _ = kill(-pid, @intCast(@backingInt(c.SIG.KILL)));
             var group_gone = false;
             for (0..100) |_| {
-                if (kill(-pid, 0) != 0) { group_gone = true; break; }
+                if (kill(-pid, 0) != 0) {
+                    group_gone = true;
+                    break;
+                }
                 var reap_wait: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
                 _ = c.nanosleep(&reap_wait, null);
             }
             out.cleanup_observed = if (group_gone) 1 else 0;
             out.exit_code = if ((status & 0x7f) == 0) (status >> 8) & 0xff else 128 + (status & 0x7f);
-            return @intFromEnum(Err.ok);
+            return @backingInt(Err.ok);
         }
-        if (rc < 0 and lastErrno() != .INTR) return @intFromEnum(Err.io);
+        if (rc < 0 and lastErrno() != .INTR) return @backingInt(Err.io);
         if (timeout_ms > 0 and monotonicMs() >= deadline_ms) {
             out.timed_out = 1;
             break;
@@ -716,20 +811,66 @@ export fn laccolith_sys_run_process_v4(
 
     // Keep the leader unreaped until escalation so descendants cannot escape
     // the group kill merely because the leader responded to TERM.
-    _ = kill(-pid, @intCast(@intFromEnum(c.SIG.TERM)));
+    _ = kill(-pid, @intCast(@backingInt(c.SIG.TERM)));
     var grace: c.timespec = .{ .sec = 0, .nsec = 100_000_000 };
     _ = c.nanosleep(&grace, null);
-    _ = kill(-pid, @intCast(@intFromEnum(c.SIG.KILL)));
-    _ = kill(pid, @intCast(@intFromEnum(c.SIG.KILL)));
+    _ = kill(-pid, @intCast(@backingInt(c.SIG.KILL)));
+    _ = kill(pid, @intCast(@backingInt(c.SIG.KILL)));
     var wrc = waitpid(pid, &status, 0);
     while (wrc < 0 and lastErrno() == .INTR) wrc = waitpid(pid, &status, 0);
     var group_gone = false;
     for (0..100) |_| {
-        if (kill(-pid, 0) != 0) { group_gone = true; break; }
+        if (kill(-pid, 0) != 0) {
+            group_gone = true;
+            break;
+        }
         var reap_wait: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
         _ = c.nanosleep(&reap_wait, null);
     }
     out.cleanup_observed = if (wrc == pid and group_gone) 1 else 0;
     out.exit_code = -1;
-    return @intFromEnum(Err.ok);
+    return @backingInt(Err.ok);
+}
+
+test "single-name operations distinguish a pre-install fault from failed directory sync" {
+    const expect = std.testing.expect;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = tmp.dir.handle;
+    defer injected_sync_failure = null;
+    const uncertain = @backingInt(Err.durability_uncertain);
+
+    injected_sync_failure = .file;
+    try expect(laccolith_sys_create_atomic_nofollow(root, "target", "before", 6) == @backingInt(Err.io));
+    try expect(statAtNofollow(root, "target") == .not_found);
+    var iter = tmp.dir.iterate();
+    try expect(try iter.next(std.testing.io) == null);
+    injected_sync_failure = .parent;
+    try expect(laccolith_sys_create_atomic_nofollow(root, "target", "before", 6) == uncertain);
+    try expect(statAtNofollow(root, "target").ok.size == 6);
+    try expect(laccolith_sys_write_atomic_nofollow(root, "target", "after", 5) == uncertain);
+    try expect(statAtNofollow(root, "target").ok.size == 5);
+    try expect(laccolith_sys_unlink_nofollow(root, "target") == uncertain);
+    try expect(statAtNofollow(root, "target") == .not_found);
+    try expect(laccolith_sys_sync_parent_v5(root, "target") == @backingInt(Err.io));
+    injected_sync_failure = null;
+    try expect(laccolith_sys_sync_parent_v5(root, "target") == 0);
+    try expect(laccolith_sys_sync_parent_v5(root, "../target") == @backingInt(Err.invalid_path));
+}
+
+test "both directories must sync after a move" {
+    const expect = std.testing.expect;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = tmp.dir.handle;
+    defer injected_sync_failure = null;
+    try expect(c.mkdirat(root, "src", 0o700) == 0);
+    try expect(c.mkdirat(root, "dst", 0o700) == 0);
+    try expect(laccolith_sys_create_atomic_nofollow(root, "src/file", "x", 1) == 0);
+    for ([_]SyncPoint{ .destination, .source }) |point| {
+        injected_sync_failure = point;
+        try expect(laccolith_sys_move_nofollow_v2(root, "src/file", "dst/file") == @backingInt(Err.durability_uncertain));
+        injected_sync_failure = null;
+        try expect(laccolith_sys_move_nofollow_v2(root, "dst/file", "src/file") == 0);
+    }
 }

@@ -5,7 +5,7 @@
                        verify_cli headless terminal_session terminal_worktree))
  (modes native)
  (libraries laccolith_core laccolith_host laccolith_store laccolith_sys
-            laccolith_agents laccolith_provider laccolith_tui laccolith_verify yojson unix))
+            laccolith_agents laccolith_provider laccolith_tui laccolith_verify yojson unix eio eio.unix))
 
 (executable
  (name laccolith)
@@ -25,5 +25,5 @@
   laccolith_verify
   laccolith_tui
   yojson
-  eio_main
+  eio_main eio eio.unix
   unix))

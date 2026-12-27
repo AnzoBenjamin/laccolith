@@ -41,6 +41,7 @@ val feed_chunk : decoder -> string -> decoder * normalized_event list
 val finish_stream : decoder -> normalized_event list
 val assemble_tool_calls : normalized_event list -> assembled_tool_call list
 
+val valid_arguments_json : string -> bool
 val checked_tool_calls : normalized_event list -> (assembled_tool_call list, string) result
 
 (** Emits one merged [Usage] per attempt, including on transport interruption

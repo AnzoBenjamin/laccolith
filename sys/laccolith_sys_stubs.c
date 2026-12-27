@@ -9,13 +9,10 @@
 #include <curl/curl.h>
 #include <sqlite3.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <pthread.h>
 #include <fcntl.h>
-#include <sys/ioctl.h>
-#ifdef __APPLE__
-#include <util.h>
-#else
-#include <pty.h>
-#endif
+#include <errno.h>
 #include <sys/file.h>
 #include <unistd.h>
 #include <string.h>
@@ -34,6 +31,10 @@ CAMLprim value caml_laccolith_sys_abi_version(value v_unit) {
 CAMLprim value caml_laccolith_sys_capabilities(value v_unit) {
     CAMLparam1(v_unit);
     CAMLlocal1(v_res);
+    /* Query the scalar version before writing into a potentially incompatible
+       caller-owned structure. Also verify the version in the result. */
+    if (laccolith_sys_abi_version() != LACCOLITH_SYS_ABI_VERSION)
+        caml_failwith("laccolith-sys capability ABI mismatch");
     laccolith_sys_caps_t caps;
     laccolith_sys_capabilities(&caps);
     if (caps.abi_version != LACCOLITH_SYS_ABI_VERSION) caml_failwith("laccolith-sys capability ABI mismatch");
@@ -50,6 +51,21 @@ CAMLprim value caml_laccolith_sys_capabilities(value v_unit) {
 }
 
 /* --- Workspace & Race-Safe Filesystem --- */
+
+CAMLprim value caml_laccolith_sys_term_size(value unit) {
+    CAMLparam1(unit);
+    CAMLlocal1(pair);
+    uint32_t cols, rows;
+    laccolith_sys_term_size_v5(&cols, &rows);
+    pair = caml_alloc_tuple(2);
+    Store_field(pair, 0, Val_int(cols));
+    Store_field(pair, 1, Val_int(rows));
+    CAMLreturn(pair);
+}
+
+CAMLprim value caml_laccolith_sys_sync_parent(value dirfd, value path) {
+    return Val_int(laccolith_sys_sync_parent_v5(Int_val(dirfd), String_val(path)));
+}
 
 CAMLprim value caml_laccolith_sys_open_workspace(value v_root) {
     CAMLparam1(v_root);
@@ -178,28 +194,23 @@ static int poll_cancel(void *userdata) {
 }
 
 /* --- Process-Group Supervision --- */
-int laccolith_openpty(int fds[2]) {
-    return openpty(&fds[0], &fds[1], NULL, NULL, NULL);
-}
-int laccolith_child_stdio(int out, int err, int pty, int retained_lock_fd) {
-    int in = pty ? out : open("/dev/null", O_RDONLY);
-    if (in < 0 || (pty && ioctl(in, TIOCSCTTY, 0) < 0)) return -1;
-    if (dup2(in, 0) < 0 || dup2(out, 1) < 0 || dup2(pty ? out : err, 2) < 0) return -1;
-    /* Keep the same open file description until the trusted installer exits,
-       even if its parent dies first. All ordinary child calls pass -1. */
-    int first = 3;
-    if (retained_lock_fd >= 0) {
-        if (retained_lock_fd < 3 || dup2(retained_lock_fd, 3) < 0 || fcntl(3, F_SETFD, 0) < 0) return -1;
-        first = 4;
+static void free_strings(char **items) {
+    if (items) {
+        for (char **item = items; *item; ++item) free(*item);
+        free(items);
     }
-#ifdef __APPLE__
-    for (int fd = getdtablesize() - 1; fd >= first; --fd) close(fd);
-#else
-    closefrom(first);
-#endif
-    return 0;
 }
 
+static char **copy_strings(value values) {
+    mlsize_t count = Wosize_val(values);
+    char **items = calloc(count + 1, sizeof(*items));
+    if (!items) return NULL;
+    for (mlsize_t i = 0; i < count; ++i) {
+        items[i] = strdup(String_val(Field(values, i)));
+        if (!items[i]) { free_strings(items); return NULL; }
+    }
+    return items;
+}
 
 CAMLprim value caml_laccolith_sys_run_process(
     value v_cwd, value v_argv, value v_timeout_ms, value v_max_bytes, value v_options
@@ -207,22 +218,16 @@ CAMLprim value caml_laccolith_sys_run_process(
     CAMLparam5(v_cwd, v_argv, v_timeout_ms, v_max_bytes, v_options);
     CAMLlocal5(v_res, v_stdout, v_stderr, v_poll, v_exception);
 
-    mlsize_t argc = Wosize_val(v_argv);
-    const char **c_argv = (const char **)calloc(argc + 1, sizeof(char *));
-    if (!c_argv) caml_raise_out_of_memory();
-
     char *c_cwd = strdup(String_val(v_cwd));
-    for (mlsize_t i = 0; i < argc; i++) {
-        c_argv[i] = strdup(String_val(Field(v_argv, i)));
+    char **c_argv = copy_strings(v_argv);
+    char **envp = copy_strings(Field(v_options, 1));
+    if (!c_cwd || !c_argv || !envp) {
+        free(c_cwd);
+        free_strings(c_argv);
+        free_strings(envp);
+        caml_raise_out_of_memory();
     }
-    c_argv[argc] = NULL;
-
     int pty = Bool_val(Field(v_options, 0));
-    value env = Field(v_options, 1);
-    mlsize_t count = Wosize_val(env);
-    char **envp = calloc(count + 1, sizeof(char *));
-    if (!envp) caml_raise_out_of_memory();
-    for (mlsize_t i = 0; i < count; ++i) envp[i] = strdup(String_val(Field(env, i)));
     uint32_t timeout_ms = (uint32_t)Int_val(v_timeout_ms);
     size_t max_bytes = (size_t)Long_val(v_max_bytes);
     laccolith_sys_proc_result_t res;
@@ -237,15 +242,13 @@ CAMLprim value caml_laccolith_sys_run_process(
     }
     cancel_ctx_t ctx = { &v_poll, &v_exception, 0 };
     caml_release_runtime_system();
-    int32_t rc = laccolith_sys_run_process_v4(c_cwd, c_argv, timeout_ms, max_bytes,
+    int32_t rc = laccolith_sys_run_process_v4(c_cwd, (const char *const *)c_argv, timeout_ms, max_bytes,
         (const char *const *)envp, pty, retained_lock_fd, check, &ctx, &res);
     caml_acquire_runtime_system();
 
-    for (mlsize_t i = 0; i < count; ++i) free(envp[i]);
-    free(envp);
+    free_strings(envp);
     free(c_cwd);
-    for (mlsize_t i = 0; i < argc; i++) free((void *)c_argv[i]);
-    free(c_argv);
+    free_strings(c_argv);
 
     v_stdout = caml_alloc_string(res.stdout_len);
     if (res.stdout_len > 0 && res.stdout_buf != NULL) {
@@ -299,6 +302,7 @@ CAMLprim value caml_laccolith_sqlite_open(value v_path) {
     CAMLparam1(v_path);
     CAMLlocal1(v_db);
     char *path = strdup(String_val(v_path));
+    if (!path) caml_raise_out_of_memory();
     sqlite3 *db = NULL;
     int rc;
 
@@ -308,16 +312,6 @@ CAMLprim value caml_laccolith_sqlite_open(value v_path) {
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
         NULL
     );
-    if (rc == SQLITE_OK && db != NULL) {
-        sqlite3_busy_timeout(db, 5000);
-        sqlite3_exec(
-            db,
-            "PRAGMA journal_mode=WAL;"
-            "PRAGMA synchronous=FULL;"
-            "PRAGMA foreign_keys=ON;",
-            NULL, NULL, NULL
-        );
-    }
     caml_acquire_runtime_system();
     free(path);
 
@@ -346,84 +340,70 @@ CAMLprim value caml_laccolith_sqlite_close(value v_db) {
     CAMLreturn(Val_unit);
 }
 
-CAMLprim value caml_laccolith_sqlite_exec(value v_db, value v_sql, value v_params) {
-    CAMLparam3(v_db, v_sql, v_params);
+/* Prepare on the SQLite owner. SQLITE_TRANSIENT copies even embedded NUL
+   bytes before we yield the OCaml runtime. No OCaml pointers escape. */
+static sqlite3_stmt *sqlite_prepare(value v_db, value v_sql, value v_params) {
     sqlite3 *db = Sqlite_val(v_db);
     if (db == NULL) caml_failwith("sqlite3 handle closed");
-
-    char *sql = strdup(String_val(v_sql));
-    mlsize_t nparams = Wosize_val(v_params);
-    char **params = nparams > 0 ? (char **)calloc(nparams, sizeof(char *)) : NULL;
-    size_t *lens = nparams > 0 ? (size_t *)calloc(nparams, sizeof(size_t)) : NULL;
-    for (mlsize_t i = 0; i < nparams; i++) {
-        value vp = Field(v_params, i);
-        lens[i] = caml_string_length(vp);
-        params[i] = (char *)malloc(lens[i] + 1);
-        memcpy(params[i], String_val(vp), lens[i]);
-        params[i][lens[i]] = '\0';
-    }
-
-    char errbuf[256];
-    errbuf[0] = '\0';
-    int ok = 1;
-
-    caml_release_runtime_system();
     sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        snprintf(errbuf, sizeof(errbuf), "prepare: %s", sqlite3_errmsg(db));
-        ok = 0;
-    } else {
-        for (mlsize_t i = 0; i < nparams; i++) {
-            sqlite3_bind_text(stmt, (int)(i + 1), params[i], (int)lens[i], SQLITE_TRANSIENT);
-        }
-        rc = sqlite3_step(stmt);
-        if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
-            snprintf(errbuf, sizeof(errbuf), "step: %s", sqlite3_errmsg(db));
-            ok = 0;
-        }
+    int rc = sqlite3_prepare_v2(db, String_val(v_sql), -1, &stmt, NULL);
+    if (rc != SQLITE_OK) caml_failwith(sqlite3_errmsg(db));
+    if (stmt == NULL) caml_failwith("empty SQLite statement");
+    mlsize_t count = Wosize_val(v_params);
+    if (count != (mlsize_t)sqlite3_bind_parameter_count(stmt)) {
         sqlite3_finalize(stmt);
+        caml_failwith("SQLite parameter count mismatch");
     }
+    for (mlsize_t i = 0; i < count; i++) {
+        value v = Field(v_params, i);
+        rc = sqlite3_bind_text64(stmt, (int)i + 1, String_val(v),
+                                 caml_string_length(v), SQLITE_TRANSIENT, SQLITE_UTF8);
+        if (rc != SQLITE_OK) {
+            char message[256];
+            snprintf(message, sizeof(message), "SQLite bind: %s", sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            caml_failwith(message);
+        }
+    }
+    return stmt;
+}
+
+CAMLprim value caml_laccolith_sqlite_exec(value v_db, value v_sql, value v_params) {
+    CAMLparam3(v_db, v_sql, v_params);
+    sqlite3_stmt *stmt = sqlite_prepare(v_db, v_sql, v_params);
+    sqlite3 *db = sqlite3_db_handle(stmt);
+    char message[256];
+    caml_release_runtime_system();
+    int rc;
+    do { rc = sqlite3_step(stmt); } while (rc == SQLITE_ROW);
+    int finished = sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE || finished != SQLITE_OK)
+        snprintf(message, sizeof(message), "SQLite step: %s", sqlite3_errmsg(db));
     caml_acquire_runtime_system();
-
-    free(sql);
-    for (mlsize_t i = 0; i < nparams; i++) free(params[i]);
-    free(params);
-    free(lens);
-
-    if (!ok) caml_failwith(errbuf);
+    if (rc != SQLITE_DONE || finished != SQLITE_OK) caml_failwith(message);
     CAMLreturn(Val_unit);
 }
 
 CAMLprim value caml_laccolith_sqlite_query(value v_db, value v_sql, value v_params) {
     CAMLparam3(v_db, v_sql, v_params);
     CAMLlocal4(v_list, v_cons, v_row, v_cell);
-    sqlite3 *db = Sqlite_val(v_db);
-    if (db == NULL) caml_failwith("sqlite3 handle closed");
-
-    const char *sql = String_val(v_sql);
-    sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        caml_failwith(sqlite3_errmsg(db));
-    }
-
-    mlsize_t nparams = Wosize_val(v_params);
-    for (mlsize_t i = 0; i < nparams; i++) {
-        value vp = Field(v_params, i);
-        sqlite3_bind_text(stmt, (int)(i + 1), String_val(vp), (int)caml_string_length(vp), SQLITE_TRANSIENT);
-    }
-
+    sqlite3_stmt *stmt = sqlite_prepare(v_db, v_sql, v_params);
+    sqlite3 *db = sqlite3_db_handle(stmt);
+    int rc;
     v_list = Val_emptylist;
     int ncols = sqlite3_column_count(stmt);
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         v_row = caml_alloc(ncols, 0);
         for (int c = 0; c < ncols; c++) {
-            const unsigned char *txt = sqlite3_column_text(stmt, c);
-            int nbytes = sqlite3_column_bytes(stmt, c);
-            if (txt == NULL) {
+            if (sqlite3_column_type(stmt, c) == SQLITE_NULL) {
                 v_cell = caml_alloc_string(0);
             } else {
+                const unsigned char *txt = sqlite3_column_text(stmt, c);
+                if (txt == NULL) {
+                    sqlite3_finalize(stmt);
+                    caml_failwith("SQLite could not read a result column");
+                }
+                int nbytes = sqlite3_column_bytes(stmt, c);
                 v_cell = caml_alloc_string(nbytes);
                 memcpy(Bytes_val(v_cell), txt, nbytes);
             }
@@ -441,7 +421,7 @@ CAMLprim value caml_laccolith_sqlite_query(value v_db, value v_sql, value v_para
         sqlite3_finalize(stmt);
         caml_failwith(errbuf);
     }
-    sqlite3_finalize(stmt);
+    if (sqlite3_finalize(stmt) != SQLITE_OK) caml_failwith(sqlite3_errmsg(db));
     CAMLreturn(v_list);
 }
 
@@ -459,6 +439,7 @@ static int curl_progress_cb(void *userdata, curl_off_t dltotal, curl_off_t dlnow
 }
 
 static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    if (size && nmemb > SIZE_MAX / size) return 0;
     size_t total = size * nmemb;
     curl_stream_ctx_t *ctx = (curl_stream_ctx_t *)userdata;
     if (ctx->cancel.cancelled) return 0;
@@ -477,60 +458,124 @@ static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata
     return ctx->cancel.cancelled ? 0 : total;
 }
 
+static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
+static CURLcode curl_startup = CURLE_FAILED_INIT;
+
+static void init_curl(void) {
+    curl_startup = curl_global_init(CURL_GLOBAL_DEFAULT);
+}
+
+static struct curl_slist *copy_headers(value headers) {
+    struct curl_slist *list = NULL;
+    for (mlsize_t i = 0; i < Wosize_val(headers); ++i) {
+        struct curl_slist *next = curl_slist_append(list, String_val(Field(headers, i)));
+        if (!next) {
+            curl_slist_free_all(list);
+            caml_raise_out_of_memory();
+        }
+        list = next;
+    }
+    return list;
+}
+
+/* The progress callback can be idle for a second or more before the first
+   byte. Bound the native poll too, so a local stop can promptly join the
+   worker even when the peer has sent no headers. */
+static CURLcode perform_cancellable(CURL *curl, cancel_ctx_t *cancel) {
+    if (poll_cancel(cancel)) return CURLE_ABORTED_BY_CALLBACK;
+    CURLM *multi = curl_multi_init();
+    if (!multi) return CURLE_OUT_OF_MEMORY;
+    CURLcode code = CURLE_FAILED_INIT;
+    if (curl_multi_add_handle(multi, curl) != CURLM_OK) goto done;
+    for (;;) {
+        int active = 0;
+        if (curl_multi_perform(multi, &active) != CURLM_OK) break;
+        if (!active) {
+            int pending;
+            CURLMsg *message = curl_multi_info_read(multi, &pending);
+            if (message && message->msg == CURLMSG_DONE && message->easy_handle == curl)
+                code = message->data.result;
+            break;
+        }
+        if (poll_cancel(cancel)) { code = CURLE_ABORTED_BY_CALLBACK; break; }
+        int ready;
+        if (curl_multi_poll(multi, NULL, 0, 50, &ready) != CURLM_OK) break;
+    }
+    if (curl_multi_remove_handle(multi, curl) != CURLM_OK && code == CURLE_OK)
+        code = CURLE_RECV_ERROR;
+done:
+    if (curl_multi_cleanup(multi) != CURLM_OK && code == CURLE_OK)
+        code = CURLE_RECV_ERROR;
+    return code;
+}
+
+static CURLcode http_transfer(const char *url, struct curl_slist *headers,
+                              const char *body, size_t body_len, long timeout_ms,
+                              curl_write_callback write_cb, void *sink, cancel_ctx_t *cancel,
+                              long *http_status, char errbuf[CURL_ERROR_SIZE]) {
+    if (pthread_once(&curl_once, init_curl) != 0) return CURLE_FAILED_INIT;
+    if (curl_startup != CURLE_OK) return curl_startup;
+    CURL *curl = curl_easy_init();
+    if (!curl) return CURLE_FAILED_INIT;
+    CURLcode code;
+#define SET_OPTION(option, arg) do { \
+    code = curl_easy_setopt(curl, option, arg); \
+    if (code != CURLE_OK) goto cleanup; \
+} while (0)
+    SET_OPTION(CURLOPT_ERRORBUFFER, errbuf);
+    SET_OPTION(CURLOPT_URL, url);
+    if (body) {
+        SET_OPTION(CURLOPT_POST, 1L);
+        SET_OPTION(CURLOPT_POSTFIELDS, body);
+        SET_OPTION(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
+    }
+    if (headers) SET_OPTION(CURLOPT_HTTPHEADER, headers);
+    SET_OPTION(CURLOPT_WRITEFUNCTION, write_cb);
+    SET_OPTION(CURLOPT_WRITEDATA, sink);
+    SET_OPTION(CURLOPT_XFERINFOFUNCTION, curl_progress_cb);
+    SET_OPTION(CURLOPT_XFERINFODATA, cancel);
+    SET_OPTION(CURLOPT_NOPROGRESS, 0L);
+    SET_OPTION(CURLOPT_NOSIGNAL, 1L);
+    if (timeout_ms > 0) SET_OPTION(CURLOPT_TIMEOUT_MS, timeout_ms);
+#undef SET_OPTION
+    code = perform_cancellable(curl, cancel);
+    CURLcode info = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, http_status);
+    if (code == CURLE_OK) code = info;
+cleanup:
+    curl_easy_cleanup(curl);
+    return code;
+}
+
 CAMLprim value caml_laccolith_http_post_stream(
     value v_url, value v_headers, value v_body, value v_timeout_ms, value v_cb
 ) {
     CAMLparam5(v_url, v_headers, v_body, v_timeout_ms, v_cb);
     CAMLlocal5(v_res, v_err, v_chunk_cb, v_poll, v_exception);
 
+    struct curl_slist *headers = copy_headers(v_headers);
     char *url = strdup(String_val(v_url));
     size_t body_len = caml_string_length(v_body);
-    char *body = (char *)malloc(body_len + 1);
+    char *body = malloc(body_len + 1);
+    if (!url || !body) {
+        free(url); free(body); curl_slist_free_all(headers);
+        caml_raise_out_of_memory();
+    }
     memcpy(body, String_val(v_body), body_len);
     body[body_len] = '\0';
-
-    struct curl_slist *hdrs = NULL;
-    mlsize_t nhdrs = Wosize_val(v_headers);
-    for (mlsize_t i = 0; i < nhdrs; i++) {
-        hdrs = curl_slist_append(hdrs, String_val(Field(v_headers, i)));
-    }
-
     long timeout_ms = Long_val(v_timeout_ms);
     v_chunk_cb = Field(v_cb, 0);
     v_poll = Field(v_cb, 1);
     curl_stream_ctx_t ctx = { &v_chunk_cb, { &v_poll, &v_exception, 0 } };
     long http_status = 0;
-    CURLcode code = CURLE_FAILED_INIT;
-    char errbuf[CURL_ERROR_SIZE];
-    errbuf[0] = '\0';
+    char errbuf[CURL_ERROR_SIZE] = {0};
 
     caml_release_runtime_system();
-
-    CURL *curl = curl_easy_init();
-    if (curl != NULL) {
-        curl_easy_setopt(curl, CURLOPT_URL, url);
-        curl_easy_setopt(curl, CURLOPT_POST, 1L);
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
-        if (hdrs != NULL) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
-        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_progress_cb);
-        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx.cancel);
-        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        if (timeout_ms > 0) curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
-        code = curl_easy_perform(curl);
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
-        curl_easy_cleanup(curl);
-    }
-
-    caml_acquire_runtime_system();
-
-    if (hdrs != NULL) curl_slist_free_all(hdrs);
+    CURLcode code = http_transfer(url, headers, body, body_len, timeout_ms,
+        curl_write_cb, &ctx, &ctx.cancel, &http_status, errbuf);
+    curl_slist_free_all(headers);
     free(url);
     free(body);
+    caml_acquire_runtime_system();
 
     if (v_exception != Val_unit) caml_raise(v_exception);
     v_err = caml_copy_string(errbuf[0] ? errbuf : curl_easy_strerror(code));
@@ -550,9 +595,10 @@ typedef struct {
 } curl_buf_t;
 
 static size_t curl_buf_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    if (size && nmemb > SIZE_MAX / size) return 0;
     size_t total = size * nmemb;
     curl_buf_t *b = (curl_buf_t *)userdata;
-    if (b->len + total > b->max_bytes) return 0;
+    if (total > b->max_bytes - b->len) return 0;
     if (b->len + total + 1 > b->cap) {
         size_t new_cap = b->cap == 0 ? 4096 : b->cap * 2;
         while (new_cap < b->len + total + 1) new_cap *= 2;
@@ -568,56 +614,37 @@ static size_t curl_buf_write_cb(char *ptr, size_t size, size_t nmemb, void *user
 }
 
 CAMLprim value caml_laccolith_http_get(
-    value v_url, value v_headers, value v_timeout_ms
+    value v_url, value v_headers, value v_timeout_ms, value v_poll
 ) {
-    CAMLparam3(v_url, v_headers, v_timeout_ms);
-    CAMLlocal3(v_res, v_body, v_err);
-
+    CAMLparam4(v_url, v_headers, v_timeout_ms, v_poll);
+    CAMLlocal4(v_res, v_body, v_err, v_exception);
+    struct curl_slist *headers = copy_headers(v_headers);
     char *url = strdup(String_val(v_url));
-    struct curl_slist *hdrs = NULL;
-    mlsize_t nhdrs = Wosize_val(v_headers);
-    for (mlsize_t i = 0; i < nhdrs; i++) {
-        hdrs = curl_slist_append(hdrs, String_val(Field(v_headers, i)));
-    }
-
+    if (!url) { curl_slist_free_all(headers); caml_raise_out_of_memory(); }
     long timeout_ms = Long_val(v_timeout_ms);
     curl_buf_t buf = { NULL, 0, 0, 2 * 1024 * 1024 };
+    cancel_ctx_t cancel = { &v_poll, &v_exception, 0 };
     long http_status = 0;
-    CURLcode code = CURLE_FAILED_INIT;
-    char errbuf[CURL_ERROR_SIZE];
-    errbuf[0] = '\0';
+    char errbuf[CURL_ERROR_SIZE] = {0};
 
     caml_release_runtime_system();
-    CURL *curl = curl_easy_init();
-    if (curl != NULL) {
-        curl_easy_setopt(curl, CURLOPT_URL, url);
-        if (hdrs != NULL) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_buf_write_cb);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
-        curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        if (timeout_ms > 0) curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
-        code = curl_easy_perform(curl);
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
-        curl_easy_cleanup(curl);
-    }
+    CURLcode code = http_transfer(url, headers, NULL, 0, timeout_ms,
+        curl_buf_write_cb, &buf, &cancel, &http_status, errbuf);
+    curl_slist_free_all(headers);
+    free(url);
     caml_acquire_runtime_system();
 
-    if (hdrs != NULL) curl_slist_free_all(hdrs);
-    free(url);
-
+    if (v_exception != Val_unit) { free(buf.data); caml_raise(v_exception); }
     v_body = caml_alloc_string(buf.len);
-    if (buf.len > 0 && buf.data != NULL) {
-        memcpy(Bytes_val(v_body), buf.data, buf.len);
-    }
+    if (buf.len) memcpy(Bytes_val(v_body), buf.data, buf.len);
     free(buf.data);
-
     v_err = caml_copy_string(errbuf[0] ? errbuf : curl_easy_strerror(code));
-    v_res = caml_alloc_tuple(4);
+    v_res = caml_alloc_tuple(5);
     Store_field(v_res, 0, Val_int((int)http_status));
     Store_field(v_res, 1, Val_int((int)code));
     Store_field(v_res, 2, v_body);
     Store_field(v_res, 3, v_err);
+    Store_field(v_res, 4, Val_bool(cancel.cancelled != 0));
     CAMLreturn(v_res);
 }
 
@@ -630,13 +657,15 @@ CAMLprim value caml_laccolith_http_get(
 static struct termios g_saved_termios;
 static int g_in_raw_mode = 0;
 
-static void write_all_fd(int fd, const uint8_t *buf, size_t len) {
+static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
         ssize_t n = write(fd, buf + off, len - off);
-        if (n <= 0) break;
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return LACCOLITH_ERR_IO;
         off += (size_t)n;
     }
+    return LACCOLITH_OK;
 }
 
 int32_t laccolith_sys_term_enter_raw(void) {
@@ -658,7 +687,10 @@ int32_t laccolith_sys_term_enter_raw(void) {
     /* Alt screen + hide cursor + bracketed paste + SGR mouse (click/wheel) + Kitty keyboard */
     const char *init_seq =
         "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u";
-    write_all_fd(STDOUT_FILENO, (const uint8_t *)init_seq, strlen(init_seq));
+    if (write_all_fd(STDOUT_FILENO, (const uint8_t *)init_seq, strlen(init_seq)) != LACCOLITH_OK) {
+        laccolith_sys_term_leave_raw();
+        return LACCOLITH_ERR_IO;
+    }
     return LACCOLITH_OK;
 }
 
@@ -666,21 +698,21 @@ int32_t laccolith_sys_term_leave_raw(void) {
     if (!g_in_raw_mode) return LACCOLITH_OK;
     const char *exit_seq =
         "\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l";
-    write_all_fd(STDOUT_FILENO, (const uint8_t *)exit_seq, strlen(exit_seq));
-    tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_termios);
+    int rc = write_all_fd(STDOUT_FILENO, (const uint8_t *)exit_seq, strlen(exit_seq));
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_termios) != 0) return LACCOLITH_ERR_IO;
     g_in_raw_mode = 0;
-    return LACCOLITH_OK;
+    return rc;
 }
 
 int32_t laccolith_sys_term_write_sync(const uint8_t *data, size_t len) {
     const char *begin_sync = "\x1b[?2026h";
     const char *end_sync = "\x1b[?2026l";
-    write_all_fd(STDOUT_FILENO, (const uint8_t *)begin_sync, 8);
-    if (data != NULL && len > 0) {
-        write_all_fd(STDOUT_FILENO, data, len);
-    }
-    write_all_fd(STDOUT_FILENO, (const uint8_t *)end_sync, 8);
-    return LACCOLITH_OK;
+    int rc = write_all_fd(STDOUT_FILENO, (const uint8_t *)begin_sync, 8);
+    if (rc == LACCOLITH_OK && data != NULL && len > 0)
+        rc = write_all_fd(STDOUT_FILENO, data, len);
+    /* Always try to release synchronized output after a short write. */
+    int end = write_all_fd(STDOUT_FILENO, (const uint8_t *)end_sync, 8);
+    return rc == LACCOLITH_OK ? end : rc;
 }
 
 int32_t laccolith_sys_term_read_input(
@@ -693,11 +725,15 @@ int32_t laccolith_sys_term_read_input(
     pfd.events = POLLIN;
     pfd.revents = 0;
     int prc = poll(&pfd, 1, (int)timeout_ms);
-    if (prc <= 0) return LACCOLITH_OK;
+    if (prc < 0) return errno == EINTR ? LACCOLITH_OK : LACCOLITH_ERR_IO;
+    if (prc == 0) return LACCOLITH_OK;
     if (pfd.revents & POLLIN) {
         ssize_t n = read(STDIN_FILENO, out_buf, max_len);
-        if (n > 0) *out_len = (size_t)n;
+        if (n > 0) { *out_len = (size_t)n; return LACCOLITH_OK; }
+        if (n < 0 && errno != EINTR && errno != EAGAIN) return LACCOLITH_ERR_IO;
     }
+    if (pfd.revents & POLLHUP) return LACCOLITH_ERR_UNAVAILABLE;
+    if (pfd.revents & (POLLERR | POLLNVAL)) return LACCOLITH_ERR_IO;
     return LACCOLITH_OK;
 }
 
@@ -720,22 +756,24 @@ CAMLprim value caml_laccolith_term_write_sync(value v_data) {
 
 CAMLprim value caml_laccolith_term_read_input(value v_timeout_ms) {
     CAMLparam1(v_timeout_ms);
-    CAMLlocal1(v_str);
+    CAMLlocal2(v_str, v_result);
     uint8_t buf[1024];
     size_t out_len = 0;
     uint32_t timeout_ms = (uint32_t)Int_val(v_timeout_ms);
 
     caml_release_runtime_system();
-    laccolith_sys_term_read_input(timeout_ms, buf, sizeof(buf), &out_len);
+    int rc = laccolith_sys_term_read_input(timeout_ms, buf, sizeof(buf), &out_len);
     caml_acquire_runtime_system();
 
     v_str = caml_alloc_string(out_len);
     if (out_len > 0) memcpy(Bytes_val(v_str), buf, out_len);
-    CAMLreturn(v_str);
+    v_result = caml_alloc_tuple(2);
+    Store_field(v_result, 0, Val_int(rc));
+    Store_field(v_result, 1, v_str);
+    CAMLreturn(v_result);
 }
 
 #include <dirent.h>
-#include <errno.h>
 #include <sys/stat.h>
 
 /* Each step starts from the previously opened directory. Return file kind
@@ -753,8 +791,16 @@ CAMLprim value caml_laccolith_sys_directory(value root, value rel, value create)
     char *save = NULL;
     for (char *part = strtok_r(path, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
         if (!strcmp(part, ".") || !strcmp(part, "..")) { rc = 1; goto done; }
-        if (Bool_val(create) && mkdirat(fd, part, 0755) < 0 && errno != EEXIST) {
-            rc = 7; goto done;
+        if (Bool_val(create)) {
+            if (mkdirat(fd, part, 0755) != 0 && errno != EEXIST) {
+                rc = LACCOLITH_ERR_IO; goto done;
+            }
+            /* Even EEXIST can be a visible, previously unsynced ancestor
+               left by an earlier interruption. Confirm each parent before
+               allowing any installation below it. */
+            while (fsync(fd) < 0) {
+                if (errno != EINTR) { rc = LACCOLITH_ERR_IO; goto done; }
+            }
         }
         int next = openat(fd, part, flags);
         if (next < 0) { rc = errno == ENOENT ? 4 : 7; goto done; }

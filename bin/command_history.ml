@@ -12,7 +12,7 @@ let of_outcome ~task_id ~id ~file_uri ~prefix (out : Tool_dispatch.dispatch_outc
   let summary = match out.display with
     | Captured {command;capture;_} ->
         Printf.sprintf "run %s (exit=%d%s)" (safe command) capture.exit_code
-          (if capture.timed_out then ", timed out" else "")
+          (if capture.cancelled then ", cancelled" else if capture.timed_out then ", timed out" else "")
     | _ -> safe out.summary in
   let result = match out.display with
     | Read_contents content -> File (safe content)

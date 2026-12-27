@@ -109,23 +109,38 @@ let valid_batch batch =
   in
   batch <> [] && loop Calls.empty batch
 
-(* Reject stale, duplicate and out-of-phase events instead of allowing a
-   late result to reopen a settled turn or bypass a pending approval. *)
-let accepts state = function
-  | User_prompt _ ->
-      (match state.phase with
-      | Idle | Completed | Stopped _ | Cancelled_uncertain -> true
-      | Streaming_model | Waiting_for_approval _ | Executing_tools -> false)
-  | Model_text_completed _ -> state.phase = Streaming_model
-  | Model_tool_batch batch -> state.phase = Streaming_model && valid_batch batch
-  | Tool_completed { call_id; _ } -> pending call_id state.in_flight
-  | Approval_granted { call_id } | Approval_denied { call_id; _ } ->
-      pending call_id state.pending_approvals
-  | (Cancel_requested | Turn_stopped _) as event ->
-      (match state.phase with
-      | Streaming_model | Waiting_for_approval _ | Executing_tools ->
-          event = Cancel_requested || state.in_flight = []
-      | Idle | Completed | Stopped _ | Cancelled_uncertain -> false)
+type transition_error =
+  | Out_of_phase of phase
+  | Invalid_batch
+  | Unknown_call of Id.call Id.t
+  | Pending_effects
+
+let transition_error_to_string = function
+  | Out_of_phase phase -> "out-of-phase event in " ^ phase_to_string phase
+  | Invalid_batch -> "invalid model tool batch"
+  | Unknown_call _ -> "call is not pending"
+  | Pending_effects -> "cannot stop with effects in flight"
+
+(* The same admission rules govern live dispatch and replay. *)
+let validate state event =
+  let wrong_phase = Error (Out_of_phase state.phase) in
+  let require_call id requests =
+    if pending id requests then Ok () else Error (Unknown_call id) in
+  match event, state.phase with
+  | User_prompt _, (Idle | Completed | Stopped _ | Cancelled_uncertain)
+  | Model_text_completed _, Streaming_model -> Ok ()
+  | Model_tool_batch batch, Streaming_model ->
+      if valid_batch batch then Ok () else Error Invalid_batch
+  | Tool_completed {call_id; _}, (Executing_tools | Waiting_for_approval _) ->
+      require_call call_id state.in_flight
+  | (Approval_granted {call_id} | Approval_denied {call_id; _}), Waiting_for_approval _ ->
+      require_call call_id state.pending_approvals
+  | Cancel_requested, (Streaming_model | Waiting_for_approval _ | Executing_tools) -> Ok ()
+  | Turn_stopped _, (Streaming_model | Waiting_for_approval _ | Executing_tools) ->
+      if state.in_flight = [] then Ok () else Error Pending_effects
+  | _ -> wrong_phase
+
+let accepts state event = Result.is_ok (validate state event)
 
 let cancel state =
   let uncertain_cmds =
@@ -237,8 +252,15 @@ let advance state event =
   | Turn_stopped reason ->
       ({state with phase=Stopped reason; pending_approvals=[]}, [])
 
+let checked_step state event =
+  match validate state event with
+  | Ok () -> Ok (advance state event)
+  | Error _ as error -> error
+
 let step state event =
-  if accepts state event then advance state event else (state, [])
+  match checked_step state event with
+  | Ok next -> next
+  | Error _ -> state, []
 
 let attempt_id state =
   Id.attempt
@@ -252,10 +274,9 @@ let replay ~run_id events =
   let rec loop state index = function
     | [] -> Ok state
     | event :: rest ->
-        if accepts state event then
-          let next, _ = advance state event in
-          loop next (index + 1) rest
-        else Error (Printf.sprintf "invalid event %d in %s" index
-                      (phase_to_string state.phase))
+        match checked_step state event with
+        | Ok (next, _) -> loop next (index + 1) rest
+        | Error reason -> Error (Printf.sprintf "invalid event %d in %s (%s)" index
+            (phase_to_string state.phase) (transition_error_to_string reason))
   in
   loop (init ~run_id) 0 events

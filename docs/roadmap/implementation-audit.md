@@ -4,11 +4,31 @@
 
 [Native validation run 52067814460](https://github.com/AnzoBenjamin/laccolith/actions/runs/52067814460)
 completed all 16 fixtures in every job. Fresh local Linux builds matched the
-CI source digest in both profiles. This assessment covers the tested revision.
-The release profile is a Dune build configuration. The executable reports `0.1.0-dev` and native ABI
-3. There is no stable on-disk upgrade contract. The
+CI source digest in both profiles. Those historical artifacts cover revision `ceb5f17` and ABI v3. The current
+working tree uses ABI v5 and needs its own platform evidence. The release
+profile is a Dune build configuration. The executable still reports `0.1.0-dev`.
+There is no stable on-disk upgrade contract. The
 [workplan](production-workplan.md) defines six gates through Phase 6. Phase 4
 is unassigned.
+
+## Language review follow-up
+
+Use the current profile's evidence JSON to establish which fixtures ran.
+The earlier hosted matrix cannot qualify the following working-tree changes.
+
+| Boundary | Executable checks and limitations |
+|---|---|
+| OCaml core and host | `core_properties`, `registry_regressions` and `capability_types.sh` cover checked transitions, typed nested tasks and edits, tool result types, read scope and transaction stages. `capability_regressions` checks range failures, alias revocation and stale or foreign observations. Line reads are host-only. |
+| Recovery | `runtime_regressions` checks contradictory admissions and settlements, missing evidence and full versus split projection. `mutation_regressions` checks restarts across real writes, compensation and failed directory sync. The host syscall injection uses the Linux test linker. A visible create with unproven ownership remains unresolved. |
+| Native ABI and SQLite | `native_abi.sh` checks a version mismatch, same-size field swaps, error renumbering and Zig file and move faults. `sqlite_regressions` refuses contended setup and a silently ignored WAL request, then checks reopening, memory and temporary databases and bind failures. |
+| Providers | `streaming_regressions` checks SSE splits, EOF and allocation growth. `bedrock_regressions` checks binary frame splits and incomplete prefixes. `provider_fixture.py` independently constructs events and checks signed request details. Supported Bedrock content is text and client tool calls. Catalog discovery and live AWS qualification remain open. |
+| Eio and TUI | `runtime_io_regressions` checks shutdown, backpressure, owner callbacks and late accounting. `session_fixture.py` verifies cancellation with silent connections, command and verification cleanup, terminal disconnects, redaction, resize and changed rows. Full layout still precedes row comparison. |
+| Index | `outline_regressions` checks nested declarations, signatures, source ranges, comments, local bindings and labelled fallback. The compiler producer is syntax-only. No graph or persistent index is implied. |
+| Validation | `validation_fixture.py` checks process deadlines, cleanup and evidence completeness. Shell orchestrates the pinned build and link probes. Python owns bounded process execution and report validation. |
+
+The SSE allocation fixture measures cumulative allocations with input chunks
+already prepared. Its ratio check detects repeated copying of an unfinished
+line. Provider latency and peak resident memory require separate measurements.
 
 ## Gate checklist
 
@@ -19,7 +39,7 @@ is unassigned.
 | M1.2 · Host and store | Mutation and runtime fixtures cover no-clobber, ambiguous create, mode preservation, stale bases, lock contention, interrupted edits, rollback, process admissions/results, transaction kill boundaries and restart recovery. One-use approvals cover ordered basis and result manifests. Mode or content drift before admission prevents all writes. Recovery images stay private. | Full-disk, storage corruption and every native syscall failure combination; secure erasure of old DB pages/backups; exhaustive descendant and platform cleanup behavior. Mixed publication/transaction images remain pending for inspection. |
 | M1.3 · Agent and UI | Both CI platforms passed headless and PTY journal parity, reviewed resumed turns, narrow and wide terminal runs, the 128 KiB backpressure case and the large paste. The renderer has deterministic Unicode display-cell tests for CJK, combining marks, emoji clusters, wrapping and composer tails. Fixture cache hits appear in the HUD and usage journal; the explicit cache probe uses an identical bounded synthetic prefix and provider-reported cached-token usage. Replay sends no requests. | Live-provider cache hits, full daily-use parity, accessibility and wider terminal coverage. |
 | M2.1 · Verification | Verification records file contents and modes, selection, declared implementation paths, checker identity, environment, sandbox invocation and a captured native runtime closure for validated Dune profiles. Linux exercises read-only source, private scratch and denied writes. Bubblewrap and Seatbelt passed the observation probes and denied external reads. macOS refused the immutable Dune profile. | Full package provenance beyond the captured native closure, immutable validation on macOS, complete case coverage and authenticated provenance. Arbitrary commands remain observations. |
-| M2.2 · BYOK and transactions | Eight route-specific loopback paths cover OpenAI Responses, Chat Completions, Anthropic Messages, Gemini, Vertex Gemini, native LM Studio, Bedrock Converse SigV4/EventStream and supervised CLI JSONL bridges. Existing tests cover request/response, model limits, usage, redaction, malformed/disconnected streams, conservative no-retry behavior, private bridge input and transaction recovery. Live Command Code qualification observed successful Anthropic Messages and Chat Completions requests plus a repeated cache hit for `gpt-6-luna`. | Full live qualification for every route/model, complete Azure/OpenRouter/compatibility semantics, real credential rotation/keychain/OAuth, clean-machine setup and complete retry/rate/cancellation matrix remain open. |
+| M2.2 · BYOK and transactions | Eight route-specific loopback paths cover OpenAI Responses, Chat Completions, Anthropic Messages, Gemini, Vertex Gemini, native LM Studio, Bedrock ConverseStream with SigV4/EventStream and supervised CLI JSONL bridges. Existing tests cover request/response, model limits, usage, redaction, malformed/disconnected streams, conservative no-retry behavior, private bridge input and transaction recovery. Live Command Code qualification observed successful Anthropic Messages and Chat Completions requests plus a repeated cache hit for `gpt-6-luna`. | Full live qualification for every route/model, complete Azure/OpenRouter/compatibility semantics, real credential rotation/keychain/OAuth, clean-machine setup and complete retry/rate/cancellation matrix remain open. |
 
 ## Verified simplifications and authority boundaries
 
@@ -113,7 +133,7 @@ readiness. The following gaps remain before broader claims or Phase 7 scope.
   PTY, not every terminal emulator.
 - Keep the registry's restricted line grammar explicit. It is not general TOML;
   nested config and migration require a deliberate versioned design.
-- Keep planned index producers, interactive child input, `ask_user`, `web_fetch`,
+- Keep additional index producers, interactive child input, `ask_user`, `web_fetch`,
   broader formal profiles and subagents out of the shipped-feature list until
   each has positive, planted-negative and honest-unavailable tests.
 
@@ -155,7 +175,7 @@ errors, disconnects, probes and interruption. The fixture also checks that:
 
 The route registry supports eight explicit wire/transport paths: OpenAI
 Responses, OpenAI Chat Completions, Anthropic Messages, Gemini, Vertex Gemini,
-native LM Studio, Bedrock Converse and supervised CLI JSONL bridges. Azure
+native LM Studio, Bedrock ConverseStream and supervised CLI JSONL bridges. Azure
 OpenAI, OpenRouter, Anthropic compatibility and Ollama/vLLM compatibility use
 the applicable generic dialect and retain narrower route-specific coverage.
 The setup menu offers presets and custom endpoint paths. Bedrock signing,
@@ -202,7 +222,7 @@ scripts/validate.sh "$(mktemp -d)" release
 git diff --check
 ```
 
-## Matrix evidence
+## Historical matrix evidence
 
 All four [run artifacts](https://github.com/AnzoBenjamin/laccolith/actions/runs/52067814460)
 recorded revision `ceb5f17f7556223dd3d7581a422b4e5a45b7ad84`, 139 files,

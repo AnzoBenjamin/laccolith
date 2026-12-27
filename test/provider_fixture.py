@@ -1,15 +1,18 @@
 """Exercise the real CLI, journal and curl boundary with loopback-only routes."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import hmac
 import http.server
 import json
 import os
 from pathlib import Path
 import pty
 import select
+import signal
 import sqlite3
 import struct
 import zlib
+from urllib.parse import quote
 import subprocess
 import sys
 import tempfile
@@ -21,6 +24,9 @@ requests = []
 responses = []
 received = threading.Event()
 release = threading.Event()
+BEDROCK = "bedrock_converse"
+bedrock_pending = threading.Event()
+bedrock_release = threading.Event()
 CHAT = "openai_chat_completions"
 RESPONSES = "openai_responses"
 ANTHROPIC = "anthropic_messages"
@@ -51,10 +57,17 @@ def check_tools(dialect, tools):
         if dialect in (RESPONSES, CHAT):
             assert tool["type"] == "function"
         fn = tool["function"] if dialect == CHAT else tool
+        if dialect == BEDROCK:
+            assert set(tool) == {"toolSpec"}
+            fn = tool["toolSpec"]
         name = fn["name"]
         seen.add(name)
         assert fn["description"]
-        schema = fn["input_schema" if dialect == ANTHROPIC else "parameters"]
+        if dialect == BEDROCK:
+            assert set(fn) == {"name", "description", "inputSchema"}
+            schema = fn["inputSchema"]["json"]
+        else:
+            schema = fn["input_schema" if dialect == ANTHROPIC else "parameters"]
         assert schema["type"] == "object"
         if dialect != GEMINI:
             assert schema["additionalProperties"] is False
@@ -222,20 +235,126 @@ def native_stream(text="OK"):
                    "stop_reason": "stop"}, "message.end"))
 
 
-def bedrock_frame(payload):
-    body = json.dumps(payload, separators=(",", ":")).encode()
-    headers = (bytes([len(":message-type")]) + b":message-type" + b"\x07" +
-               struct.pack(">H", 5) + b"event" + bytes([len(":event-type")]) + b":event-type" +
-               b"\x07" + struct.pack(">H", 5) + b"chunk")
-    total = 16 + len(headers) + len(body)
-    return struct.pack(">II", total, len(headers)) + b"\0\0\0\0" + headers + body + b"\0\0\0\0"
+# Bedrock Runtime 2023-09-30, REST/JSON ConverseStream. The event name
+# travels in the headers. Only the member's value is serialized as JSON.
+# https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html
+# https://smithy.io/2.0/aws/amazon-eventstream.html
+def event_header(key, value):
+    data = value.encode()
+    return bytes([len(key)]) + key.encode() + struct.pack(">BH", 7, len(data)) + data
 
 
-def bedrock_stream():
-    return b"".join([bedrock_frame({"messageStart": {"role": "assistant"}}),
-                      bedrock_frame({"contentBlockDelta": {"delta": {"text": "bedrock-ok"}}}),
-                      bedrock_frame({"metadata": {"usage": {"inputTokens": 20, "outputTokens": 1}}}),
-                      bedrock_frame({"messageStop": {"stopReason": "end_turn"}})])
+def add_crc(data):
+    return data + struct.pack(">I", zlib.crc32(data))
+
+
+def event_message(headers, body):
+    prelude = struct.pack(">II", 16 + len(headers) + len(body), len(headers))
+    return add_crc(add_crc(prelude) + headers + body)
+
+
+def bedrock_frame(event, payload, *, kind="event", content="application/json", extra=b""):
+    tag = ":exception-type" if kind == "exception" else ":event-type"
+    headers = event_header(tag, event) + event_header(":content-type", content)
+    headers += event_header(":message-type", kind) + extra
+    return event_message(headers, json.dumps(payload, ensure_ascii=False).encode())
+
+
+def bedrock_stream(calls=(), text="bedrock-ok", fault=None):
+    start = bedrock_frame("messageStart", {"role": "assistant"})
+    blocks = b""
+    if text:
+        blocks = bedrock_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": text}})
+        blocks += bedrock_frame("contentBlockStop", {"contentBlockIndex": 0})
+    for index, (cid, name, args) in enumerate(calls, int(bool(text))):
+        identity = {"toolUseId": cid, "name": name}
+        if fault == "server_tool":
+            identity["type"] = "server_tool_use"
+        if fault != "missing_start":
+            blocks += bedrock_frame("contentBlockStart", {
+                "contentBlockIndex": index, "start": {"toolUse": identity}})
+        data = json.dumps(args, ensure_ascii=False)
+        if fault == "invalid_input":
+            data = data[:-1]
+        if fault == "duplicate_key":
+            data = '{"path":"source.txt","path":"other"}'
+        for piece in (data[:8], data[8:]):
+            blocks += bedrock_frame("contentBlockDelta", {
+                "contentBlockIndex": index + int(fault == "wrong_index"),
+                "delta": {"toolUse": {"input": piece}}})
+        if fault != "missing_stop":
+            blocks += bedrock_frame("contentBlockStop", {"contentBlockIndex": index})
+    reason = "tool_use" if calls else "end_turn"
+    if fault == "wrong_reason":
+        reason = "end_turn"
+    if fault == "incomplete":
+        reason = "max_tokens"
+    stop = bedrock_frame("messageStop", {"stopReason": reason})
+    metadata = bedrock_frame("metadata", {
+        "usage": {"inputTokens": 20, "outputTokens": -1 if fault == "bad_usage" else 7,
+                  "totalTokens": 27, "cacheReadInputTokens": 12, "cacheWriteInputTokens": 0},
+        "metrics": {"latencyMs": 8}})
+    exception = bedrock_frame("throttlingException", {"message": "fixture-private-error"}, kind="exception")
+    if fault == "early_metadata":
+        return start + blocks + metadata + stop
+    if fault == "exception":
+        return start + blocks + exception
+    if fault == "duplicate_stop":
+        stop += stop
+    if fault == "missing_metadata":
+        return start + blocks + stop
+    complete = start + blocks + stop + metadata
+    if fault == "late_exception":
+        return complete + exception
+    if fault == "unmodeled_error":
+        return complete + event_message(event_header(":message-type", "error") +
+            event_header(":error-code", "error") + event_header(":error-message", "fixture-private-error"), b"")
+    if fault == "truncated":
+        return complete[:-1]
+    if fault == "partial_exception":
+        return complete + exception[:15]
+    if fault == "duplicate_metadata":
+        return complete + metadata
+    if fault == "frame_crc":
+        return complete[:-1] + bytes([complete[-1] ^ 1])
+    if fault == "prelude_crc":
+        broken = start[:8] + bytes([start[8] ^ 1]) + start[9:-4]
+        return add_crc(broken) + blocks + stop + metadata
+    if fault == "oversized":
+        return add_crc(struct.pack(">II", 8 * 1024 * 1024 + 1, 30))
+    if fault == "bad_lengths":
+        return add_crc(struct.pack(">II", 16, 4))
+    if fault == "wrong_member":
+        start = bedrock_frame("chunk", {"messageStart": {"role": "assistant"}})
+    if fault == "duplicate_header":
+        start = bedrock_frame("messageStart", {"role": "assistant"}, extra=event_header(":event-type", "x"))
+    if fault == "bad_header":
+        start = bedrock_frame("messageStart", {"role": "assistant"}, extra=b"\x03bad\x07\xff\xff")
+    if fault == "wrong_media":
+        start = bedrock_frame("messageStart", {"role": "assistant"}, content="text/plain")
+    return start + blocks + stop + metadata
+
+
+def check_bedrock_request(handler, data):
+    headers = handler.headers
+    assert headers["Accept"] == "application/vnd.amazon.eventstream"
+    assert headers["Content-Type"] == "application/json"
+    assert headers["x-amz-date"] == "20260101T120000Z"
+    assert headers["x-amz-security-token"] == "fixture-session"
+    payload = hashlib.sha256(data).hexdigest()
+    assert headers["x-amz-content-sha256"] == payload
+    signed = "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+    canonical = "".join(f"{name}:{headers[name]}\n" for name in signed.split(";"))
+    request = "\n".join(["POST", quote(handler.path), "", canonical, signed, payload])
+    scope = "20260101/us-east-1/bedrock/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", headers["x-amz-date"], scope,
+                          hashlib.sha256(request.encode()).hexdigest()])
+    key = b"AWS4fixture-secret"
+    for field in scope.split("/"):
+        key = hmac.digest(key, field.encode(), "sha256")
+    signature = hmac.new(key, to_sign.encode(), "sha256").hexdigest()
+    assert headers["Authorization"] == (f"AWS4-HMAC-SHA256 Credential=fixture-access/{scope}, "
+                                        f"SignedHeaders={signed}, Signature={signature}")
 
 
 def cache_stream():
@@ -271,10 +390,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'{"data":[{"id":"fixture","context_length":8192,"max_output_tokens":2048}]}')
             return
         elif self.path.startswith("/bedrock/"):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"data":[{"id":"fixture","context_length":8192,"max_output_tokens":2048}]}')
+            requests.append("unexpected Bedrock discovery request")
+            self.send_error(404)
             return
         else:
             assert self.path == "/v1/models"
@@ -307,35 +424,43 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             route = "lmstudio_native"
         elif "/projects/" in self.path:
             route = "vertex_gemini"
-        elif "/model/" in self.path and self.path.endswith("/converse"):
+        elif self.path.startswith("/bedrock/"):
             route = "bedrock_converse"
         else:
             route = dialect
         routes = {ANTHROPIC: "/v1/messages", RESPONSES: "/v1/responses", CHAT: "/v1/chat/completions",
                   GEMINI: "/v1/models/fixture:streamGenerateContent?alt=sse",
                   "vertex_gemini": "/v1/projects/proj/locations/us-central1/publishers/google/models/fixture:streamGenerateContent?alt=sse",
-                  "bedrock_converse": "/bedrock/model/fixture/converse",
+                  BEDROCK: "/bedrock/model/fixture%3A0/converse-stream",
                   "lmstudio_native": "/api/v1/chat"}
         assert self.path == routes[route], (self.path, routes[route], route)
-        assert self.headers["Accept"] == "text/event-stream"
-        if route == "bedrock_converse":
-            assert self.headers["Authorization"].startswith("AWS4-HMAC-SHA256 ")
-            assert "x-amz-content-sha256" in {h.split(":", 1)[0] for h in self.headers}
-            body_bytes = self.rfile.read(int(self.headers["Content-Length"]))
-            body = json.loads(body_bytes)
-            requests.append(body)
-            assert self.headers["x-amz-content-sha256"] == hashlib.sha256(body_bytes).hexdigest()
+        if route == BEDROCK:
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            check_bedrock_request(self, data)
+            requests.append(json.loads(data))
             status, frames = responses.pop(0)
             self.send_response(status)
             self.send_header("Content-Type", "application/vnd.amazon.eventstream")
             self.end_headers()
-            # A complete prelude with an incomplete payload must return to
-            # curl to receive the rest of the frame and handle cancellation.
-            self.wfile.write(frames[:15])
+            if frames is None:
+                # Wait after a valid messageStop with an incomplete metadata
+                # frame. An early terminal would make the call executable.
+                self.wfile.write(bedrock_stream(first)[:-1])
+                self.wfile.flush()
+                bedrock_pending.set()
+                bedrock_release.wait(10)
+                return
+            # Split the prelude and headers, then divide UTF-8 and CRC fields.
+            self.wfile.write(frames[:5])
             self.wfile.flush()
-            time.sleep(0.05)
-            self.wfile.write(frames[15:])
+            time.sleep(0.005)
+            self.wfile.write(frames[5:15])
+            self.wfile.flush()
+            time.sleep(0.005)
+            for i in range(15, len(frames), 7):
+                self.wfile.write(frames[i:i+7])
             return
+        assert self.headers["Accept"] == "text/event-stream"
         if route == "lmstudio_native":
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
@@ -395,6 +520,9 @@ def continuation(dialect, calls, outputs, text=None):
         elif dialect == CHAT:
             invoke.append(dict(id=cid, type="function", function=dict(name=name, arguments=arguments)))
             results.append(dict(role="tool", tool_call_id=cid, content=output))
+        elif dialect == BEDROCK:
+            invoke.append(dict(toolUse=dict(toolUseId=cid, name=name, input=args)))
+            results.append(dict(toolResult=dict(toolUseId=cid, content=[dict(text=output)])))
         elif dialect == ANTHROPIC:
             invoke.append(dict(type="tool_use", id=cid, name=name, input=args))
             results.append(dict(type="tool_result", tool_use_id=cid, content=output))
@@ -406,6 +534,10 @@ def continuation(dialect, calls, outputs, text=None):
         if text:
             message["content"] = text
         return [message] + results
+    if dialect == BEDROCK:
+        if text:
+            invoke.insert(0, dict(text=text))
+        return [dict(role="assistant", content=invoke), dict(role="user", content=results)]
     if dialect == ANTHROPIC:
         if text:
             invoke.insert(0, dict(type="text", text=text))
@@ -693,16 +825,73 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     run("provider", "set-default", CHAT)
     run("provider", "remove", "vertex")
 
-    # Bedrock Converse loopback checks deterministic SigV4 headers and
-    # incremental EventStream frame decoding.
-    env["AWS_SECRET_ACCESS_KEY"] = "fixture-secret"
-    env["AWS_ACCESS_KEY_ID"] = "fixture-access"
+    # The runtime has no OpenAI-style catalog. A model must be explicit.
+    env.update(AWS_ACCESS_KEY_ID="fixture-access", AWS_SESSION_TOKEN="fixture-session",
+               LACCOLITH_AWS_DATE="20260101T120000Z", LACCOLITH_MODEL="fixture:0")
     bedrock_base = f"http://127.0.0.1:{server.server_port}/bedrock"
-    add("bedrock", "bedrock_converse", bedrock_base, "env:AWS_ACCESS_KEY_ID")
+    add("bedrock", BEDROCK, bedrock_base, "env:AWS_ACCESS_KEY_ID")
     run("provider", "set-default", "bedrock")
-    expect(bedrock_stream())
+    expect()
+    assert rows("-p", "missing AWS secret", code=2)[-1]["status"] == "unconfigured"
+    env["AWS_SECRET_ACCESS_KEY"] = "fixture-secret"
+    run("provider", "probe", "bedrock", code=1)
+    assert not requests
+    expect(bedrock_stream(text="OK"))
+    run("provider", "probe", "bedrock", "--allow-billable")
+    assert len(requests) == 1 and set(requests[0]) == {"messages", "system"}
+    bedrock_following = [("read:next.3", "read_file", {"path": source.name})]
+    expect(bedrock_stream(first, "Reading λ"), bedrock_stream(bedrock_following, ""), bedrock_stream())
     bedrock_events = rows("-p", "bedrock converse")
     assert bedrock_events[-1]["status"] == "completed" and "bedrock-ok" in json.dumps(bedrock_events)
+    assert bedrock_events[0]["metadata_status"] == "bedrock_catalog_unavailable"
+    assert len(requests) == 3
+    for body in requests:
+        assert set(body) == {"system", "messages", "toolConfig"}
+        assert set(body["system"][0]) == {"text"}
+        assert body["messages"][0]["role"] == "user"
+        assert "bedrock converse" in body["messages"][0]["content"][0]["text"]
+        check_tools(BEDROCK, body["toolConfig"]["tools"])
+    expected = continuation(BEDROCK, first, read_outputs, "Reading λ")
+    assert history(BEDROCK, requests[1]) == expected, requests[1]
+    expected += continuation(BEDROCK, bedrock_following, read_outputs[:1])
+    assert history(BEDROCK, requests[2]) == expected, requests[2]
+    usage = journal(bedrock_events[0]["session_id"], "usage.v1")
+    assert [tuple(u[k] for k in keys) for u in usage] == [(20, 7, 12, 0)] * 3, usage
+
+    for fault in ("wrong_member", "wrong_media", "bad_header", "duplicate_header", "oversized", "bad_lengths",
+                  "prelude_crc", "frame_crc", "server_tool", "missing_start", "missing_stop", "wrong_index", "duplicate_id",
+                  "invalid_input", "duplicate_key", "bad_usage", "wrong_reason", "incomplete", "early_metadata",
+                  "missing_metadata", "duplicate_stop", "duplicate_metadata", "truncated", "partial_exception",
+                  "exception", "late_exception", "unmodeled_error", "http_error"):
+        calls = first if fault != "duplicate_id" else first + first
+        expect(bedrock_stream(calls, fault=fault), status=403 if fault == "http_error" else 200)
+        uncertain = fault in ("missing_metadata", "truncated", "partial_exception")
+        bad = rows("-p", fault, code=6 if uncertain else 1)
+        bad_sid = bad[0]["session_id"]
+        assert len(requests) == 1 and not journal(bad_sid, "effect_admitted.v1")
+        [usage] = journal(bad_sid, "usage.v1")
+        if fault in ("late_exception", "duplicate_metadata", "partial_exception", "http_error", "incomplete"):
+            assert usage["input"] == 20
+        if fault in ("exception", "late_exception", "unmodeled_error"):
+            assert "Bedrock stream error" in bad[-1]["status"]
+        if uncertain:
+            assert json.loads(run("inspect", bad_sid))["status"] == "uncertain"
+        assert not any(e["event"] in ("approval_required", "tool_executed", "text_delta") for e in bad)
+
+    expect(None)
+    with subprocess.Popen([cli, "-p", "cancel partial frame", "--json"], **opts) as child:
+        try:
+            assert bedrock_pending.wait(5)
+            child.send_signal(signal.SIGINT)
+            stdout, stderr = child.communicate(timeout=5)
+            assert child.returncode == 5, (stdout, stderr)
+            cancelled = json.loads(stdout.splitlines()[-1])
+            assert cancelled["status"] == "cancelled" and cancelled["provider_outcome"] == "unknown"
+            assert not journal(cancelled["session_id"], "effect_admitted.v1")
+            assert len(requests) == 1
+        finally:
+            bedrock_release.set()
+    env.pop("LACCOLITH_MODEL")
     run("provider", "set-default", CHAT)
     run("provider", "remove", "bedrock")
 
@@ -720,8 +909,39 @@ print(json.dumps({\"type\":\"completed\",\"stop_reason\":\"stop\"}))
     run("provider", "set-default", "bridge")
     bridge_events = rows("-p", "supervised bridge")
     assert bridge_events[-1]["status"] == "completed"
+    # The first 8 MiB form a complete-looking response. A discarded suffix
+    # must invalidate completion even with exit 0 and observed process cleanup.
+    with bridge.open("a") as script:
+        script.write('sys.stdout.write(" " * (8 * 1024 * 1024) + "discarded")\n')
+    truncated = rows("-p", "overflowing bridge", code=6)
+    assert truncated[-1]["status"] == "uncertain", truncated
+    assert not any(row.get("event") == "text_delta" for row in truncated)
+    assert not journal(truncated[0]["session_id"], "effect_admitted.v1")
     run("provider", "set-default", CHAT)
     run("provider", "remove", "bridge")
+
+    # Exercise the same outline through model dispatch, host reads,
+    # disclosure filtering and the next request, including an unavailable file.
+    module_file = workspace / "structural.ml"
+    module_file.write_text("module Nested = struct\n  let visible x =\n    let local = x in local\nend\n")
+    def outline_result():
+        expect(stream(CHAT, [("outline-call", "outline", {"path": module_file.name})]),
+               stream(CHAT, text="observed"))
+        report = rows("-p", "outline module")
+        assert report[-1]["status"] == "completed" and len(requests) == 2
+        [exchange] = [m for m in requests[-1]["messages"] if m.get("role") == "tool"]
+        [tool] = [r for r in report if r["event"] == "tool_executed"]
+        return tool["ok"], exchange["content"]
+    ok, outline = outline_result()
+    assert ok and "laccolith-ocaml-parsetree-v1" in outline and "OCaml " in outline
+    assert "Nested.visible" in outline and "2-3" in outline and "Nested.local" not in outline
+    assert hashlib.blake2b(module_file.read_bytes(), digest_size=32).hexdigest() in outline
+    module_file.write_text("let visible = 1\nlet incomplete = (\n")
+    ok, outline = outline_result()
+    assert ok and "partial" in outline and "parse failed" in outline and "visible" in outline
+    module_file.unlink()
+    ok, outline = outline_result()
+    assert not ok and "not_found" in outline and "Nested.visible" not in outline
 
     transaction_args = {"edits": [
         {"path": source.name, "old_text": "fixture-value", "new_text": "transaction-value"},

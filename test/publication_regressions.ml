@@ -109,7 +109,12 @@ let normal dir = session dir @@ fun ctx ->
   check "ordinary publish preserves dirty base and checkout" (r.applied && r.files_changed = 3 &&
     after (base dir) && after (tree dir) && read (base dir / "note") = "unrelated\n");
   inspect_admission (List.hd (entries ctx)) (digest approved_patch);
-  settled ctx "installed"
+  settled ctx "installed";
+  let rows = entries ctx in
+  let prefix, pending = Recovery.extend Recovery.empty rows in
+  let _,repeated = Recovery.extend prefix rows in
+  check "publication ID reused across a checkpoint"
+    (pending = [] && repeated<>[] && repeated=Recovery.pending (rows @ rows))
 
 (* The fixture interposes only the real base installation. The publisher runs
    in a separate process with its own SQLite domain and is killed, not closed.

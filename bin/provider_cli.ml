@@ -69,76 +69,82 @@ let run_provider_probe ?name ~allow_billable () =
   let route = active_route ?name () in
   Printf.printf "◆ probing provider %s (%s)\n" route.name route.base_url;
   print_capability_report route;
-  match Request_builder.fetch_model_catalog route with
-  | Error msg ->
-      Printf.eprintf "  ✗ metadata probe (GET /models) failed: %s\n" (plain msg);
-      exit 1
-  | Ok catalog ->
-      Printf.printf "  ✓ metadata probe (non-billable): %d model(s) discovered\n"
-        (List.length catalog);
-      if not allow_billable then
-        Printf.printf
-          "  · billable probe skipped (pass --allow-billable to send a minimal live completion)\n"
-      else
-        let eff_route =
-          match (route.model, catalog) with
-          | "auto", first :: _ -> Request_builder.with_model route first.id
-          | _ -> route
-        in
-        let metadata = Request_builder.find_model_metadata catalog eff_route.model in
-        let token_budget = Request_builder.request_input_budget_tokens eff_route metadata in
-        let compiled =
-          Laccolith_agents.Context_compiler.compile_with_budget ~token_budget
-            ~prefix:
-              {
-                system_prompt = "Reply with OK.";
-                role_name = "probe";
-                tool_schemas = [];
-                trusted_instructions = [];
-              }
-            ~transcript:[ User_msg "ping" ]
-            ~suffix:
-              {
-                dirty_paths = [];
-                index_freshness = "probe";
-                evidence_note = None;
-              }
-        in
-        if Option.fold ~none:false ~some:(fun n -> compiled.estimated_tokens > n) token_budget then (
-          prerr_endline "billable probe skipped: selected model input budget exceeded";
-          exit 1);
-        let body =
-          Request_builder.build_request_body ~include_tools:false ?metadata eff_route ~compiled
-        in
-        let headers = Request_builder.build_headers ~body eff_route in
-        let answer = Buffer.create 8 and completed = ref false and tool_call = ref false in
-        let err = ref None in
-        let res =
-          Providers.stream_live ~dialect:eff_route.dialect ~url:eff_route.url
-            ~headers ~body ~timeout_ms:20000 ~on_event:(fun ev ->
-              (match ev with
-              | Text_delta s -> Buffer.add_string answer s
-              | Tool_call_delta _ -> tool_call := true
-              | Completed _ -> completed := true
-              | Provider_error m -> err := Some m
-              | Uncertain_disconnect m -> err := Some ("uncertain: " ^ m)
-              | _ -> ());
-              true)
-        in
-        (match !err with
-        | Some m ->
-            Printf.eprintf "  ✗ billable probe failed: %s\n" (plain m);
-            exit 1
-        | None when res.curl_code <> 0 || res.http_status >= 400 ->
-            Printf.eprintf "  ✗ billable probe HTTP %d (curl=%d)\n"
-              res.http_status res.curl_code;
-            exit 1
-        | None when res.cancelled || not !completed || !tool_call
-                    || String.trim (Buffer.contents answer) <> "OK" ->
-            prerr_endline "billable probe failed: expected a complete OK response without tool calls";
-            exit 1
-        | None ->
-            Printf.printf "  ✓ billable probe succeeded (model=%s, text=OK)\n" eff_route.model)
+  let catalog = match fetch_catalog route with
+    | Error "bedrock_catalog_unavailable"
+      when route.dialect = Bedrock_converse && allow_billable &&
+           route.model <> "auto" && Request_builder.route_is_ready route ->
+        Printf.printf "  · Bedrock discovery unavailable, using the explicit model\n";
+        []
+    | Error msg ->
+        Printf.eprintf "  ✗ metadata probe (GET /models) failed: %s\n" (plain msg);
+        exit 1
+    | Ok catalog ->
+        Printf.printf "  ✓ metadata probe (non-billable): %d model(s) discovered\n"
+          (List.length catalog);
+        catalog
+  in
+  if not allow_billable then
+    Printf.printf
+      "  · billable probe skipped (pass --allow-billable to send a minimal live completion)\n"
+  else
+    let eff_route =
+      match (route.model, catalog) with
+      | "auto", first :: _ -> Request_builder.with_model route first.id
+      | _ -> route
+    in
+    let metadata = Request_builder.find_model_metadata catalog eff_route.model in
+    let token_budget = Request_builder.request_input_budget_tokens eff_route metadata in
+    let compiled =
+      Laccolith_agents.Context_compiler.compile_with_budget ~token_budget
+        ~prefix:
+          {
+            system_prompt = "Reply with OK.";
+            role_name = "probe";
+            tool_schemas = [];
+            trusted_instructions = [];
+          }
+        ~transcript:[ User_msg "ping" ]
+        ~suffix:
+          {
+            dirty_paths = [];
+            index_freshness = "probe";
+            evidence_note = None;
+          }
+    in
+    if Option.fold ~none:false ~some:(fun n -> compiled.estimated_tokens > n) token_budget then (
+      prerr_endline "billable probe skipped: selected model input budget exceeded";
+      exit 1);
+    let body =
+      Request_builder.build_request_body ~include_tools:false ?metadata eff_route ~compiled
+    in
+    let stream = Request_builder.prepare_stream eff_route ~body in
+    let answer = Buffer.create 8 and completed = ref false and tool_call = ref false in
+    let err = ref None in
+    let res =
+      Runtime_io.provider_stream stream ~should_cancel:(fun () -> false) ~timeout_ms:20000 ~on_event:(fun ev ->
+          (match ev with
+          | Text_delta s -> Buffer.add_string answer s
+          | Tool_call_delta _ -> tool_call := true
+          | Completed _ -> completed := true
+          | Provider_error m -> err := Some m
+          | Uncertain_disconnect m -> err := Some ("uncertain: " ^ m)
+          | _ -> ());
+          true)
+    in
+    (match !err with
+    | Some m ->
+        Printf.eprintf "  ✗ billable probe failed: %s\n" (plain m);
+        exit 1
+    | None when res.curl_code <> 0 || res.http_status >= 400 ->
+        Printf.eprintf "  ✗ billable probe HTTP %d (curl=%d)\n"
+          res.http_status res.curl_code;
+        exit 1
+    | None when res.cancelled || not !completed || !tool_call
+                || String.trim (Buffer.contents answer) <> "OK" ->
+        prerr_endline "billable probe failed: expected a complete OK response without tool calls";
+        exit 1
+    | None ->
+        Printf.printf "  ✓ billable probe succeeded (model=%s, text=OK)\n" eff_route.model)
 
 let flags allowed args =
   let rec parse seen = function
@@ -252,7 +258,7 @@ let run_provider_remove args =
 
 let run_provider_models () =
   let route = active_route () in
-  match Laccolith_provider.Request_builder.fetch_model_catalog route with
+  match fetch_catalog route with
   | Error msg ->
       Printf.eprintf "✗ model discovery failed (%s): %s\n" (plain route.name) (plain msg);
       exit 1

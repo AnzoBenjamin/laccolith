@@ -5,6 +5,7 @@ type cmd_result = {
   duration_ms : int;
   exit_code : int;
   timed_out : bool;
+  cancelled : bool;
   cleanup_observed : bool;
   stdout : string;
   stderr : string;
@@ -14,19 +15,61 @@ type cmd_result = {
   spilled_cas : Content_digest.t option;
 }
 
-let read_with_mode ctx ~rel_path ~max_bytes =
+let snapshot ctx ~rel_path ~max_bytes =
   let* path = checked_path rel_path in
-  let* content, mode = native (Native.read_file_with_mode_nofollow ctx.ws_handle ~rel_path ~max_bytes) in
+  let* bytes, mode = native (Native.read_file_with_mode_nofollow ctx.ws_handle ~rel_path ~max_bytes) in
+  Ok (path, bytes, mode)
+
+let read_with_mode ctx ~rel_path ~max_bytes =
+  let* path, content, mode = snapshot ctx ~rel_path ~max_bytes in
   let digest = Content_digest.of_string content in
-  let cap = Capability.Host_mint.issue_read_cap ~workspace:ctx.workspace_id
-      ~path ~scope:Whole ~digest ~generation:ctx.generation in
+  let cap = issue_read ctx path Whole digest in
   append ctx "read_file" (Printf.sprintf "path=%s digest=%s" rel_path (Content_digest.to_hex digest));
   Ok ({ content; cap }, mode)
 
 let read_file ctx ~rel_path ~max_bytes =
   Result.map fst (read_with_mode ctx ~rel_path ~max_bytes)
 
-let run_approved_argv ?operation_id ?(pty=false) ctx ~argv ~timeout_ms ~inline_limit_bytes ~max_output_bytes =
+let read_lines ctx ~rel_path ~max_bytes ~start_line ~end_line =
+  if start_line < 1 || end_line < start_line then Error Invalid_range else
+  let* path, bytes, _ = snapshot ctx ~rel_path ~max_bytes |> Result.map_error (fun e -> Read_error e) in
+  let length = String.length bytes in
+  let rec select line offset start =
+    if offset >= length then Error Invalid_range else
+    let start = if line = start_line then offset else start in
+    let stop = match String.index_from_opt bytes offset '\n' with
+      | None -> length | Some i -> i + 1 in
+    if line = end_line then Ok (String.sub bytes start (stop - start))
+    else select (line + 1) stop start in
+  let* content = select 1 0 0 in
+  let digest = Content_digest.of_string content in
+  let cap = issue_read ctx path (Lines {start_line; end_line}) digest in
+  append ctx "read_lines" (Printf.sprintf "path=%s lines=%d-%d digest=%s"
+    rel_path start_line end_line (Content_digest.to_hex digest));
+  Ok {content; cap}
+
+(* The host owner alone journals admission and outcome. The blocking
+   worker has only a cancellation bit and the reviewed process inputs. *)
+let wait_process ?should_cancel ~pty ~cwd ~argv ~timeout_ms ~max_output_bytes () =
+  Eio.Switch.run ~name:"approved command" @@ fun sw ->
+  let stopped = Atomic.make false in
+  let run = if pty then Native.Proc.run_pty_cancellable else Native.Proc.run_cancellable in
+  let worker = Eio.Fiber.fork_promise ~sw (fun () ->
+    Eio.Cancel.protect (fun () ->
+      Eio_unix.run_in_systhread ~label:"approved command" (fun () ->
+        run ~should_cancel:(fun () -> Atomic.get stopped) ~cwd ~argv ~timeout_ms ~max_output_bytes))) in
+  let request_stop () = Atomic.set stopped true in
+  let await () = Eio.Promise.await_exn worker in
+  Fun.protect ~finally:request_stop (fun () ->
+    match should_cancel with
+    | None -> await ()
+    | Some poll ->
+        let rec monitor () =
+          Eio_unix.sleep 0.04;
+          if poll () then (request_stop (); Eio.Fiber.await_cancel ()) else monitor () in
+        Eio.Fiber.first await monitor)
+
+let run_approved_argv ?should_cancel ?operation_id ?(pty=false) ctx ~argv ~timeout_ms ~inline_limit_bytes ~max_output_bytes =
   match argv with
   | [] | "" :: _ -> Error (Sys_error Native.Invalid_path)
   | _ -> (
@@ -38,15 +81,15 @@ let run_approved_argv ?operation_id ?(pty=false) ctx ~argv ~timeout_ms ~inline_l
       let record state = let kind,payload = Process_record.encode admission state in append ctx kind payload in
       record Admitted;
       let started = Unix.gettimeofday () in
-      match
-        (if pty then Laccolith_sys.Proc.run_pty else Laccolith_sys.Proc.run) ~cwd:ctx.workspace_root
-          ~argv:(Array.of_list argv) ~timeout_ms ~max_output_bytes
-      with
+      match wait_process ?should_cancel ~pty ~cwd:ctx.workspace_root
+          ~argv:(Array.of_list argv) ~timeout_ms ~max_output_bytes () with
       | Error e -> record (Unavailable (Native.error_to_string e)); Error (Sys_error e)
-      | Ok outcome ->
+      | Ok (outcome,cancelled) ->
           let duration_ms = max 0 (int_of_float ((Unix.gettimeofday () -. started) *. 1000.)) in
-          record (Observed {exit_code=outcome.exit_code; timed_out=outcome.timed_out;
-            truncated=outcome.truncated; cleanup_observed=outcome.cleanup_observed});
+          let observation : Process_record.observed =
+            {exit_code=outcome.exit_code; timed_out=outcome.timed_out;
+             truncated=outcome.truncated; cleanup_observed=outcome.cleanup_observed} in
+          record (if cancelled then Cancelled observation else Observed observation);
           let redact s = if String.contains s '\000' || not (String.is_valid_utf_8 s) then
               "[binary output withheld]" else Store.redact_secrets s in
           let stdout = redact outcome.stdout and stderr = redact outcome.stderr in
@@ -67,7 +110,7 @@ let run_approved_argv ?operation_id ?(pty=false) ctx ~argv ~timeout_ms ~inline_l
           Ok
             {
               duration_ms; exit_code = outcome.exit_code;
-              timed_out = outcome.timed_out;
+              timed_out = outcome.timed_out; cancelled;
               cleanup_observed = outcome.cleanup_observed;
               stdout; stderr; truncated=outcome.truncated;
               inline_stdout; inline_stderr;
@@ -93,6 +136,11 @@ let edit_file ?operation_id ctx ~lease ~patch =
 let undo_last_edit ctx ~rel_path =
   guarded ctx (fun () -> Direct_mutation.undo ctx ~rel_path)
 
+let valid_edit_payload fields = Option.is_some (Direct_mutation.decode_fields fields)
+
+type transaction_checkpoint = Edit_transaction.checkpoint
+let empty_transactions = Edit_transaction.empty_checkpoint
+let extend_transactions = Edit_transaction.extend
 let pending_transactions = Edit_transaction.pending
 
 module For_testing = struct
@@ -116,19 +164,29 @@ end
 let create_file ?operation_id ctx ~rel_path ~content =
   For_testing.create_file ~after_admission:Fun.id ?operation_id ctx ~rel_path ~content
 
-let transaction_effect_outcome entries operation_id =
-  Edit_transaction.transaction_effect_outcome entries operation_id
+let transaction_effect_outcome = Edit_transaction.transaction_effect_outcome
 
-let edit_files_transaction ?operation_id ctx edits =
-  For_testing.edit_files_transaction ?operation_id ~on_boundary:ignore ctx edits
-
-type transaction_review = { edits : tx_edit list; images : Edit_transaction.manifest }
+type reviewed
+type approved
+type 'stage transaction = {
+  edits : tx_edit list;
+  images : Edit_transaction.manifest;
+  challenge : string;
+  consumed : bool Atomic.t;
+}
 
 let review_transaction ctx ~max_bytes requests =
   let seen = Hashtbl.create 8 in
   let rec loop index edits items = function
     | [] when index = 0 -> Error Empty_transaction
-    | [] -> Ok {edits=List.rev edits; images=Edit_transaction.manifest (List.rev items)}
+    | [] ->
+        let images = Edit_transaction.manifest (List.rev items) in
+        let challenge = Json.encode (scope ctx @ [
+          "review", `String (Store.fresh_id ctx.store ~prefix:"transaction-review");
+          "generation", `Int ctx.generation; "basis", digest_json images.basis;
+          "result", digest_json images.result])
+          |> Content_digest.of_string |> Content_digest.to_hex in
+        Ok {edits=List.rev edits; images; challenge; consumed=Atomic.make false}
     | (rel_path, patch) :: rest ->
         if Hashtbl.mem seen rel_path then Error (Duplicate_target_path rel_path) else (
           Hashtbl.add seen rel_path ();
@@ -145,11 +203,23 @@ let review_transaction ctx ~max_bytes requests =
   loop 0 [] [] requests
 
 let transaction_images review = review.images.basis, review.images.result
+let transaction_challenge (review : reviewed transaction) = review.challenge
 
-let apply_transaction ?operation_id ~approval_digest ctx review =
-  Native.with_workspace_lock ctx.ws_handle ~unavailable:(Error Lock_unavailable)
-    (fun () -> Edit_transaction.run ?operation_id ~approval:(approval_digest, review.images)
-      ~on_boundary:ignore ctx review.edits)
+(* The trusted approval callback returns the exact challenge it displayed.
+   Each stage is single-use, even if a caller holds aliases to the value. *)
+let confirm_transaction ctx ~approval_digest (review : reviewed transaction)
+    : (approved transaction, tx_error) result =
+  if not (String.equal approval_digest review.challenge) ||
+     not (List.for_all (fun e -> current_basis ctx e.lease.basis) review.edits) ||
+     Atomic.exchange review.consumed true
+  then Error Review_mismatch
+  else Ok {review with consumed=Atomic.make false}
+
+let apply_transaction ?operation_id ctx (approved : approved transaction) =
+  if Atomic.exchange approved.consumed true then Error Review_mismatch
+  else Native.with_workspace_lock ctx.ws_handle ~unavailable:(Error Lock_unavailable)
+    (fun () -> Edit_transaction.run ?operation_id ~approval:(approved.challenge, approved.images)
+      ~on_boundary:ignore ctx approved.edits)
 
 let reconcile_interrupted_edits ctx =
   For_testing.reconcile_interrupted_edits ctx ~on_boundary:ignore

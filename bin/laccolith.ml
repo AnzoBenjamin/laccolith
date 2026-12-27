@@ -36,9 +36,9 @@ let agent_arguments args =
   | _ when flags = [] -> args,Timeouts.defaults
   | _ -> raise (Configuration_error "timeout flags require an agent command or doctor")
 
-let main () =
+let main domain_mgr () =
   let args, timeouts = agent_arguments (Array.to_list Sys.argv |> List.tl) in
-  let run_tui = run_tui ~timeouts and run_headless = run_headless ~timeouts in
+  let run_tui = run_tui ~domain_mgr ~timeouts and run_headless = run_headless ~timeouts in
   let caps = Laccolith_sys.capabilities () in
   match args with
   | [ "--version" ] | [ "-V" ] ->
@@ -64,7 +64,7 @@ let main () =
       if not (Laccolith_provider.Request_builder.route_is_ready route) then
         raise (Configuration_error "credential unavailable; check the route reference");
       print_endline "Local configuration ready.";
-      (match Laccolith_provider.Request_builder.fetch_model_catalog route with
+      (match fetch_catalog route with
        | Ok models -> Printf.printf "Provider discovery available (%d model records).\n" (List.length models)
        | Error ("http_401" | "http_403") -> print_endline "Authentication failed at provider catalog."
        | Error ("http_429" | "http_402") -> print_endline "Provider quota or billing rejected catalog access."
@@ -158,9 +158,14 @@ let main () =
       exit 2
 
 let () =
-  try Eio_main.run (fun env -> Laccolith_store.with_runtime env#domain_mgr main)
+  try Eio_main.run (fun env -> Laccolith_store.with_runtime env#domain_mgr (main env#domain_mgr))
   with
   | Exit_status status -> Stdlib.exit status
+  | Laccolith_store.Initialization_error reason ->
+    if Array.mem "--json" Sys.argv then
+      print_endline {|{"schema_version":1,"event":"storage_unavailable","status":"incomplete","exit_code":6}|}
+    else Printf.eprintf "Storage unavailable. SQLite initialization failed (%s).\n" (plain reason);
+    Stdlib.exit 6
   | Session_owner.Busy _ ->
     if Array.mem "--json" Sys.argv then
       print_endline {|{"schema_version":1,"event":"turn_incomplete","status":"session_busy","exit_code":6}|}

@@ -10,25 +10,7 @@ type dialect =
   | Bedrock_converse
   | Supervised_cli
 
-type usage = {
-  input_tokens : int option;
-  output_tokens : int option;
-  cache_read_tokens : int option;
-  cache_write_tokens : int option;
-}
-
-type normalized_event =
-  | Started of { response_id : string; model : string }
-  | Text_delta of string
-  | Tool_call_delta of {
-      call_id : string;
-      name : string option;
-      args_delta : string;
-    }
-  | Usage of usage
-  | Completed of { stop_reason : string }
-  | Provider_error of string
-  | Uncertain_disconnect of string
+include Provider_events
 
 type assembled_tool_call = {
   call_id : string;
@@ -86,7 +68,7 @@ type protocol =
 
 type terminal = Pending | Complete | Invalid
 
-type decoder = {
+type sse_decoder = {
   dialect : dialect;
   sse : Sse_parser.t;
   terminal : terminal;
@@ -95,18 +77,21 @@ type decoder = {
   usage : usage option;
 }
 
+type decoder = Sse of sse_decoder | Bedrock of Bedrock_stream.t
+
 let create_decoder dialect =
-  let protocol = match dialect with
-    | Openai_responses -> Responses (None, [])
-    | Anthropic_messages -> Messages {started=false; index=0; block=None; reason=None}
-    | Openai_chat_completions -> Chat ([], None)
-    | Google_gemini -> Gemini
-    | Vertex_gemini -> Gemini
-    | Lmstudio_native -> Lmstudio {response_id=None; started=false}
-    | Bedrock_converse -> Chat ([], None)
-    | Supervised_cli -> Chat ([], None)
-  in
-  {dialect; sse=Sse_parser.create (); terminal=Pending; protocol; ids=[]; usage=None}
+  let sse protocol =
+    Sse {dialect; sse=Sse_parser.create (); terminal=Pending; protocol; ids=[]; usage=None} in
+  match dialect with
+  | Openai_responses -> sse (Responses (None, []))
+  | Anthropic_messages -> sse (Messages {started=false; index=0; block=None; reason=None})
+  | Openai_chat_completions -> sse (Chat ([], None))
+  | Google_gemini | Vertex_gemini -> sse Gemini
+  | Lmstudio_native -> sse (Lmstudio {response_id=None; started=false})
+  | Bedrock_converse -> Bedrock Bedrock_stream.empty
+  | Supervised_cli -> invalid_arg "supervised bridges use the process transport"
+
+let decoder_usage = function Sse d -> d.usage | Bedrock d -> d.usage
 
 let validate_item (r : response_item) item =
   require (string "id" item = r.item_id && string "type" item = r.kind);
@@ -358,15 +343,21 @@ let decode dec raw =
   state, List.rev rev
 
 let feed_chunk dec chunk =
-  let sse, raw = Sse_parser.feed dec.sse chunk in
-  decode {dec with sse} raw
+  match dec with
+  | Bedrock d ->
+      let d, events = Bedrock_stream.feed d chunk in Bedrock d, events
+  | Sse d ->
+      let sse, raw = Sse_parser.feed d.sse chunk in
+      let d, events = decode {d with sse} raw in Sse d, events
 
-let finish_stream dec =
-  match Sse_parser.finish dec.sse with
-  | _, true -> [Uncertain_disconnect "truncated_sse_stream"]
-  | raw, false ->
-      let final, evs = decode dec raw in
-      if final.terminal <> Pending then evs else evs @ [Uncertain_disconnect "eof_before_terminal_event"]
+let finish_stream = function
+  | Bedrock d -> Bedrock_stream.finish d
+  | Sse dec ->
+      match Sse_parser.finish dec.sse with
+      | _, true -> [Uncertain_disconnect "truncated_sse_stream"]
+      | raw, false ->
+          let final, evs = decode dec raw in
+          if final.terminal <> Pending then evs else evs @ [Uncertain_disconnect "eof_before_terminal_event"]
 
 let assemble_tool_calls events =
   let tbl = Hashtbl.create 8 and order = ref [] in
@@ -386,19 +377,20 @@ let assemble_tool_calls events =
     let name, buf = Hashtbl.find tbl call_id in
     {call_id; name= !name; arguments_json=Buffer.contents buf}) !order
 
+let valid_arguments_json data =
+  try ignore (Stream_json.parse data); true with Stream_json.Malformed -> false
+
 let checked_tool_calls events =
   let rec complete = function
     | [Completed _] -> true
     | (Started _ | Text_delta _ | Tool_call_delta _ | Usage _) :: rest -> complete rest
     | _ -> false in
   let valid (tc : assembled_tool_call) =
-    try
-      ignore (parse tc.arguments_json);
-      let names = List.filter_map (function
-        | Tool_call_delta d when d.call_id = tc.call_id -> d.name
-        | _ -> None) events in
-      String.trim tc.call_id <> "" && String.trim tc.name <> "" && names = [tc.name]
-    with Malformed -> false in
+    let names = List.filter_map (function
+      | Tool_call_delta d when d.call_id = tc.call_id -> d.name
+      | _ -> None) events in
+    String.trim tc.call_id <> "" && String.trim tc.name <> "" && names = [tc.name]
+    && valid_arguments_json tc.arguments_json in
   if not (complete events) then Error "incomplete provider stream" else
   let calls = assemble_tool_calls events in
   if List.length calls > 32 || not (List.for_all valid calls) then Error "malformed tool calls"
@@ -423,7 +415,7 @@ let stream_bridge ~should_cancel ~url ~body ~timeout_ms ~on_event : Laccolith_sy
         {Laccolith_sys.Http.http_status=0; curl_code=1; cancelled=false; error_message="bridge unavailable"}
     | Ok (out, cancelled) ->
         let terminal = ref None and invalid = ref false and usage = ref None in
-        let interrupted = cancelled || out.timed_out || not out.cleanup_observed in
+        let interrupted = cancelled || out.timed_out || out.truncated || not out.cleanup_observed in
         let emit ev =
           if not interrupted && not !invalid && not (on_event ev) then invalid := true in
         let () =
@@ -446,6 +438,7 @@ let stream_bridge ~should_cancel ~url ~body ~timeout_ms ~on_event : Laccolith_sy
           with Stream_json.Malformed -> invalid := true in
         Option.iter (fun u -> ignore (on_event (Usage u))) !usage;
         if not out.cleanup_observed then ignore (on_event (Uncertain_disconnect "bridge cleanup unconfirmed"))
+        else if out.truncated then ignore (on_event (Uncertain_disconnect "bridge capture truncated"))
         else if out.timed_out then ignore (on_event (Uncertain_disconnect
           (Printf.sprintf "bridge timed out after %d ms" timeout_ms)))
         else if cancelled then ()
@@ -455,94 +448,13 @@ let stream_bridge ~should_cancel ~url ~body ~timeout_ms ~on_event : Laccolith_sy
         {Laccolith_sys.Http.http_status=(if out.exit_code = 0 then 200 else 502); curl_code=0;
          cancelled=cancelled && out.cleanup_observed; error_message=out.stderr})
 
-let u32_be s i =
-  Int32.to_int (Int32.logor (Int32.shift_left (Int32.of_int (Char.code s.[i])) 24)
-    (Int32.logor (Int32.shift_left (Int32.of_int (Char.code s.[i+1])) 16)
-      (Int32.logor (Int32.shift_left (Int32.of_int (Char.code s.[i+2])) 8)
-        (Int32.of_int (Char.code s.[i+3])))))
-
-let bedrock_string_field key fields =
-  match List.assoc_opt key fields with Some (`String s) -> Some s | _ -> None
-
-let bedrock_emit on_event json =
-  let open Yojson.Basic.Util in
-  let j = Stream_json.parse json in
-  match member "messageStart" j with
-  | `Assoc _ -> on_event (Started {response_id="bedrock"; model=""})
-  | `Null ->
-      (match member "contentBlockDelta" j with
-       | `Assoc fields ->
-           (match List.assoc_opt "delta" fields with
-            | Some (`Assoc delta) ->
-                (match List.assoc_opt "text" delta with
-                 | Some (`String text) -> on_event (Text_delta text)
-                 | _ ->
-                     (match List.assoc_opt "toolUse" delta with
-                      | Some (`Assoc tool) ->
-                          let id = Option.value ~default:"bedrock-tool" (bedrock_string_field "toolUseId" tool) in
-                          let name = bedrock_string_field "name" tool in
-                          let args = Option.value ~default:"" (bedrock_string_field "input" tool) in
-                          on_event (Tool_call_delta {call_id=id; name; args_delta=args})
-                      | _ -> true))
-            | _ -> true)
-       | `Null ->
-           (match member "metadata" j with
-            | `Assoc fields ->
-                (match List.assoc_opt "usage" fields with
-                 | Some (`Assoc usage) ->
-                     let count key = match List.assoc_opt key usage with Some (`Int n) -> Some n | _ -> None in
-                     on_event (Usage {input_tokens=count "inputTokens"; output_tokens=count "outputTokens";
-                                      cache_read_tokens=None; cache_write_tokens=None})
-                 | _ -> true)
-            | `Null ->
-                (match member "messageStop" j with
-                 | `Assoc fields -> on_event (Completed {stop_reason=Option.value ~default:"stop"
-                     (bedrock_string_field "stopReason" fields)})
-                 | _ -> true)
-            | _ -> true)
-       | _ -> true)
-  | _ -> true
-
 let transport_interruption ~timeout_ms = function
   | 28 (* CURLE_OPERATION_TIMEDOUT *) ->
       Uncertain_disconnect (Printf.sprintf "model request timed out after %d ms (curl=28)" timeout_ms)
   | code -> Uncertain_disconnect (Printf.sprintf "transport interrupted (curl=%d)" code)
 
-let stream_bedrock ~should_cancel ~url ~headers ~body ~timeout_ms ~on_event =
-  let buffer = Buffer.create 4096 and invalid = ref false in
-  let parse_frames () =
-    let data = Buffer.contents buffer and events = ref [] in
-    let rec next pos =
-      if !invalid || String.length data - pos < 12 then pos else
-      let total = u32_be data pos and header_len = u32_be data (pos + 4) in
-      if total < 16 || header_len < 0 || header_len > total - 16 then (invalid := true; pos)
-      (* Leave a partial frame buffered and return control to the transport. *)
-      else if pos + total > String.length data then pos
-      else (
-        let payload_start = pos + 12 + header_len in
-        let payload_len = total - 16 - header_len in
-        let payload = String.sub data payload_start payload_len in
-        (try ignore (bedrock_emit (fun ev -> events := ev :: !events; true) payload)
-         with Stream_json.Malformed -> invalid := true);
-        next (pos + total)) in
-    let consumed = next 0 in
-    if consumed > 0 then (Buffer.clear buffer; Buffer.add_substring buffer data consumed (String.length data - consumed));
-    List.rev !events
-  in
-  let res = Laccolith_sys.Http.post_stream_cancellable ~should_cancel ~url ~headers ~body ~timeout_ms
-    ~on_chunk:(fun chunk -> Buffer.add_string buffer chunk; List.for_all on_event (parse_frames ())) in
-  if not res.cancelled then (
-    let remaining = Buffer.contents buffer in
-    if remaining <> "" then invalid := true;
-    if res.curl_code <> 0 then ignore (on_event (transport_interruption ~timeout_ms res.curl_code))
-    else if !invalid then ignore (on_event (Provider_error "invalid Bedrock EventStream frame"))
-    else if res.http_status < 200 || res.http_status >= 300 then ignore (on_event (Provider_error (Printf.sprintf "HTTP %d" res.http_status)))
-  );
-  res
-
 let stream_live_cancellable ~should_cancel ~dialect ~url ~headers ~body ~timeout_ms ~on_event =
-  if dialect = Bedrock_converse then stream_bedrock ~should_cancel ~url ~headers ~body ~timeout_ms ~on_event
-  else if dialect = Supervised_cli then stream_bridge ~should_cancel ~url ~body ~timeout_ms ~on_event
+  if dialect = Supervised_cli then stream_bridge ~should_cancel ~url ~body ~timeout_ms ~on_event
   else
   let dec = ref (create_decoder dialect) in
   let terminal = ref None in
@@ -563,7 +475,7 @@ let stream_live_cancellable ~should_cancel ~dialect ~url ~headers ~body ~timeout
       List.for_all emit events) in
   if not res.cancelled && res.curl_code = 0 then
     List.iter (fun ev -> ignore (emit ev)) (finish_stream !dec);
-  ignore (on_event (Usage (Option.value ~default:unknown !dec.usage)));
+  ignore (on_event (Usage (Option.value ~default:unknown (decoder_usage !dec))));
   if res.cancelled then ()
   else if res.curl_code <> 0 then
     ignore (on_event (transport_interruption ~timeout_ms res.curl_code))

@@ -212,7 +212,9 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
             let prefix, _ = build_session_prefix ~workspace_root:!ctx_ref.workspace_root in
             let native_plan_available =
               Workspace_state.trusted ~workspace_root:!ctx_ref.workspace_root &&
-              Option.fold ~none:true ~some:(fun m -> m.tool_calling <> Some false) metadata in
+              Option.fold ~none:true
+                ~some:(fun (m : Request_builder.model_metadata) -> m.tool_calling <> Some false)
+                metadata in
             let prefix = if native_plan_available then prefix else
               {prefix with system_prompt=prefix.system_prompt ^ Checklist.instruction} in
             if route.model = "auto" then

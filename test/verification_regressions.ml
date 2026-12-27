@@ -51,11 +51,17 @@ let sandbox_checks root =
   | Unavailable _ ->
       check "unavailable backend cannot run the observation unsandboxed"
         (observed.decision.status = Unavailable && observed.stdout = "")
-  | Bwrap _ | Seatbelt _ ->
+  | Bwrap bin | Seatbelt bin ->
+      let open Yojson.Basic.Util in
+      let prefix = Yojson.Basic.from_string observed.replay |> member "scope_inputs"
+        |> member "sandbox_prefix" |> to_list |> List.map to_string in
+      let policy = {policy with workspace_root="{stage}"} in
       check "a qualified sandbox can observe a command without upgrading its evidence"
         (observed.stdout = "observed" && observed.decision.status = Satisfied
          && observed.receipt.level = Observed
-         && observed.sandbox_backend = Some (Sandbox.backend_to_string backend))
+         && observed.sandbox_backend = Some (Sandbox.backend_to_string backend)
+         && List.mem bin prefix && Ok prefix = Sandbox.observation_prefix ~backend ~policy
+         && replay_matches observed.receipt observed.replay)
 
 let verification root =
   let run args =

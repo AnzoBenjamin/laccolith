@@ -67,39 +67,54 @@ let escape_seatbelt s =
     s;
   Buffer.contents buf
 
+(* Keep the shell's runtime dependencies separate from the workspace grant.
+   The loader must map system libraries, and the shell needs its cwd,
+   account lookup and process information for its own children. *)
+let seatbelt_runtime = {|
+(version 1)
+(deny default)
+(allow process-exec process-fork sysctl-read)
+(allow signal process-info* (target same-sandbox))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+(allow file-read* (literal "/") (subpath "/System") (subpath "/bin")
+                  (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share")
+                  (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom"))
+(allow file-map-executable (subpath "/System/Library") (subpath "/usr/lib")
+                           (subpath "/bin") (subpath "/usr/bin"))
+(allow file-write-data (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))
+|}
+
+let observation_prefix ~backend ~policy =
+  match backend with
+  | Unavailable reason -> Error ("sandbox_unavailable: " ^ reason)
+  | Bwrap bin ->
+      let bind_flag = if policy.writable then "--bind" else "--ro-bind" in
+      let net_args = if policy.allow_network then [] else [ "--unshare-net" ] in
+      Ok (linux_base bin @
+        [bind_flag; policy.workspace_root; policy.workspace_root;
+         "--chdir"; policy.workspace_root]
+        @ net_args @ [ "--" ])
+  | Seatbelt bin ->
+      let ws = escape_seatbelt policy.workspace_root in
+      let net_rule =
+        if policy.allow_network then "(allow network*)" else "(deny network*)"
+      in
+      let write_rule =
+        if policy.writable then
+          Printf.sprintf "(allow file-write* (subpath \"%s\"))"
+            ws
+        else ""
+      in
+      let sbpl = seatbelt_runtime ^ Printf.sprintf
+        "(allow file-read-metadata (path-ancestors \"%s\"))\n\
+         (allow file-read* file-map-executable (subpath \"%s\"))\n%s\n%s"
+        ws ws net_rule write_rule in
+      Ok [bin; "-p"; sbpl]
+
 let wrap_argv ~backend ~policy ~argv =
   if Array.length argv = 0 then Error "empty_argv"
-  else
-    match backend with
-    | Unavailable reason -> Error ("sandbox_unavailable: " ^ reason)
-    | Bwrap bin ->
-        let bind_flag = if policy.writable then "--bind" else "--ro-bind" in
-        let net_args = if policy.allow_network then [] else [ "--unshare-net" ] in
-        let prefix = linux_base bin @
-          [bind_flag; policy.workspace_root; policy.workspace_root;
-           "--chdir"; policy.workspace_root]
-          @ net_args @ [ "--" ]
-        in
-        Ok (Array.append (Array.of_list prefix) argv)
-    | Seatbelt bin ->
-        let ws = escape_seatbelt policy.workspace_root in
-        let net_rule =
-          if policy.allow_network then "(allow network*)" else "(deny network*)"
-        in
-        let write_rule =
-          if policy.writable then
-            Printf.sprintf "(allow file-write* (subpath \"%s\"))"
-              ws
-          else "(deny file-write*)"
-        in
-        let sbpl =
-          Printf.sprintf
-            "(version 1) (deny default) (allow process-exec process-fork sysctl-read) \
-             (allow file-read* (subpath \"/System\") (subpath \"/usr\") \
-              (subpath \"/bin\") (subpath \"/dev\") (subpath \"%s\")) %s %s"
-            ws net_rule write_rule
-        in
-        Ok (Array.append [| bin; "-p"; sbpl |] argv)
+  else Result.map (fun prefix -> Array.append (Array.of_list prefix) argv)
+    (observation_prefix ~backend ~policy)
 
 (* Both modes run against the same disposable workspace, never the project.
    The shell uses only builtins, no startup files, PATH lookup or /dev/null
@@ -152,7 +167,12 @@ let probe_command ~backend ~policy ~phase script args =
             | 44 | 45 -> "read-only write denial unconfirmed"
             | 46 -> "loopback denial unconfirmed"
             | 47 -> "loopback control failed"
-            | code -> Printf.sprintf "sandbox command exited %d" code)
+            | code ->
+                let detail = out.stderr |> String.trim |> Laccolith_core.Disclosure.redact
+                  |> Laccolith_core.Disclosure.terminal |> String.escaped in
+                let suffix = if detail = "" then ""
+                  else ": " ^ String.sub detail 0 (min 240 (String.length detail)) in
+                Printf.sprintf "sandbox command exited %d%s" code suffix)
       | Ok out when out.stdout <> "qualified" || out.stderr <> "" -> failure "unexpected output"
       | Ok _ -> Ok ()
 

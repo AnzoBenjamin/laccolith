@@ -26,6 +26,8 @@ val wrap_argv :
   argv:string array ->
   (string array, string) result
 
+val observation_prefix : backend:backend -> policy:policy -> (string list, string) result
+
 val run_sandboxed :
   ?backend:backend ->
   policy:policy ->

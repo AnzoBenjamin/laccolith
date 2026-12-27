@@ -70,7 +70,7 @@
  (name verification_regressions)
  (modules verification_regressions)
  (modes native)
- (libraries laccolith_core laccolith_sys laccolith_verify unix))
+ (libraries laccolith_core laccolith_sys laccolith_verify yojson unix))
 
 (test
  (name core_properties)

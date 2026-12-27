@@ -1705,7 +1705,11 @@ let test_phase5_verify_sandbox_worktree () =
   | Ok argv ->
       let joined = String.concat " " (Array.to_list argv) in
       check "sandbox seatbelt denies network and scopes file-write"
-        (has_sub joined "(deny network*)" && has_sub joined "/tmp/ws")
+        (has_sub joined "(deny default)" && has_sub joined "(deny network*)"
+         && has_sub joined {|(allow file-write* (subpath "/tmp/ws"))|}
+         && not (List.exists (has_sub joined)
+           [{|(subpath "/")|}; {|(subpath "/tmp")|}; {|(subpath "/private")|};
+            {|(subpath "/Users")|}; "(allow network*)"]))
   | Error _ -> check "sandbox seatbelt wrap" false);
 
   check "sandbox unavailable fails closed with explicit reason"

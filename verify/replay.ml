@@ -49,7 +49,11 @@ let capture ~cwd ~name ~engine ~level ~timeout_ms ~argv ~declared ~backend ~inpu
         Sandbox.dune_prefix ~bin ~source:"{stage}" ~checker,
         [bin; "/bin/sh"; "/usr/bin/ocamlc"; "/usr/bin/ocamlopt"; "/usr/bin/ocamlrun";
          "/usr/bin/cc"; "/etc/ld.so.cache"]
-    | Some (Sandbox.Bwrap bin | Sandbox.Seatbelt bin) -> [], [bin]
+    | Some ((Sandbox.Bwrap bin | Sandbox.Seatbelt bin) as backend) ->
+        let policy : Sandbox.policy =
+          {workspace_root="{stage}"; writable=true; allow_network=false} in
+        let prefix = Sandbox.observation_prefix ~backend ~policy |> Result.get_ok in
+        prefix, [bin]
     | Some (Sandbox.Unavailable _) | None -> [], [] in
   let declared = List.sort_uniq String.compare declared in
   let files, skipped = match inputs with

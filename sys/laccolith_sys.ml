@@ -245,26 +245,30 @@ module Sqlite = struct
   let exec db ~sql ~params = raw_exec db (statement sql) params
   let query db ~sql ~params = List.rev (raw_query db (statement sql) params)
 
-  (* Check the effective connection state before handing the database to
-     the writer. SQLite may accept a PRAGMA but keep the previous mode. *)
+  let require db name allowed =
+    match query db ~sql:("PRAGMA " ^ name) ~params:[||] with
+    | [[|actual|]] when List.mem (String.lowercase_ascii actual) allowed -> ()
+    | _ -> failwith ("SQLite setting unavailable: " ^ name)
+
+  (* A successful PRAGMA can return the previous journal mode. *)
+  let require_wal db =
+    exec db ~sql:"PRAGMA journal_mode=WAL" ~params:[||];
+    require db "journal_mode" ["wal"]
+
   let configure db path =
     let set setting = exec db ~sql:("PRAGMA " ^ setting) ~params:[||] in
-    let require name allowed =
-      match query db ~sql:("PRAGMA " ^ name) ~params:[||] with
-      | [[|actual|]] when List.mem (String.lowercase_ascii actual) allowed -> ()
-      | _ -> failwith ("SQLite setting unavailable: " ^ name) in
     set "busy_timeout=5000";
-    require "busy_timeout" ["5000"];
+    require db "busy_timeout" ["5000"];
     (match path with
-     | ":memory:" -> require "journal_mode" ["memory"]
-     | "" -> require "journal_mode" ["delete"; "memory"]
-     | _ -> set "journal_mode=WAL"; require "journal_mode" ["wal"]);
+     | ":memory:" -> require db "journal_mode" ["memory"]
+     | "" -> require db "journal_mode" ["delete"; "memory"]
+     | _ -> require_wal db);
     set "synchronous=FULL";
-    require "synchronous" ["2"];
+    require db "synchronous" ["2"];
     set "foreign_keys=ON";
-    require "foreign_keys" ["1"];
+    require db "foreign_keys" ["1"];
     set "secure_delete=ON";
-    require "secure_delete" ["1"]
+    require db "secure_delete" ["1"]
 
   let open_db path =
     if String.contains path '\000' then invalid_arg "invalid SQLite path";

@@ -32,17 +32,16 @@ let settings path modes =
     check "failed binds have no side effects and binary length survives"
       (Sql.query db ~sql:"SELECT item FROM example" ~params:[||] = [[|value|]]))
 
-external ignore_wal : bool -> bool = "test_sqlite_ignore_wal"
-
-let unsupported_wal path =
-  check "could not plant ignored journal setting" (ignore_wal true);
-  Fun.protect ~finally:(fun () -> check "could not remove authorizer" (ignore_wal false))
-    (fun () ->
-      check "silently ignored file WAL request was accepted"
-        (match with_db path ignore with
-         | exception Failure msg -> msg = "SQLite setting unavailable: journal_mode"
-         | () -> false));
-  settings path ["wal"]
+let unsupported_wal () =
+  (* The in-memory VFS accepts the statement but cannot change to WAL.
+     Exercise the exact file startup check without global extension hooks. *)
+  with_db ":memory:" (fun db ->
+    exec db "PRAGMA journal_mode=WAL";
+    check "SQLite did not retain memory journaling" (setting db "journal_mode" = "memory");
+    check "silently ignored WAL request was accepted"
+      (match Sql.require_wal db with
+       | exception Failure msg -> msg = "SQLite setting unavailable: journal_mode"
+       | () -> false))
 
 let () =
   let dir = Filename.temp_dir "laccolith-db-" "" in
@@ -50,7 +49,7 @@ let () =
     Array.iter (fun f -> Unix.unlink (Filename.concat dir f)) (Sys.readdir dir);
     Unix.rmdir dir) @@ fun () ->
   let db_path = Filename.concat dir "journal.db" in
-  unsupported_wal (Filename.concat dir "unsupported.db");
+  unsupported_wal ();
   settings ":memory:" ["memory"];
   settings "" ["memory"; "delete"];
   settings db_path ["wal"];

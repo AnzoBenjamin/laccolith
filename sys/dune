@@ -1,10 +1,16 @@
+; translate-c also launches a compiler that reads the environment,
+; independently of the parent process's --global-cache-dir flag.
+(env
+ (_ (env-vars
+     (ZIG_GLOBAL_CACHE_DIR .zig-global-cache)
+     (ZIG_LOCAL_CACHE_DIR .zig-cache))))
+
 (rule
  (targets laccolith_abi.zig)
  (deps laccolith_sys.h laccolith_platform.h)
  (action
   (with-stdout-to %{targets}
-   (run zig translate-c --global-cache-dir .zig-global-cache
-     --cache-dir .zig-cache -lc %{dep:laccolith_platform.h}))))
+   (run zig translate-c -lc %{dep:laccolith_platform.h}))))
 
 (rule
  (targets liblaccolith_sys.a)
@@ -16,8 +22,6 @@
   (run sh -ec
    "system=$1; shift; if [ \"$system\" = macosx ]; then set -- -target native-macos.15.0 \"$@\"; fi; exec zig build-lib \"$@\""
    build-sys %{system}
-   --global-cache-dir .zig-global-cache
-   --cache-dir .zig-cache
    -OReleaseSafe
    -fPIC
    -fcompiler-rt

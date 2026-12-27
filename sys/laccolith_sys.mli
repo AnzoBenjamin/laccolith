@@ -115,6 +115,11 @@ module Sqlite : sig
 
   val open_db : string -> db
   val close_db : db -> unit
+
+  (** Request WAL and fail if the effective journal mode remains different.
+      File databases already require this when opened. *)
+  val require_wal : db -> unit
+
   val exec : db -> sql:string -> params:string array -> unit
   val query : db -> sql:string -> params:string array -> string array list
 end

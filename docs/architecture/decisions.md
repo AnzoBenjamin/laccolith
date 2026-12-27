@@ -783,8 +783,8 @@ establish ownership of an interrupted no-replace creation.
 `test/native_abi.sh` tests incompatible versions, equal-size field swaps,
 renumbered errors and the Zig fault paths. The Linux mutation test alone
 wraps `fsync` at link time. It exercises the real host, store and restart
-paths. The SQLite fixture includes a competing writer and an authorizer
-that silently ignores the requested WAL change.
+paths. The SQLite fixture includes a competing writer and an in-memory
+database that accepts the WAL request while retaining MEMORY mode.
 
 ## ADR-028 — Carry tool types and read authority through the host
 

@@ -15,6 +15,7 @@ cp sys/laccolith_sys_stubs.c sys/laccolith_sys.zig \
 sed 's/^#define LACCOLITH_SYS_ABI_VERSION .*/#define LACCOLITH_SYS_ABI_VERSION 0/' \
   sys/laccolith_sys.h > "$scratch/laccolith_sys.h"
 cd "$scratch"
+export ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-global-cache" ZIG_LOCAL_CACHE_DIR="$PWD/.zig-cache"
 cat > incompatible.ml <<'ML'
 external version : unit -> int = "caml_laccolith_sys_abi_version"
 external capabilities : unit -> int * bool * bool * bool * bool * int * int =
@@ -33,10 +34,9 @@ ocamlopt -c laccolith_sys_stubs.c
 ocamlopt -o incompatible.exe incompatible.ml laccolith_sys_stubs.o "$archive" -cclib -lsqlite3 -cclib -lcurl
 ./incompatible.exe
 
-zig test laccolith_sys.zig -lc --cache-dir .zig-cache --global-cache-dir .zig-global-cache
+zig test laccolith_sys.zig -lc
 reject_abi() {
-  if zig build-lib -fno-emit-bin -lc --cache-dir .zig-cache --global-cache-dir .zig-global-cache \
-      "$1.zig" >"$1.log" 2>&1; then
+  if zig build-lib -fno-emit-bin -lc "$1.zig" >"$1.log" 2>&1; then
     echo "ABI check accepted $1" >&2
     exit 1
   fi

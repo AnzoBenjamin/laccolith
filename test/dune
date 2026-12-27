@@ -110,7 +110,6 @@
  (name sqlite_regressions)
  (modules sqlite_regressions)
  (modes native)
- (foreign_stubs (language c) (names sqlite_fault))
  (libraries laccolith_sys laccolith_store unix eio_main))
 
 (test

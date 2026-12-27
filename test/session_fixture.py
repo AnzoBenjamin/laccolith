@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import signal
 import subprocess
 import struct
 import sys
@@ -161,9 +162,19 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
     opts = dict(cwd=cwd, env=env)
 
     def run(*args, code=0):
-        p = subprocess.run([cli, *args], text=True, capture_output=True, timeout=10, **opts)
-        assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
-        return p.stdout
+        proc = subprocess.Popen([cli, *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True, **opts)
+        try:
+            stdout, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = proc.communicate(timeout=5)
+            raise AssertionError(("command timeout", args, stdout, stderr))
+        assert proc.returncode == code, (args, proc.returncode, stdout, stderr)
+        return stdout
 
     def rows(*args, code=0):
         return [json.loads(line) for line in run(*args, code=code).splitlines()]
@@ -331,6 +342,9 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
 
     # Real TUI: review full proposal, approve once per command, then revoke.
     # Use a previously opened session so journal events can be asserted by ID.
+    # Use a separate line for the last section whose preconditions depend on
+    # a completely idle fixture server/session store.
+    progress("starting main TUI seed")
     live_id = rows("-p", "begin", "--json")[0]["session_id"]
     progress("main TUI session seeded")
     tui = Terminal(opts, "resume", live_id)

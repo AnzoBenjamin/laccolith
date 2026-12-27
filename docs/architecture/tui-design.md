@@ -143,9 +143,11 @@ Iconography is semantic, geometric, and degrades cleanly across every terminal:
 | Progress / Context bar | Smooth segmented glyphs | `━╺─` | `===---` |
 
 - `glyph_tier = "auto" | "nerd" | "unicode" | "ascii"` in user config.
-- `laccolith-sys` computes exact terminal display widths (Unicode grapheme
-  clusters + Nerd Font PUA width handling) so borders and right-aligned badges
-  never skew.
+- `laccolith-tui` computes deterministic display widths for Unicode grapheme
+  clusters, combining marks, wide characters and common emoji sequences, so
+  borders and right-aligned badges do not skew in the covered cases. Terminal
+  emulator-specific accessibility and untested grapheme sequences remain
+  qualification work.
 
 ---
 

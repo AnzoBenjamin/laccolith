@@ -256,13 +256,17 @@ cleanly after a mid-turn kill without duplicating settled effects.
   ordinary prompt text.
 
 **Gate M1.3 (Dogfood Gate):** Laccolith can be used daily on its own repository
-in both TUI and headless modes, with prompt-cache hits verified in usage
-receipts, `/undo` conflict detection working, and full TUI/headless parity.
+in both TUI and headless modes, with prompt-cache usage recorded, `/undo`
+conflict detection working, reviewed resumed turns supported, and full
+TUI/headless parity.
 
-**Current status (2026-12-27)**. Both CI platforms passed same-script
-headless and PTY parity, narrow and wide terminal runs, bidirectional pressure
-and the large bracketed paste. Cache counters came from a loopback fixture.
-M1.3 still needs live provider cache evidence and wider daily-use coverage.
+**Current status (2026-12-27).** Both CI platforms passed same-script
+headless and PTY parity, reviewed resumed turns, narrow and wide terminal runs,
+bidirectional pressure and the large bracketed paste. The renderer has
+pinned display-cell tests for wide Unicode, combining marks and common emoji
+clusters. Cache counters came from a loopback fixture, and the explicit cache
+probe accepts only provider-reported cached input tokens. Live provider cache
+evidence, wider daily-use coverage and accessibility remain unqualified.
 
 ---
 

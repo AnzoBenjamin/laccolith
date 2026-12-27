@@ -103,6 +103,7 @@ classification, privacy classification, and whether a second request is safe.
 laccolith init
 laccolith provider add
 laccolith provider probe <route> [--allow-billable]
+laccolith provider cache-probe <route> --model MODEL --allow-billable --json
 laccolith provider list
 laccolith provider show --effective <route>
 laccolith provider capabilities <route>

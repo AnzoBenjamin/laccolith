@@ -32,6 +32,13 @@ let encode ~metadata ~declared ~argv ~comparison files =
   let manifest = List.map (file_json ~declared ~argv ~comparison) files in
   Json.to_string (`Assoc ["scope_inputs", metadata; "manifest", `List manifest])
 
+let runtime_identity ~checker =
+  let macos = Sys.file_exists "/System/Library/CoreServices/SystemVersion.plist" in
+  match Runtime.capture ~macos ~checker
+          ~launcher:(Laccolith_sys.Proc.executable "ocamlc") with
+  | Ok files -> `Assoc ["status", `String "captured"; "files", Runtime.json files]
+  | Error reason -> `Assoc ["status", `String "unavailable"; "reason", `String reason]
+
 let capture ~cwd ~name ~engine ~level ~timeout_ms ~argv ~declared ~backend ~inputs =
   let checked = level = Evidence.Validated in
   let checker = Laccolith_sys.Proc.executable argv.(0) in
@@ -65,6 +72,7 @@ let capture ~cwd ~name ~engine ~level ~timeout_ms ~argv ~declared ~backend ~inpu
     "level", `String (Evidence.level_to_string level);
     "requested_argv", strings (Array.to_list argv); "argv", strings actual_argv;
     "executable", tool ~cwd checker; "runtime_dependencies", `List (List.map (tool ~cwd) helpers);
+    "runtime_identity", runtime_identity ~checker;
     "environment", strings environment; "cwd", `String source;
     "boundary", `String boundary; "sandbox", (match backend with
       | None -> `Null | Some b -> `String (Sandbox.backend_to_string b));

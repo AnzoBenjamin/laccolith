@@ -110,16 +110,39 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
 
 class Terminal:
-    def __init__(self, opts, *args, size=(80, 24)):
+    def __init__(self, opts, *args, size=(80, 24), executable=cli):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", size[1], size[0], 0, 0))
-        self.process = subprocess.Popen([cli, *args], stdin=slave, stdout=slave, stderr=slave, **opts)
+        self.process = subprocess.Popen([executable, *args], stdin=slave, stdout=slave, stderr=slave, **opts)
         os.close(slave)
+        flags = fcntl.fcntl(self.master, fcntl.F_GETFL)
+        fcntl.fcntl(self.master, fcntl.F_SETFL, flags | os.O_NONBLOCK)
         self.buf = b""
 
+    def _drain(self):
+        while select.select([self.master], [], [], 0)[0]:
+            try:
+                chunk = os.read(self.master, 65536)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            self.buf += chunk
+
     def send(self, keys):
+        deadline = time.monotonic() + 20
         while keys:
-            keys = keys[os.write(self.master, keys):]
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, ("PTY send timeout", len(keys), self.buf[-1500:])
+            readable, writable, _ = select.select([self.master], [self.master], [], min(remaining, 0.1))
+            if readable:
+                self._drain()
+            if writable:
+                try:
+                    count = os.write(self.master, keys[:4096])
+                    keys = keys[count:]
+                except BlockingIOError:
+                    pass
 
     def wait(self, needle):
         until = time.monotonic() + 10
@@ -155,11 +178,37 @@ class Terminal:
 
 with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    cwd = Path(home, "repo")
+    cwd = Path(home, "repo").resolve()
     cwd.mkdir()
     (cwd / "foo").write_text("old-tool-result")
     env = {"HOME": home, "PATH": os.environ["PATH"], "NO_PROXY": "*", "TERM": "xterm"}
     opts = dict(cwd=cwd, env=env)
+
+    # Force both PTY queues past capacity: the peer writes a large frame
+    # before consuming the paste. A write-only driver deadlocks here.
+    peer = Terminal(opts, "-c", """
+import os, tty
+tty.setraw(0)
+os.write(1, b'ready')
+frame = b'x' * 131072 + b'frame-end'
+while frame:
+    frame = frame[os.write(1, frame):]
+expected = b'abcdefgh' * 16384
+while expected:
+    chunk = os.read(0, 4096)
+    assert chunk and expected.startswith(chunk)
+    expected = expected[len(chunk):]
+os.write(1, b'paste-complete')
+assert os.read(0, 1) == bytes([3])
+""", executable=sys.executable)
+    try:
+        peer.wait(b"ready")
+        peer.send(b"abcdefgh" * 16384)
+        peer.wait(b"frame-end")
+        peer.wait(b"paste-complete")
+    finally:
+        peer.close()
+    progress("bidirectional PTY backpressure passed")
 
     def run(*args, code=0):
         proc = subprocess.Popen([cli, *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

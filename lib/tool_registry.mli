@@ -4,6 +4,7 @@ type mode = Pipe | Pty
 val mode_name : mode -> string
 
 type read =
+  | Update_plan of {revision:string; tasks:string}
   | Read_file of Rel_path.t
   | List_dir of Rel_path.t option
   | Glob of string option

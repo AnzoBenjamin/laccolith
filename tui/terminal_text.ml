@@ -38,16 +38,18 @@ let wrap ~words ~width line =
   in
   split 0 0 width None []
 
+let cells s =
+  let rec count i width =
+    if i=String.length s then width
+    else let next,n = Cell_width.next s i in count next (width+n) in
+  count 0 0
+
 (* Keep the cursor and newest input visible on a long composer line. *)
 let tail ~width s =
   if width <= 0 then ""
   else
     let len = String.length s in
-    let rec total i acc =
-      if i = len then acc
-      else let next,cells = Cell_width.next s i in total next (acc + cells)
-    in
-    let cells = total 0 0 in
+    let cells = cells s in
     if cells <= width then s
     else
       let target = max 0 (width - 1) in
@@ -98,3 +100,8 @@ let fit_row ~cols s =
       copy next (left - width)
   in
   copy 0 cols
+
+let shorten ~width s =
+  if cells s <= width then s
+  else if width <= 0 then ""
+  else fit_row ~cols:(width-1) s ^ "…"

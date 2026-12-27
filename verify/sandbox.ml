@@ -41,20 +41,28 @@ let dune_prefix ~bin ~source ~checker =
 
 let bwrap_path = "/usr/bin/bwrap"
 
-let run_dune ~bin ~source ~checker ~argv ~timeout_ms ~max_output_bytes =
+let run_dune ?should_cancel ~bin ~source ~checker ~argv ~timeout_ms ~max_output_bytes =
   if bin <> bwrap_path then Error (`Unavailable "sandbox_not_qualified") else
   let prefix = dune_prefix ~bin ~source ~checker in
   let invoke args ~timeout_ms ~max_output_bytes =
-    Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:(Array.of_list (prefix @ args))
-      ~timeout_ms ~max_output_bytes in
+    match should_cancel with
+    | None ->
+        Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:(Array.of_list (prefix @ args))
+          ~timeout_ms ~max_output_bytes
+        |> Result.map (fun out -> out, false)
+    | Some should_cancel ->
+        Laccolith_sys.Proc.run_cancellable ~should_cancel ~cwd:"/tmp"
+          ~argv:(Array.of_list (prefix @ args)) ~timeout_ms ~max_output_bytes in
   let probe = ["/bin/sh"; "-ec";
     "test -x /tools/dune; test -r /src; test \"$PWD\" = /src; \
      if (: > /src/.laccolith-write-probe) 2>/dev/null; then exit 1; fi; \
      : > /scratch/write-probe; : > /tmp/write-probe"] in
   match invoke probe ~timeout_ms:3000 ~max_output_bytes:4096 with
-  | Ok out when out.exit_code = 0 && not out.timed_out && out.cleanup_observed ->
-      invoke argv ~timeout_ms ~max_output_bytes |> Result.map_error (fun e -> `Sys e)
-  | Ok out -> Error (`Unavailable ("immutable_sandbox_probe_failed: " ^ out.stderr))
+  | Ok (_, true) -> Error `Cancelled
+  | Ok (out, false) when out.exit_code = 0 && not out.timed_out && out.cleanup_observed ->
+      invoke argv ~timeout_ms ~max_output_bytes
+      |> Result.map_error (fun e -> `Sys e)
+  | Ok (out, false) -> Error (`Unavailable ("immutable_sandbox_probe_failed: " ^ out.stderr))
   | Error e -> Error (`Unavailable (Laccolith_sys.error_to_string e))
 
 let escape_seatbelt s =
@@ -254,14 +262,19 @@ let qualified = function
       | Some expected when expected = detected -> detected
       | Some _ -> Unavailable "sandbox_not_qualified"
 
-let run_sandboxed ?backend ~policy ~argv ~timeout_ms ~max_output_bytes () =
+let run_sandboxed ?backend ?should_cancel ~policy ~argv ~timeout_ms ~max_output_bytes () =
   let eff_backend = qualified backend in
   match wrap_argv ~backend:eff_backend ~policy ~argv with
   | Error reason -> Error (`Unavailable reason)
   | Ok wrapped_argv -> (
-      match
-        Laccolith_sys.Proc.run ~cwd:policy.workspace_root ~argv:wrapped_argv
-          ~timeout_ms ~max_output_bytes
-      with
-      | Ok outcome -> Ok outcome
-      | Error e -> Error (`Sys e))
+      match should_cancel with
+      | None ->
+          Laccolith_sys.Proc.run ~cwd:policy.workspace_root ~argv:wrapped_argv
+            ~timeout_ms ~max_output_bytes
+          |> Result.map (fun out -> out, false)
+          |> Result.map_error (fun e -> `Sys e)
+      | Some should_cancel ->
+          Laccolith_sys.Proc.run_cancellable ~should_cancel
+            ~cwd:policy.workspace_root ~argv:wrapped_argv
+            ~timeout_ms ~max_output_bytes
+          |> Result.map_error (fun e -> `Sys e))

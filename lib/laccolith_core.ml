@@ -6,3 +6,4 @@ module Evidence = Evidence
 module State_machine = State_machine
 module Tool_registry = Tool_registry
 module Journal_codec = Journal_codec
+module Plan = Plan

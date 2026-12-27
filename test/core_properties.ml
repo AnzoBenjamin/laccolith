@@ -208,6 +208,8 @@ let tool_registry () =
   let dst = Result.get_ok (Rel_path.of_string "b.ml") in
   let file = "path", Text "src/a.ml" in
   let cases = [
+    "update_plan", Read_only, ["revision",Text "0"; "tasks",Structured_json "[]"],
+      Read (Update_plan {revision="0"; tasks="[]"});
     "read_file", Read_only, [file], Read (Read_file path);
     "list_dir", Read_only, [file], Read (List_dir (Some path));
     "glob", Read_only, ["pattern", Text "*.ml"], Read (Glob (Some "*.ml"));
@@ -262,7 +264,36 @@ let tool_registry () =
   check "unknown tool cannot be read or prepared"
     (classify_risk "other" = Process_exec && Result.is_error (decode ~name:"other" []))
 
+let plans () =
+  let open Plan in
+  let first = {id=0;title="Inspect changes";status=Active} in
+  let second = {id=0;title="Run checks";status=Pending} in
+  let change p c = apply p ~revision:p.revision c in
+  let advance p c = Result.get_ok (change p c) in
+  let reject name p c = check name (Result.is_error (change p c)) in
+  reject "two active tasks" empty (Update [first;first]);
+  reject "pre-completed task" empty (Update [{first with status=Completed}]);
+  reject "multiline task" empty (Add "one\ntwo");
+  reject "credential-bearing task" empty (Add "password=PlantedValue");
+  let p = advance empty (Update [first;second]) in
+  check "host assigns ids" (List.map (fun t -> t.id) p.tasks=[1;2]);
+  check "stale revision" (Result.is_error (apply p ~revision:0 Clear));
+  let a,b = List.hd p.tasks,List.nth p.tasks 1 in
+  reject "cannot drop existing task" p (Update [a]);
+  reject "cannot silently reorder tasks" p (Update [b;a]);
+  reject "cannot relabel a task" p (Update [{a with title="Other"};b]);
+  reject "cannot finish pending task" p (Update [a;{b with status=Completed}]);
+  let p = advance p (Set (2,Active)) in
+  check "starting a task pauses the other" ((List.hd p.tasks).status = Pending);
+  let p = advance (advance p (Set (2,Skipped))) (Move (2,-1)) in
+  check "user order preserves identity" (List.map (fun t -> t.id) p.tasks=[2;1]);
+  reject "model cannot reopen cancelled work" p (Update [b;a]);
+  let p = advance (advance (advance p Review) Clear) (Add "New work") in
+  check "clear preserves review and never reuses ids" (p.review && (List.hd p.tasks).id=3);
+  check "explicit acceptance" (not (advance p Accept).review)
+
 let () =
+  plans ();
   tool_registry ();
   evidence_table ();
   scoped_claim ();

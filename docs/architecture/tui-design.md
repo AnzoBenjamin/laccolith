@@ -26,8 +26,9 @@ against `input`. `?` denotes a missing limit or usage count; changing models
 clears prior usage, cache and cost indicators. `/untrust` disables workspace
 tools across launches; `/trust` opens the workspace and policy digest review.
 
-While the model is waiting or streaming, `Esc` and `Ctrl+C` stop the turn
-locally. Input after the cancel key can open `/models` or submit a new prompt
+While the model is waiting or streaming, `Esc` closes an open inspector.
+In the conversation it stops the turn locally. `Ctrl+C` stops the model
+request from either view. Input after the cancel key can open `/models` or submit a new prompt
 in the same session. The provider may still process or bill the earlier
 request. A timeout or unexpected disconnection requires inspection before
 continuing. See [recovery](../../README.md#headless-and-recovery).
@@ -39,50 +40,107 @@ mouse target appear only with a scope description. `[Always]` marks reuse.
 `/revoke` clears all rules. A model change invalidates them immediately,
 even if the user switches back before submitting another prompt.
 
-The following sections describe **design targets**, not a list of shipped
-shortcuts. See the [gate audit](../roadmap/implementation-audit.md).
+## 1. Conversation and inspection
 
-## 1. Layout Geometry & Responsive Breakpoints
-
-Rather than permanently splitting the screen into five cramped panes, the TUI
-uses a **single-column primary conversation stream** paired with an **on-demand
-Inspector Drawer** and full-screen modals when needed.
-
-| Terminal width | Default layout |
-|---|---|
-| `< 80 cols` (narrow) | Single-column stream, compact 1-line HUD, compact composer; Inspector opens as a temporary overlay (`Ctrl+1..4`). |
-| `80–139 cols` (standard) | Full-width conversation stream with inline collapsible tool/diff/evidence cards; Inspector Drawer toggles on demand (`Ctrl+B` or `Ctrl+1..4`). |
-| `>= 140 cols` (wide) | Conversation stream (~65%) + optional docked right-hand Inspector Drawer (~35%, mouse-resizable divider) with 4 tabs: `Timeline` \| `Changes` \| `Evidence` \| `Workspace`. |
-
-### Primary Viewport Wireframe
+The terminal uses one column at every width. A history of 100 commands
+occupies the same single row as one. An empty history takes no rows. The
+journal stays closed until requested, including on wide screens.
 
 ```text
-╭─ laccolith · ~/Code/app (main*) ───────── claude-sonnet-4 · direct-guarded ─╮
-│                                                                             │
-│  You                                                                        │
-│  Fix the stale-read race in lib/edit.ml and verify with dune runtest        │
-│                                                                             │
-│  ┃ ▾ read lib/edit.ml:40-115 · 2.4KB                              12ms      │
-│  ┃ ▸ grep "write_fence" lib/ · 4 matches                          18ms      │
-│  ┃ ▾ edit lib/edit.ml (+14 -5) · receipt #8f3a                              │
-│  ┃   ╭─ Proposed edit · lib/edit.ml ─────────────────────────────────────╮  │
-│  ┃   │  64   let commit_file cap postimage =                             │  │
-│  ┃   │ -65     write_atomic cap.path postimage                           │  │
-│  ┃   │ +65     recheck_basis cap >>= fun () ->                           │  │
-│  ┃   │ +66     write_atomic_nofollow cap.dirfd cap.path postimage        │  │
-│  ┃   ├───────────────────────────────────────────────────────────────────┤  │
-│  ┃   │ [y] Allow once  [a] Always (session ≤1h)  [d] Full diff  [n] Deny │  │
-│  ┃   ╰───────────────────────────────────────────────────────────────────╯  │
-│  ┃ ✓ run dune runtest (14/14 passed · 1.2s) · CAS #a9f2                     │
-│                                                                             │
-│  Fixed the race by rechecking the read-capability digest under the write    │
-│  fence before invoking `openat`/`O_NOFOLLOW` atomic replacement.            │
-│  [✓ verified · dune runtest (14/14) · fresh]  [e Inspect receipt]           │
-│                                                                             │
-├─────────────────────────────────────────────────────────────────────────────┤
-│ ❯ _                                                [/ commands · @ files]   │
-╰─ ctx 28k/200k (84% cached) · $0.03 · direct-guarded · [Timeline^1 Evid^3] ──╯
+  ◆ laccolith  app                                     local  ✎ direct-guarded
+  ┃ Plan  ^T  1/3  ━━──────  ▸ Update the renderer
+  │ Done                     ✓ Trace tool dispatch
+  ───────────────────────────────────────────────────────────────────────────
+  You
+  Make the output readable.
+
+  ◆ local
+  I found the result in the tool exchange.
+
+  · Waiting for model (Esc to cancel)
+  ▸ 4 commands  ^O  ◇ read tui/tui_render.ml (316 lines, 14500B)
+  ❯ _
+  ctx ?/32k (? cached)           trusted   ^K palette   ^B journal   ^C quit
 ```
+
+At 34×10 the plan uses a single row. At 18 rows the most recent completed
+item in list order can get a second row. At 70 columns the plan adds an
+eight-cell progress meter. Smaller than 34×10 shows a resize notice.
+The slash palette shows at most five matches. Arrow keys explicitly select
+a match, clicking fills the query, and Enter confirms. Partial typed slash
+commands never select a destructive action by default.
+
+### Pinned plan
+
+`Ctrl+T`, `/plan` and the pinned progress row open a bounded task list.
+The selected row has a stronger rail, an explicit status and a count of
+linked results and checks. Up/Down selects. Enter or click opens a filtered
+command list. Esc restores the task selection. Opening the plan from chat
+focuses active work, then pending or blocked work. Only completed tasks
+advance the meter. The plan remains readable during model waits.
+
+The host assigns increasing task IDs and a revision. A trusted model submits
+`update_plan` alone with a decimal string revision and an ordered array of
+tasks. Each contains a string ID (`new` for additions), a single-line title
+and one of `pending`, `in_progress`, `completed`, `blocked` or `skipped`.
+The reducer preserves existing IDs, labels and order, accepts only pending
+or active additions, and limits the plan to 100 tasks with titles up to 240
+UTF-8 bytes. A model may finish only active work and cannot reopen closed
+tasks. The host rejects stale revisions and multiple active tasks.
+
+Users can add (`a`), reorder (`J`/`K`), start (`s`), mark pending (`p`),
+block (`b`), finish (`d`) and skip (`x`). Starting one task returns the
+previous active task to pending. Review (`r` or `/plan review`) clears live
+grants and pauses execution. Shift+A ends review. Both transitions are
+user actions. No progress transition approves a tool, triggers execution
+or establishes evidence. `/plan clear` preserves review and the ID counter.
+
+### Checklist fallback
+
+When native planning is unavailable the interactive prompt requests a
+complete Markdown checklist on each progress change. A leading block like this one
+folds into a one-line update in the conversation.
+
+```text
+## Plan
+- [x] Trace tool dispatch
+- [-] Update the renderer
+- [ ] Test in a small terminal
+- [!] Publish after approval
+```
+
+The latest settled assistant reply with checkbox items supplies the list.
+Plain Markdown checkbox lists work without a heading. User text, tool output,
+fenced examples and partial streams cannot update it. The first current item
+takes precedence, followed by pending, then blocked. `Ctrl+T` opens the full
+list. The checklist is advisory and cannot produce receipts or approvals.
+
+### Results and journal
+
+| Input | Result |
+|---|---|
+| `Ctrl+O` or click command row | Browse a moving window of up to five commands and one wrapped result |
+| Up/Down or wheel over history | Select older/newer command |
+| `/`, then Enter | Filter command summaries within the current list. Esc clears the filter |
+| `j`/`k`, wheel over output, Page Up/Down, `g`/`G` | Scroll active output, plan or journal |
+| `Ctrl+B`, then Tab | Open the journal and cycle Timeline, Changes, Evidence, Workspace |
+| `Esc`, `q` or click the back row | Restore conversation scroll and composer |
+
+The host supplies redacted file captures, the applied lines of successful
+edits, preimage and result digests, and captured process streams. PTY output can combine streams. Empty,
+withheld, truncated and unavailable data have explicit labels. Exiting with
+code zero is a process observation. Only the evidence path can verify a
+claim. Each observation records the active task ID at settlement. With no
+active task, results stay in the global list. A check includes the recorded
+output and receipt IDs. The viewer validates historical receipts against
+their recorded bundles before presenting replayed results. Missing or
+damaged records stay explicitly incomplete. The viewer never rereads the
+current file or executes a historical command. See the [retention
+settings](../../README.md#retained-command-output).
+Pending approval and full proposal review take priority over every inspector.
+
+The following sections include further design targets. See the
+[gate audit](../roadmap/implementation-audit.md).
 
 ### Scrollback & Modal Strategy
 
@@ -162,18 +220,13 @@ Iconography is semantic, geometric, and degrades cleanly across every terminal:
 Every interactive element supports **both** direct mouse manipulation and fast
 keyboard shortcuts, with subtle key hints rendered inline on buttons and tabs.
 
-### Mouse Interactions (SGR 1000 / 1002 / 1003 / 1006)
-- **Hover feedback:** Hovering over clickable pills (`[y] Allow`, `[d] Full diff`,
-  `[✓ verified]`, drawer tabs, collapsed tool rows) highlights the target
-  surface at 60fps via synchronized diff rendering.
-- **Click to expand/collapse:** Click any tool card, diff hunk, or evidence
-  pill to expand or collapse details in place.
-- **Click approval actions:** Click `[Allow once]`, `[Always]`, `[Full diff]`,
-  or `[Deny]` directly on the inline approval card.
-- **Hover-aware scrolling:** Mouse wheel scrolls whichever pane the pointer is
-  over (conversation stream vs. Inspector Drawer vs. diff modal).
-- **Resizable drawer:** Drag the vertical divider between the stream and the
-  Inspector Drawer to resize.
+### Mouse interactions
+
+Use SGR 1000/1006 for clicks and wheel events. Pointer motion has no visual
+effect and idle frames are never repainted for motion. Clicks on the pinned
+rows open their views. Approval buttons respond only on the active card.
+The wheel follows the visible view and distinguishes history from output.
+
 - **Clickable paths & receipts (`OSC 8`):** Clicking a `file:line` link opens
   it via the terminal's link handler; clicking a copy icon copies code blocks
   or receipts via **OSC 52** (works seamlessly over SSH and tmux).
@@ -185,9 +238,10 @@ keyboard shortcuts, with subtle key hints rendered inline on buttons and tabs.
 | Context | Shortcut | Action |
 |---|---|---|
 | Global | `Ctrl+K` or `/` (empty composer) | Open fuzzy Command Palette (all slash commands + shortcuts) |
-| Global | `Ctrl+B` | Toggle right-hand Inspector Drawer |
+| Global | `Ctrl+B` | Toggle journal |
 | Global | `Ctrl+1` / `2` / `3` / `4` | Focus Inspector tab: Timeline / Changes / Evidence / Workspace |
-| Global | `Ctrl+O` | Expand / collapse all tool cards in current turn |
+| Global | `Ctrl+O` | Toggle command history and output |
+| Global | `Ctrl+T` | Open the plan or checklist |
 | Global | `Tab` / `Shift+Tab` | Cycle focus: Composer → Stream → Approval Bar → Inspector |
 | Global | `Esc` | Cancel active stream/command, close overlay, or steer mid-run |
 | Composer | `Enter` | Send prompt (or queue steering message if turn is active) |
@@ -204,9 +258,9 @@ keyboard shortcuts, with subtle key hints rendered inline on buttons and tabs.
 
 ## 5. Progressive Disclosure & Frictionless Flows
 
-- **Tool execution:** Active `run_command` shows a 1-line header + rolling
-  3–5 line live tail; on completion it collapses to a 1-line summary with exit
-  status, duration, and CAS handle (`CAS #a9f2`) if output spilled.
+- **Tool execution** keeps the conversation clear. Completed calls update the
+  single command row. The browser exposes the captured streams and exit
+  status, including the spill reference when available.
 - **Mixed-approval parallel batches:** Policy-allowed reads execute immediately
   while write/command requests are reviewed individually. No blanket approval
   applies to an entire model batch. Publication and discard are separate reviews.

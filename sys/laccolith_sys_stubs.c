@@ -655,9 +655,9 @@ int32_t laccolith_sys_term_enter_raw(void) {
         return LACCOLITH_ERR_IO;
     }
     g_in_raw_mode = 1;
-    /* Alt screen + hide cursor + bracketed paste + SGR mouse (click/drag/hover) + Kitty keyboard */
+    /* Alt screen + hide cursor + bracketed paste + SGR mouse (click/wheel) + Kitty keyboard */
     const char *init_seq =
-        "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[>1u";
+        "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u";
     write_all_fd(STDOUT_FILENO, (const uint8_t *)init_seq, strlen(init_seq));
     return LACCOLITH_OK;
 }
@@ -665,7 +665,7 @@ int32_t laccolith_sys_term_enter_raw(void) {
 int32_t laccolith_sys_term_leave_raw(void) {
     if (!g_in_raw_mode) return LACCOLITH_OK;
     const char *exit_seq =
-        "\x1b[<u\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l";
+        "\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l";
     write_all_fd(STDOUT_FILENO, (const uint8_t *)exit_seq, strlen(exit_seq));
     tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_termios);
     g_in_raw_mode = 0;

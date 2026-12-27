@@ -33,13 +33,13 @@ let mentions (ctx : Workspace_tools.host_ctx) prompt =
     | [] ->
         let files = List.rev acc in
         let suffix = String.concat "" (List.map (fun (name,content) ->
-          Printf.sprintf "\n\n--- @%s ---\n%s" name (text content)) files) in
-        Ok (text prompt ^ suffix, List.map fst files)
+          Printf.sprintf "\n\n--- @%s ---\n%s" name content) files) in
+        Ok (text prompt ^ suffix, files)
     | path :: tail ->
         if path <> text path then Error "Sensitive attachment name withheld" else
         match Workspace_tools.read_file ctx ~rel_path:path ~max_bytes:(min remaining 65536) with
         | Error _ -> Error "Attachment unavailable, protected or over budget"
-        | Ok file -> collect ((path,file.content)::acc) (remaining - String.length file.content) tail in
+        | Ok file -> collect ((path,text file.content)::acc) (remaining - String.length file.content) tail in
   if paths <> [] && not (Workspace_state.trusted ~workspace_root:ctx.workspace_root) then
     Error "Workspace trust required for attachments"
   else if List.length paths > 16 then Error "Too many attachments"

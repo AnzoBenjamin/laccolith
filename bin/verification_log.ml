@@ -5,7 +5,7 @@ module Json = Yojson.Basic
 
 let digest s = Content_digest.(to_hex (of_string s))
 let receipt_row r = Journal_codec.encode_receipt ~redact:Store.redact_secrets r
-let record store ~session_id ~source (result : Laccolith_verify.run_result) =
+let rows store ~source (result : Laccolith_verify.run_result) =
   let artifact bytes =
     let content = Disclosure_policy.text bytes in
     `String (Content_digest.to_hex (Store.put_cas store ~content)) in
@@ -26,7 +26,7 @@ let record store ~session_id ~source (result : Laccolith_verify.run_result) =
     "decision", `String (Evidence.status_to_string result.decision.status)
   ] in
   let payload = Json.to_string metadata in
-  Store.append_events store ~session_id [
+  [
     "verification_receipt.v1", receipt;
     "verification_execution.v1", payload;
     "verification_bundle.v1", digest (receipt ^ "\000" ^ payload)
@@ -37,7 +37,7 @@ let standalone ~db_path ~source (result : Laccolith_verify.run_result) =
   Fun.protect ~finally:(fun () -> Store.close_store store) (fun () ->
     let session_id = Id.to_string result.receipt.id in
     Store.create_session store ~session_id ~workspace_root:(Sys.getcwd ());
-    record store ~session_id ~source result)
+    Store.append_events store ~session_id (rows store ~source result))
 
 (* Recompute the recorded claim against the recorded tree, never against a
    new checkout. This is consistency checking, not a signature or a fresh pass. *)
@@ -55,7 +55,7 @@ let validate store (r:Evidence.receipt) payload =
     | Uncertain -> timed_out
     | Skipped -> code=125
     | Unavailable -> code=126 || code=127
-    | Cancelled -> false in
+    | Cancelled -> code=130 && not timed_out in
   let decision = Evidence.reduce_claim ~claim:{claim_id=Id.claim "offline";
     required_level=r.level; required_engine=r.engine; required_scope=r.scope}
     ~current_postimage_digest:r.postimage_digest ~receipts:[r] in

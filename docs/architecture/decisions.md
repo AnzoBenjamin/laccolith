@@ -603,3 +603,132 @@ latest prompt. No automatic retry occurs.
 This narrows ADR-019 and ADR-020 only for explicit local cancellation.
 Timeouts, unexpected disconnects, crashes after admission, unconfirmed bridge
 cleanup and old ambiguous records retain the unknown-outcome recovery path.
+
+## ADR-024 — Pinned progress and read-only command inspection
+
+Supersede the earlier hover, automatic drawer and inline expansion targets.
+Use SGR click and wheel reports only. Render after input, size changes and
+host updates. Keep the conversation independent of a bounded command list,
+the selected result, the plan and the journal. Approval review takes priority.
+Navigation during provider waits cannot submit a prompt or approve a tool.
+
+Use complete Markdown checklist snapshots from settled assistant replies.
+The interactive system prompt describes the four states. The same projection
+applies on resume, rewind and workspace switches. A checklist changes neither
+host run state nor evidence. No planning tool or new authority is required.
+
+Keep live display data separate from provider and journal payloads. Only a
+successful mutation carries the signed lines from its admitted proposal.
+Use the captured read and redacted process streams within the existing host
+limits. Escape controls before styling. Recorded tool exchanges support a
+reduced history after replay without storing extra workspace contents,
+reconstructing diffs from proposals or rerunning commands.
+
+## ADR-025 — Session plans and retained observations
+
+Supersede ADR-024's checklist-only projection and live-only result storage.
+Keep Markdown as an advisory fallback. The pure core plan reducer owns
+revision, identity, order, transitions and the review flag. Reapply canonical
+`plan_change.v1` entries on resume and refuse malformed, unknown or stale
+changes. Record a model update in the same transaction as its run event
+and tool exchange. The session owner alone can apply the tool. Only explicit
+user input may change review mode. The execution gate runs before proposal
+preparation and approval reuse and also covers TUI execution shortcuts.
+
+Keep titles in budgeted user context, scoped to the workspace, trust epoch
+and provider destination. Suppress automated changes and disclosure after
+a context reset or removal of the turn that supplied a plan update. Keep the
+local plan and task links through conversation rewind. Clearing a plan
+leaves old IDs retired. Task status carries no authority or evidence.
+
+Record `observation.v1` metadata with an immutable ID, optional active task
+ID and digest. Commit model observations with their settlements and checks
+with their receipt bundles. Store redacted typed bodies in a separate
+content-addressed cache under the existing SQLite writer. Bound observation
+pins by count and distinct bodies by encoded bytes, retaining newest first.
+Forks share historical pins. Pruning cannot release evidence or private undo
+images. Check the pin, byte count and digest on read. Missing bodies remain
+unavailable. Use legacy model results only for exchanges without observation
+references. Preserve the difference between historical receipt consistency
+and a fresh check of the current workspace.
+
+## ADR-026 — Durable repository intelligence, derived codemaps, and governed memory
+
+**Decision**
+
+Implement repository intelligence as a durable, generation-based layer owned by
+`laccolith-index` and persisted through separate namespaces in
+`laccolith-store`. Keep the index model, graph resolution, producer contracts,
+codemap projection, and retrieval logic pure in OCaml. Keep filesystem access,
+trust, watcher lifecycle, and mutation invalidation in `laccolith-host`. Keep
+parser and OS bridges in `laccolith-sys` behind its narrow C ABI.
+
+An index generation is keyed by workspace identity, repository revision when
+available, ignore-policy digest, producer identities, and input content
+digests. It stores file metadata, structural facts, graph relations, producer
+receipts, coverage, unresolved closure, and status. Status is explicit:
+`fresh`, `partial`, `stale`, or `invalid`. Incremental generations may reuse
+facts only when their input digests and producer identities still match a
+fresh-build comparison.
+
+A codemap is a derived projection over index facts. It has no independent
+truth source and carries source paths/ranges, content digests, producer
+identity, and generation dependencies for each item. Retrieval returns bounded
+ranked results with generation, source links, coverage, unresolved closure,
+freshness, truncation, and unavailable producer information. Query caches are
+scoped to workspace, generation, query, producer set, and disclosure scope.
+
+The context compiler may inject a bounded codemap summary and task-specific
+retrieval results into the volatile suffix while keeping the immutable prompt
+prefix stable. Retrieval results are contextual observations only. They never
+mint capabilities, approvals, receipts, or verification authority. The host
+must perform a current read and basis check before a mutation or verification
+claim relies on a file.
+
+Governed memory is a separate projection for project and user learning. Memory
+records have source references, dependency and generation hashes, privacy
+scope, expiry, correction, supersession, contradiction, deletion, and
+promotion provenance. The extraction outbox is redacted, deduplicated,
+idempotent, explicitly promoted, and quarantineable. Forgotten, stale,
+injected, contradicted, expired, or unavailable memory cannot reappear through
+index projections, codemap summaries, retrieval caches, retries, or replay.
+
+**Drivers**
+
+- Agents need reusable repository structure without treating an old summary as
+  current truth.
+- Graph facts require producer identity, coverage, and unresolved closure to
+  prevent partial parsers from creating false dependency claims.
+- Prompt-cache prefix stability requires repository retrieval to be a bounded
+  volatile context input rather than a continually rewritten system prefix.
+- Session/effect storage, repository facts, and cross-session learning have
+  different retention, freshness, privacy, and deletion semantics.
+- The existing redacted observation CAS cannot serve as the exact source
+  identity for repository indexing because redaction changes persisted bytes.
+
+**Consequences**
+
+- Phase 7 includes durable schema, generation lifecycle, incremental updates,
+  producer receipts, codemap projections, retrieval, user inspection controls,
+  and context integration as one qualified repository-intelligence feature.
+- Stale and partial results remain useful for investigation but are visibly
+  marked and cannot satisfy verification or authority requirements.
+- Index and memory writes share the store's single-writer runtime while their
+  schemas, reducers, retention, and deletion controls remain independent.
+- Missing grammars, language servers, watcher events, and source bodies produce
+  explicit unavailable or incomplete states rather than fabricated coverage.
+- A repository index is an intelligence and context service. The host remains
+  the only authority for current file reads, mutations, process execution, and
+  verified claims.
+
+**Follow-ups**
+
+- Define the versioned index and retrieval types in `laccolith-core` or a
+  dependency-free `laccolith-index` model module.
+- Add SQLite migrations for generation, file, symbol, relation, producer,
+  codemap, retrieval-cache, memory, and extraction-outbox records.
+- Add `index status`, `index refresh`, `codemap`, symbol/reference, and
+  dependency-neighborhood inspection surfaces with stable headless events.
+- Add positive, planted-negative, unavailable, stale, overflow, deletion, and
+  fresh-rebuild comparison fixtures before treating Phase 7 or Phase 9 as
+  accepted.

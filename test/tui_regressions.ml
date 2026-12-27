@@ -81,8 +81,8 @@ let safe_frame frame =
     | _ -> ()) frame
 
 let test_rendering () =
-  let card = {id="test"; kind=`Read; summary="summary" ^ attack;
-              detail="detail" ^ attack; file_uri=Some ("file:///tmp/" ^ attack); expanded=true} in
+  let card = {id="test"; task_id=None; kind=`Read; summary="summary" ^ attack;
+              detail="detail" ^ attack; file_uri=Some ("file:///tmp/" ^ attack); failed=false; result=Text attack} in
   let evidence = {status=`Verified; label="label" ^ attack; receipt_detail="receipt" ^ attack;
                   expanded=true} in
   let m = {base with rows=80; cols=140; workspace_label="workspace" ^ attack;
@@ -91,19 +91,24 @@ let test_rendering () =
     messages=[Chat_user ("user" ^ attack); Chat_assistant ("answer" ^ attack ^ "\n```" ^ attack ^
         "\ncode" ^ attack ^ "\n```\n# heading" ^ attack)];
     streaming_reply=Some ("stream" ^ attack); cards=[card]; evidence=Some evidence;
-    drawer_open=true; timeline_lines=["replay" ^ attack]; changes_lines=[attack];
-    workspace_lines=[attack]} in
+    journal=List.map (fun tab -> tab,[{key="k";stamp=attack;label="replay";subject=attack;
+      body=Fields ["message",attack]}]) journal_tabs} in
   let drawn, frame = render m in
   check "projection leaves underlying text intact"
     (drawn.messages = m.messages && drawn.cards = m.cards && drawn.composer = m.composer);
   List.iter (fun needle -> check ("visible: " ^ needle) (contains frame needle))
     ["workspace"; "model"; "flash"; "typed"; "user"; "answer"; "code"; "heading";
-     "stream"; "summary"; "detail"; "label"; "receipt"; "replay"; "\\x1b"];
+     "stream"; "summary"; "label"; "receipt"; "\\x1b"];
   safe_frame frame;
+  List.iter (fun (panel,needle) ->
+    let _, frame = render {m with panel=Some panel} in
+    safe_frame frame;
+    check ("inspection shows " ^ needle) (contains frame needle))
+    [Commands,"summary"; Journal,"replay"];
   check "untrusted URI produces no OSC" (not (contains frame "\x1b]8;;"));
   List.iter (fun m -> safe_frame (snd (render m)))
-    [{m with active_tab=Tab_changes}; {m with active_tab=Tab_workspace};
-     {m with active_tab=Tab_workspace; workspace_lines=[]}; {m with active_tab=Tab_evidence};
+    [{m with panel=Some Journal; active_tab=Tab_changes}; {m with panel=Some Journal; active_tab=Tab_workspace};
+     {m with panel=Some Journal; active_tab=Tab_workspace; journal=[]}; {m with panel=Some Journal; active_tab=Tab_evidence};
      {m with palette_open=true; palette_query=attack};
      {m with models_picker_open=true; models_query=attack; available_models=[attack]};
      {m with theme_mode=No_color}];
@@ -172,7 +177,196 @@ let test_approval () =
      {waiting with approval=Some {app with always_scope=None}};
      {waiting with approval=Some {app with always_scope=Some (String.make 10000 'x')}}]
 
+let click_on m action =
+  let h = List.find (fun h -> h.action=action) m.hitboxes in
+  Mouse {kind=Press;button=Left;row=h.row;col=h.col_start}
+
+let card n =
+  {id=string_of_int n; task_id=None; kind=`Read; summary=Printf.sprintf "read source-%d" n;
+   detail="read metadata"; failed=false; file_uri=None;
+   result=Text (String.concat "\n" (List.init 90 (fun i -> Printf.sprintf "line %d" i)))}
+
+let plan = "## Plan\n- [x] Gather inputs\n- [-] Fix UI\n- [ ] Test it\n- [!] Publish"
+let chat = [Chat_assistant plan; Chat_assistant
+    (String.concat "\n" (List.init 100 (fun i -> Printf.sprintf "history %d" i)))]
+
+let test_inspection () =
+  let m = {base with composer="draft"; messages=chat; cards=List.init 100 card} in
+  List.iter (fun (cols,rows) ->
+    let m,frame = render {m with cols;rows;glyph_tier=Ascii;theme_mode=No_color} in
+    let lines = String.split_on_char '\n' frame in
+    check "fixed frame height" (List.length lines=rows);
+    check "plan pinned above latest answer" (contains (List.nth lines 1) "Fix UI" &&
+      contains frame "history 99" && contains frame "100 commands" && contains frame "draft");
+    check "one command target regardless of history length"
+      (List.filter_map (fun h -> match h.action with Click_card i -> Some i | _ -> None) m.hitboxes = [99]);
+    let moved = input m (parse_bytes "\x1b[<35;8;2M\x1b[<32;18;4M") in
+    check "motion cannot change selection or painting" (moved=m && snd (render moved)=frame);
+    let m,scrolled = render (handle_event m Key_page_up) in
+    check "plan independent of transcript" (not m.auto_scroll &&
+      List.nth (String.split_on_char '\n' scrolled) 1=List.nth lines 1);
+    let browser,output = render (handle_event m (click_on m (Click_card 99))) in
+    check "history starts on latest result" (browser.panel=Some Commands &&
+      contains output "line 0" && not (contains output "history 99"));
+    let filtered,screen = render (input browser (parse_bytes "/Source-42\r")) in
+    check "filter titles without changing the draft" (List.length (visible_cards filtered)=1 &&
+      contains screen "source-42" && filtered.composer="draft" && filtered.pending_prompt=None);
+    check "escape clears filter before closing" ((handle_event filtered Key_esc).panel=Some Commands);
+    let older,_ = render (handle_event browser Key_up) in
+    let page,more = render (handle_event older Key_page_down) in
+    check "output pages separately" (card_index page=98 && page.output_offset>0 &&
+      not (contains more "line 0") && page.scroll_offset=m.scroll_offset);
+    let tail,final = render (handle_event page (Key_char 'G')) in
+    check "end reaches last line" (contains final "line 89");
+    let wheel = Mouse {kind=Press;button=Wheel_up;row=rows-2;col=3} in
+    check "wheel scrolls focused output" ((handle_event tail wheel).output_offset < tail.output_offset);
+    let closed,back = render (input tail [Key_char 'y'; click_on tail Click_close]) in
+    check "inspection restores draft and viewport without effects"
+      (closed.composer="draft" && back=scrolled && closed.approval_decision=None &&
+       closed.pending_action=None && closed.pending_prompt=None);
+    let reopened,_ = render (handle_event closed (Key_ctrl 'o')) in
+    check "reopening restores selected output position"
+      (card_index reopened=98 && reopened.output_offset=tail.output_offset);
+    let todo,view = render (handle_event closed (click_on closed Click_plan)) in
+    check "full checklist opens" (todo.panel=Some Plan && contains view "Gather inputs");
+    let _,view = render (handle_event todo (Key_char 'G')) in
+    check "blocked tasks stay visible" (contains view "Publish");
+    let palette,picker = render (handle_event closed (Key_ctrl 'k')) in
+    check "bounded palette" (contains picker "/models" && not (contains picker "/discard"));
+    let selected,window = render (handle_event palette Key_up) in
+    check "palette moves and requires explicit confirmation"
+      (contains window "/discard" && selected.pending_action=None &&
+       (handle_event selected Key_enter).pending_action=Some Action_discard))
+    [34,10; 80,24; 160,48];
+  let empty = {base with panel=Some Commands} in
+  check "missing history" (contains (snd (render empty)) "No commands yet");
+  check "missing plan" (contains (snd (render {empty with panel=Some Plan})) "No assistant checklist");
+  let view kind result =
+    snd (render {empty with cards=[{(card 0) with kind; result}]}) in
+  check "unavailable is explicit" (contains (view `Edit Unavailable) "Output unavailable");
+  let file = view `Read (File ("literal **text**\n" ^ attack)) in
+  safe_frame file;
+  check "numbered literal reads" (contains file "1 | " && contains file "literal **text**" &&
+    contains file "2 | " && contains (view `Read (File "")) "(empty file)");
+  let patch = view `Edit (Patch ["- prior"; "+ after" ^ attack]) in
+  safe_frame patch;
+  check "signed applied changes" (contains patch "- prior" && contains patch "+ after");
+  let shell = view `Shell (Process {stdout="";stderr="literal **failure**" ^ attack;pty=false;truncated=true;exit_code=1;timed_out=false;cleanup=true;duration_ms=12}) in
+  safe_frame shell;
+  check "stream identity, empty output, literal bytes and truncation"
+    (contains shell "stdout  (empty)" && contains shell "stderr" && contains shell "Capture truncated" &&
+     contains shell "literal **failure**");
+  let app = {call_id="prompt";title="grant";preview_lines=["proposal"];always_scope=None;
+    denying_with_feedback=false;feedback_buf=""} in
+  let modal,screen = render {m with panel=Some Commands; approval=Some app} in
+  check "approval takes priority and isolates clicks"
+    (contains screen "Approval required" && not (contains screen "100 commands") &&
+     List.for_all (fun h -> match h.action with Click_approval _ -> true | _ -> false) modal.hitboxes &&
+     (input modal [Key_ctrl 'o'; Key_ctrl 't'; Key_char 'j']).approval_decision=None)
+
+let test_readers () =
+  let record n = {key=string_of_int n;stamp="2026-12-27T09:34:11Z";
+    label="Edit";subject="file-" ^ string_of_int n;
+    body=Fields ["Receipt","internal-id-" ^ string_of_int n; "Before",attack]} in
+  let log = List.init 24 record in
+  let journal = [Tab_timeline,log;Tab_changes,[record 33]] in
+  let command = {(card 1) with result=Patch ["- before";"+ after"];
+    kind=`Edit;summary="edit foo.ml (+1/-1 · receipt abc123)";detail="Basis  1234"} in
+  let m = {base with journal;cards=[card 0;command];composer="work in progress";theme_mode=No_color} in
+  let m,frame = render m in
+  check "journal opens from the visible shortcut" (contains frame "Ctrl+B Journal" &&
+    (handle_event m (click_on m Click_journal)).panel=Some Journal);
+  List.iter (fun cols ->
+    let m = {m with cols;rows=10;glyph_tier=Ascii} in
+    let check_frame title action model =
+      let drawn,frame = render model in
+      safe_frame frame;
+      check title (List.length (String.split_on_char '\n' frame)=10 &&
+        contains frame "Esc back" && List.exists (fun h -> h.action=action) drawn.hitboxes &&
+        List.for_all (fun h -> h.col_end<cols && h.row<=10) drawn.hitboxes);
+      drawn,frame in
+    let browser,preview = check_frame "command preview fits" Click_search (handle_event m (Key_ctrl 'o')) in
+    check "preview hides technical details" (contains preview "foo.ml" && contains preview "+ after"
+      && not (contains preview "abc123") && not (contains preview "Basis"));
+    let reader,full = check_frame "reader fits" Click_close (handle_event browser Key_enter) in
+    check "full capture opens on command" (reader.reader<>None && contains full "abc123");
+    let returned = handle_event reader Key_esc in
+    check "escape restores preview" (snd (render returned)=preview);
+    let search = handle_event browser (click_on browser Click_search) in
+    let filtered = input search (parse_bytes "source\r") in
+    let reading = handle_event filtered Key_enter in
+    let scrolled,frame = render (handle_event reading Key_down) in
+    check "in a reader arrows scroll the same command" (scrolled.reader_offset=1 &&
+      card_index scrolled=0 && not (contains frame "foo.ml"));
+    let back = handle_event scrolled Key_esc in
+    check "return to filtered list" (back.history_query="source" && back.reader=None);
+    let log_view,summary = check_frame "journal fits" (Click_tab Tab_workspace)
+      (handle_event m (Key_ctrl 'b')) in
+    check "journal shows no technical ids by default" (not (contains summary "internal-id"));
+    List.iter (fun tab ->
+      check "all sections are clickable" ((handle_event log_view (click_on log_view (Click_tab tab))).active_tab=tab))
+      journal_tabs;
+    let selected = input log_view [Key_down; Key_right; Key_left] in
+    check "journal keeps a cursor per section" (journal_index selected=1);
+    let detail,frame = check_frame "journal reader fits" Click_close
+      (handle_event selected Key_enter) in
+    check "opened record includes receipt" (detail.reader<>None && contains frame "internal-id-1");
+    let added = {detail with journal=[Tab_timeline,record 42::log]} in
+    let prior = handle_event added Key_esc in
+    check "journal follows the same record on insert" (journal_index prior=2);
+    let prior,_ = render prior in
+    let clicked = handle_event prior (click_on prior (Click_record "0")) in
+    check "click opens a specific record" (Option.map (fun item -> item.key) clicked.reader=Some "0");
+    let missing = input log_view [Key_shift_tab;Key_left] in
+    let _,empty = render missing in
+    check "empty section has a next step" (contains empty "/verify" &&
+      (handle_event missing Key_enter).pending_action=None);
+    let chat = input clicked [Key_esc;Key_esc] in
+    check "browsing is passive" (chat.panel=None && chat.composer=m.composer &&
+      chat.approval_decision=None && chat.pending_prompt=None && chat.pending_action=None))
+    [34;40;46;47;52;54;62;80;160]
+
+let test_native_plan () =
+  let tasks : Tasks.task list = [
+    {id=1;title="Done";status=Completed};{id=3;title="Dropped";status=Skipped};
+    {id=2;title="Finish details";status=Active}] in
+  let plan = {Tasks.empty with tasks;next_id=4;revision=2} in
+  List.iter (fun (cols,rows) ->
+    let m,stream = render {base with cols;rows;plan;theme_mode=No_color;glyph_tier=Ascii;
+        cards=[{(card 1) with task_id=Some 1};{(card 2) with task_id=Some 2}]} in
+    check "skip does not inflate progress" (contains stream "1/3");
+    let focused,frame = render (handle_event m (Key_ctrl 't')) in
+    check "plan fits viewport and follows active id" (focused.task_index=2 &&
+      List.length (String.split_on_char '\n' frame)=rows && contains frame "Finish details");
+    let inspection = handle_event focused Key_enter in
+    check "task inspection filters by id" (List.map (fun c -> c.id) (visible_cards inspection)=["2"]);
+    let back = handle_event inspection Key_esc in
+    check "back returns to the selected task" (back.panel=Some Plan && back.task_index=2);
+    let busy = input {back with streaming_reply=Some ""} (parse_bytes "rAsdxKa") in
+    check "in-flight plan is read only" (busy.pending_action=None && busy.task_input=None))
+    [34,10;40,12;80,24]
+
+let test_checklists () =
+  let examples = "~~~md\n- [ ] example\n~~~\n````\n```\n- [x] example\n````\n    - [ ] sample" in
+  let m = {base with messages=[Chat_user plan; Chat_assistant examples];
+    streaming_reply=Some "- [x] partial"} in
+  check "ignore user, code and uncommitted stream" (current_plan m=[]);
+  let m = {base with messages=chat @ [Chat_assistant "- [x] First\n* [X] Second"]} in
+  check "latest snapshot replaces the preceding plan" (List.length (current_plan m)=2 &&
+    contains (snd (render m)) "All tasks done" && m.evidence=None);
+  check "collapse plan without losing answer"
+    (Checklist.compact (plan ^ "\n\nConclusion") = "Plan · 1/4 · Fix UI\nConclusion");
+  check "ordinary prose is unchanged" (Checklist.compact examples=examples);
+  let reset = {base with checklist_after=1;messages=[Chat_user "Go";Chat_assistant plan]} in
+  check "reset retires the prior checklist" (current_plan reset=[]);
+  check "later checklist can still appear" (List.length (current_plan
+    {reset with messages=reset.messages @ [Chat_user "Again";Chat_assistant "- [ ] Later"]})=1)
+
 let () =
+  test_inspection ();
+  test_readers ();
+  test_checklists ();
+  test_native_plan ();
   test_fragments ();
   test_paste ();
   test_rendering ();

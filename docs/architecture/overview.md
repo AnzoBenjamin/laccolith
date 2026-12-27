@@ -59,16 +59,18 @@ executable**.
   enforcement, capability leases, mutation transactions, typed process and
   publication journals, network admission, and the Eio command interpreter.
 - `laccolith-store` (OCaml): SQLite schema migrations, append-only event
-  journal, content-addressed artifact store (CAS), projections, retention, and
-  recovery running on a **dedicated single-writer Eio domain** so blocking C
-  SQLite I/O never stalls the main fiber scheduler.
+  journal, separate session/effect, repository-index, codemap/retrieval, and
+  governed-memory namespaces, content-addressed artifact store (CAS),
+  projections, retention, and recovery running on a **dedicated single-writer
+  Eio domain** so blocking C SQLite I/O never stalls the main fiber scheduler.
 - `laccolith-provider` (OCaml): route registry, per-dialect encoders and
   Angstrom SSE decoders, OAuth/credential references, prompt-cache accounting,
   token counting, retries, and capability catalogs over `laccolith-sys`
   (`libcurl`).
-- `laccolith-index` (OCaml): repository metadata, `.gitignore`-aware discovery,
-  structural parsing (`tree-sitter` via `laccolith-sys`), graph queries,
-  generations, and producer receipts.
+- `laccolith-index` (OCaml): repository snapshots, `.gitignore`-aware
+  discovery, file metadata, structural parsing (`tree-sitter` via
+  `laccolith-sys`), symbol/import/call/dependency facts, immutable generations,
+  producer receipts, codemap projections, retrieval, and freshness reporting.
 - `laccolith-verify` (OCaml): candidate staging, toolchain adapters,
   baseline/candidate comparisons, bounded investigations, and witness replay.
   Consumes the pure evidence reducer from `laccolith-core`.
@@ -84,7 +86,61 @@ Private, versioned helper processes (such as `bwrap`, `sandbox-exec`, or
 documented provider CLI bridges) may be launched and supervised by
 `laccolith-host`. They are host-owned helpers, not separate user-facing products.
 
-## Run hierarchy and pure state-machine boundary
+## Repository intelligence, codemaps, and memory boundary
+
+The target repository intelligence flow is:
+
+```text
+workspace + revision
+  -> immutable index generation
+  -> file metadata and structural facts
+  -> symbols, imports, calls, and dependency relations
+  -> codemap projection
+  -> freshness-aware ranked retrieval
+  -> bounded source-linked agent context
+```
+
+`laccolith-index` owns the pure index model, generation builder, producer
+contracts, graph resolution, codemap projection, and retrieval queries.
+`laccolith-store` persists the index records and retrieval cache through its
+single writer, while `laccolith-host` owns workspace identity, trust, file
+reads, watcher lifecycle, and mutation invalidation. `laccolith-sys` provides
+only the OS and parser bridge; it does not own domain, policy, graph, or
+freshness logic.
+
+An index generation is identified by the workspace identity, repository
+revision when available, ignore-policy digest, producer identities, and input
+content digests. It records a parent generation and one of `fresh`, `partial`,
+`stale`, or `invalid`. A generation can be queried for investigation when it is
+stale or partial, but every result exposes that status and the unresolved
+closure. A watcher overflow, branch switch, ignore-rule change, rename, delete,
+or producer failure invalidates the affected facts until a rescan establishes a
+new generation. Incremental output is accepted only after comparison with a
+fresh full build.
+
+A codemap is a derived projection over index facts. It contains repository
+roots, packages/modules, entry points, configuration, build/test structure,
+documentation, scripts, generated files, and dependency neighborhoods. Each
+item carries source paths/ranges, content digests, producer identity, and the
+generation dependencies that invalidate it. Retrieval results use the same
+source links and return bounded ranking, coverage, freshness, unresolved
+closure, and truncation metadata.
+
+The context compiler receives the real index generation and dirty paths in its
+volatile suffix. It may add a small codemap summary and task-specific retrieved
+facts under the provider token budget while preserving the immutable prompt
+prefix. Retrieval is contextual evidence: it never creates a read capability,
+edit lease, process approval, verification receipt, or mutation authority. The
+host performs a current read and basis check before an effect or verification
+claim relies on a file.
+
+Repository intelligence and governed memory remain separate. The index answers
+what the current repository contains. Memory stores source-linked project or
+user learning with scope, dependency hashes, privacy labels, expiry, correction,
+supersession, contradiction, and forgetting. Memory may reference index
+facts and generations, but stale, injected, contradicted, expired, or forgotten
+records cannot satisfy current verification obligations.
+
 
 Runs follow an explicit hierarchy:
 

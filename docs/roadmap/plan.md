@@ -16,7 +16,7 @@ Phase 4 is unassigned. Milestone 2 begins at Phase 5.
 |---|---|---|
 | **Milestone 1 (Phases 0–3)** | `laccolith-sys` (Zig) spikes, pure core state machine + evidence reducer + edit/shell validators, dedicated SQLite domain, OpenAI Responses & Anthropic Messages, core tools, guarded direct edits, prefix-stable context compiler, TUI & headless JSON | **Dogfoodable daily-driver CLI** on Linux & macOS (WSL2 on Windows) |
 | **Milestone 2 (Phases 5–6)** | Isolated worktrees, native project verification profiles, OS sandboxes, `laccolith init`/`doctor`, full BYOK provider matrix (Gemini, Bedrock, Vertex, Azure, Chat, OpenRouter, local, CLI bridges), multi-file transactions | **Verification differentiator & complete BYOK** |
-| **Milestone 3 (Phases 7–9)** | `laccolith-index` generations & `tree-sitter`, all 7 built-in roles, authenticated subagents, governed semantic memory | **Repository scale & multi-role intelligence** |
+| **Milestone 3 (Phases 7–9)** | Durable `laccolith-index` generations, structural and dependency graphs, codemaps, freshness-aware retrieval/context integration, all 7 built-in roles, authenticated subagents, governed semantic memory | **Repository scale & multi-role intelligence** |
 | **Milestone 4 (Phases 10–12)** | Formal & polyglot verification DAGs (Lean, TLA+, Alloy, Z3, Coq/Rocq, Souffle), hooks/skills/MCP/browser/supervised plugins/WASM, native Windows Tier-1 spike, security & reproducible release qualification | **Complete platform & release qualification** |
 
 See [production-workplan.md](production-workplan.md) for detailed deliverables,

@@ -9,6 +9,8 @@ type event =
   | Key_tab
   | Key_shift_tab
   | Key_esc
+  | Key_page_up
+  | Key_page_down
   | Key_up
   | Key_down
   | Key_left
@@ -52,6 +54,8 @@ let sgr_mouse params final =
 
 let csi_event params final =
   match params, final with
+  | "5", '~' -> Some Key_page_up
+  | "6", '~' -> Some Key_page_down
   | "", 'A' -> Some Key_up
   | "", 'B' -> Some Key_down
   | "", 'C' -> Some Key_right
@@ -59,7 +63,11 @@ let csi_event params final =
   | "", 'Z' -> Some Key_shift_tab
   | "13;2", 'u' -> Some Key_shift_enter
   | "27", 'u' -> Some Key_esc
+  | "98;5", 'u' -> Some (Key_ctrl 'b')
   | "99;5", 'u' -> Some (Key_ctrl 'c')
+  | "107;5", 'u' -> Some (Key_ctrl 'k')
+  | "111;5", 'u' -> Some (Key_ctrl 'o')
+  | "116;5", 'u' -> Some (Key_ctrl 't')
   | _, ('M' | 'm') when String.starts_with ~prefix:"<" params ->
       sgr_mouse (String.sub params 1 (String.length params - 1)) final
   | _ -> None

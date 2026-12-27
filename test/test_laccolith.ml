@@ -824,23 +824,24 @@ let test_tui () =
   check "fresh TUI has no synthetic results or costs"
     (m0.evidence = None && m0.cards = [] && m0.cache_hit_pct = None && m0.cost_usd = None);
   let m0 = { m0 with cards = [
-    { id = "c1"; kind = `Read; summary = "read file"; detail = "test";
-      file_uri = None; expanded = false } ] } in
-  check "tui wide terminal auto-opens inspector drawer" m0.drawer_open;
+    { id = "c1"; task_id=None; kind = `Read; summary = "read file"; detail = "test";
+      file_uri = None; failed=false; result=Text "file body" } ] } in
+  check "wide terminal reserves space for conversation" (m0.panel=None);
   let m1, frame1 = Tui_model.render m0 in
   check "tui renders non-empty frame with hitboxes"
     (String.length frame1 > 100 && m1.hitboxes <> []);
   let card1_hb =
     List.find
-      (fun (hb : Tui_model.hitbox) -> hb.action = Click_card "c1")
+      (fun (hb : Tui_model.hitbox) -> hb.action = Click_card 0)
       m1.hitboxes
   in
   let m2 =
     Tui_model.handle_event m1
       (Mouse { kind = Press; button = Left; col = card1_hb.col_start; row = card1_hb.row })
   in
-  check "tui mouse click expands tool card c1"
-    (List.exists (fun (c : Tui_model.tool_card) -> c.id = "c1" && c.expanded) m2.cards);
+  check "tui mouse click opens command output"
+    (m2.panel=Some Commands && has_sub (snd (Tui_model.render m2)) "file body");
+  let m2 = Tui_model.handle_event m2 Key_esc in
 
   (* Fuzzy slash command palette *)
   let m3 = Tui_model.handle_event m2 (Key_ctrl 'k') in
@@ -1316,6 +1317,8 @@ let test_index_tools_and_tui_polish () =
   check "tool_dispatch edit_file ok with receipt"
     (e_out.ok && has_sub e_out.output_for_model "Receipt:");
 
+  check "only committed edits carry the approved diff"
+    (e_out.display=Applied_patch ["- second_needle = 2"; "+ second_needle = 42"]);
   let fixture rel = Filename.concat tmp_dir rel in
   Unix.link (fixture "src/core.ml") (fixture "alias");
   check "hardlinked file refuses read and replacement"
@@ -1333,6 +1336,12 @@ let test_index_tools_and_tui_polish () =
       (Workspace_tools.create_file ctx ~rel_path ~content:"x"))
       [".git/config";".env";"src/.env.local";".laccolith/journal.db"]);
   let write name data = Out_channel.with_open_bin (fixture name) (fun oc -> output_string oc data) in
+  let big_read = String.make 20000 'A' ^ "end-of-read" in
+  write "long.txt" big_read;
+  let long = Tool_dispatch.execute_read ctx ~name:"read_file" ~arguments_json:{|{"path":"long.txt"}|} in
+  check "local observation retains the read beyond the provider budget"
+    (long.display=Read_contents big_read && has_sub long.output_for_model "[truncated" &&
+      not (has_sub long.output_for_model "end-of-read"));
   write "src/.gitignore" "private.txt";
   write "src/private.txt" "hidden_example";
   check "nested ignore rules apply to search"
@@ -1341,7 +1350,9 @@ let test_index_tools_and_tui_polish () =
   let proposal = Result.get_ok (Tool_dispatch.prepare ctx ~name:"delete_file"
     ~arguments_json:{|{"path":"discard"}|}) in
   write "discard" "after";
-  check "delete binds approved bytes" (not (proposal.apply ()).ok && Sys.file_exists (fixture "discard"));
+  let refused = proposal.apply () in
+  check "delete binds approved bytes and never presents a stale diff as applied"
+    (not refused.ok && refused.display=Model_result && Sys.file_exists (fixture "discard"));
   write "discard" "before";
   check "consumed approval cannot be repeated" (not (proposal.apply ()).ok && Sys.file_exists (fixture "discard"));
 
@@ -1387,11 +1398,11 @@ let test_index_tools_and_tui_polish () =
         [
           {
             id = "c-osc";
-            kind = `Read;
+            task_id=None; kind = `Read;
             summary = "read src/core.ml";
             detail = "  ok";
             file_uri = Some "file:///tmp/core.ml";
-            expanded = false;
+            failed=false; result=Unavailable;
           };
         ];
     }
@@ -1659,15 +1670,18 @@ let test_milestone1_closeout () =
       (Tui_model.create ~cols:100 ~rows:24 ~workspace_label:"laccolith"
          ~model_label:"claude-sonnet-5-6")
       with
-      drawer_open = true;
+      panel = Some Journal;
       active_tab = Tab_changes;
-      changes_lines = [ "edit-1 · lib/types.ml (aaa→bbb)" ];
+      journal = [Tab_changes,[{key="edit-1";stamp="";label="File";subject="lib/types.ml";
+          body=Fields ["Receipt","edit-1"]}]];
     }
   in
   let _, frame_drawer = Tui_model.render m0 in
-  check "tui drawer renders Changes tab receipt lines"
-    (has_sub frame_drawer "edit-1 · lib/types.ml");
+  check "journal shows the path before the receipt"
+    (has_sub frame_drawer "lib/types.ml" && not (has_sub frame_drawer "edit-1") &&
+     has_sub (snd (Tui_model.render (Tui_model.handle_event m0 Key_enter))) "edit-1");
 
+  let m0 = Tui_model.handle_event m0 Key_esc in
   let m_bang =
     Tui_model.handle_event { m0 with composer = "!git status" } Key_enter
   in

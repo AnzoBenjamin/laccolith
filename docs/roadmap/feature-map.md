@@ -53,7 +53,9 @@ paths from outstanding qualification work through Phase 6.
 - Prefix-stable context compiler (immutable session prefix, append-only
   transcript, volatile suffix) with hierarchical `AGENTS.md` / `CLAUDE.md`
   discovery, pre-dispatch token counting, semantic compaction preserving
-  provider invariants, and prompt-cache/cost accounting.
+  provider invariants, prompt-cache/cost accounting, and generation-backed
+  repository retrieval that injects source-linked facts under the context
+  budget.
 - Durable session records, explicit pinned notes, governed semantic memory,
   source links, dependency validity, correction, supersession, expiry, and
   forgetting.
@@ -78,12 +80,31 @@ paths from outstanding qualification work through Phase 6.
 
 ## Repository intelligence
 
-- Ignored path discovery, metadata and path index, text search, documentation
-  and script search, structural outlines, import resolution, symbol relations,
-  call and dependency graphs, and language server producers.
-- Content addressed index generations, watcher invalidation, query caching,
-  unresolved closure, producer identity, coverage, and freshness.
-- Retrieval results that guide context without granting mutation authority.
+- Ignored path discovery, file metadata and language classification, text,
+  documentation and script search, structural outlines, import resolution,
+  symbol definitions and references, call and dependency graphs, and language
+  server producers.
+- Immutable content-addressed index generations keyed by workspace identity,
+  repository revision, ignore-policy digest, producer identity and input
+  digests. Generations report `fresh`, `partial`, `stale`, or `invalid` status,
+  coverage, unresolved closure, and producer failures.
+- Incremental updates for edits, creates, deletes, renames, branch changes and
+  ignore-rule changes, with watcher invalidation, overflow recovery, and a
+  full-scan comparison path.
+- A durable index namespace with file metadata, symbols, relations, producer
+  receipts, codemap projections, and generation-scoped retrieval cache entries.
+  Exact source bodies use a separate private retention policy from redacted
+  observation artifacts.
+- Codemaps are derived projections over indexed facts. They expose repository
+  roots, packages/modules, entry points, configuration, build/test structure,
+  documentation, scripts, generated files and dependency neighborhoods, with
+  source references and generation dependencies for each item.
+- Retrieval queries return bounded ranked results with source paths/ranges,
+  content digests, generation identity, producer identity, coverage,
+  unresolved closure, freshness, and truncation status. Results guide context
+  and investigation without granting mutation or verification authority.
+- Explicit index and codemap inspection, refresh and query controls expose
+  freshness, coverage, unresolved dependencies and unavailable producers.
 
 ## Verification and toolchains
 
@@ -145,8 +166,13 @@ paths from outstanding qualification work through Phase 6.
 - SQLite journal on a dedicated single-writer Eio domain (WAL mode) with schema
   migrations, projections, snapshots, retention, orphan cleanup, idempotency,
   and recovery receipts.
+- Separate durable namespaces for sessions/effects, repository index facts,
+  codemap projections, retrieval caches, and governed memory. Index and memory
+  writes use the same host-owned writer but keep their domain models separate.
 - Content-addressed bounded artifacts (CAS) with private selectors, large tool
-  output spilling, and redacted persistence.
+  output spilling, and redacted persistence. Repository source artifacts are
+  governed by an explicit private retention and disclosure policy; redacted
+  observation CAS is not used as the source identity for index generations.
 - Exact private recovery data kept separate from redacted transcripts,
   checkpoint-aware retention, integrity checks and deletion controls.
 - Exclusive session resumption, crash reconciliation, rejection of unsupported

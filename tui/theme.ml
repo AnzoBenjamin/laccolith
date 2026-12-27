@@ -16,7 +16,6 @@ type palette = {
   uncertain : string;
   border : string;
   border_focus : string;
-  hover_bg : string;
   diff_add : string;
   diff_del : string;
 }
@@ -34,7 +33,6 @@ let obsidian =
     uncertain = "\x1b[38;2;192;132;252m";
     border = "\x1b[38;2;71;85;105m";
     border_focus = "\x1b[38;2;56;189;248m";
-    hover_bg = "\x1b[48;2;30;41;59m";
     diff_add = "\x1b[38;2;52;211;153m";
     diff_del = "\x1b[38;2;251;113;133m";
   }
@@ -52,7 +50,6 @@ let chalk =
     uncertain = "\x1b[38;2;147;51;234m";
     border = "\x1b[38;2;203;213;225m";
     border_focus = "\x1b[38;2;2;132;199m";
-    hover_bg = "\x1b[48;2;241;245;249m";
     diff_add = "\x1b[38;2;5;150;105m";
     diff_del = "\x1b[38;2;225;29;72m";
   }
@@ -70,7 +67,6 @@ let native =
     uncertain = "\x1b[35m";
     border = "\x1b[90m";
     border_focus = "\x1b[36m";
-    hover_bg = "\x1b[7m";
     diff_add = "\x1b[32m";
     diff_del = "\x1b[31m";
   }
@@ -88,7 +84,6 @@ let no_color =
     uncertain = "";
     border = "";
     border_focus = "";
-    hover_bg = "";
     diff_add = "";
     diff_del = "";
   }

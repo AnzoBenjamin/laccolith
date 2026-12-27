@@ -4,6 +4,7 @@ type mode = Pipe | Pty
 let mode_name = function Pipe -> "pipe" | Pty -> "pty"
 
 type read =
+  | Update_plan of {revision:string; tasks:string}
   | Read_file of Rel_path.t
   | List_dir of Rel_path.t option
   | Glob of string option
@@ -82,6 +83,12 @@ let write = declare State_machine.Write_workspace (fun op -> Write op)
 let process = declare State_machine.Process_exec (fun op -> Run_command op)
 
 let entries = [
+  read "update_plan" "Update session progress. Send the current revision and all tasks in order. Preserve IDs and titles. Append with id=new. Start before completing. Never grants permission."
+    (let+ revision = text "revision"
+     and+ tasks = structured "tasks" (Object_array [
+       {key="id";kind=String;required=true}; {key="title";kind=String;required=true};
+       {key="status";kind=Enum (List.map snd Plan.statuses);required=true}]) Result.ok in
+     Update_plan {revision; tasks});
   read "read_file" "Read a workspace file via openat/O_NOFOLLOW"
     (let+ path = path "path" in Read_file path);
   read "list_dir" "List entries in a workspace directory"

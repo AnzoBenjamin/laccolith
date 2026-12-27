@@ -46,14 +46,15 @@ receipt into a successful claim by changing the wording of its response.
 
 ## Interaction model
 
-The TUI uses a **single-column conversation stream** with inline collapsible
-tool, diff, and evidence cards, a live bottom HUD (context fill, prompt-cache
-hit ratio, active mutation mode, session cost), and an **on-demand Inspector
-Drawer** (`Timeline` | `Changes` | `Evidence` | `Workspace`, toggled via
-`Ctrl+B` / `Ctrl+1..4` or docked automatically on wide terminals). Full-screen
-overlays handle side-by-side diff review, evidence inspection, and `/replay`
-scrubbing. Full visual, glyph, theme, mouse, and keyboard specifications live
-in [tui-design.md](architecture/tui-design.md).
+The TUI uses a single conversation column with a pinned plan, one command
+history row and a compact usage display. Open the full plan with `Ctrl+T`,
+inspect captured results with `Ctrl+O` or browse the journal with `Ctrl+B`.
+Each task links to its recorded changes, commands and verification receipts.
+Review mode lets the user shape a plan before execution. A plan can change
+as work proceeds, with stable task IDs across moves, forks and resume.
+Inline approvals and independent verification receipts keep proposed work,
+observations and verified outcomes distinct. See
+[tui-design.md](architecture/tui-design.md).
 
 It starts with a policy-selected read allowance and asks for approval via a
 non-jarring inline approval bar (`[y] Allow once`, `[a] Always` for eligible
@@ -63,10 +64,9 @@ Publication and discard are always reviewed separately.
 
 Daily-driver interaction features include:
 
-- **Mouse + keyboard parity:** Full SGR mouse navigation (hover highlights,
-  click-to-expand cards, clickable approval buttons, hover-aware scrolling,
-  resizable drawer divider, OSC 8 file links, OSC 52 clipboard copy) paired
-  with complete keyboard shortcuts and a fuzzy `/` (`Ctrl+K`) command palette.
+- **Mouse and keyboard navigation** pairs clicks and wheel scrolling with
+  explicit shortcuts. Pointer motion leaves the view unchanged. The
+  `Ctrl+K` palette presents a moving window of matching actions.
 - **Craft-grade polish:** Synchronized-output (`CSI ? 2026`) 60fps diff
   rendering, 3-tier custom glyph packs (Nerd Font / Unicode Precision / ASCII),
   `tree-sitter` syntax highlighting + word-level inline diffs, and OSC 11

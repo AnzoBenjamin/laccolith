@@ -6,14 +6,48 @@ type inspector_tab =
   | Tab_evidence
   | Tab_workspace
 
+module Tasks = Laccolith_core.Plan
+
+type panel = Commands | Plan | Journal
+
+type observation =
+  | File of string
+  | Text of string
+  | Checks of string list * string
+  | Patch of string list
+  | Process of { stdout : string; stderr : string; pty : bool; truncated : bool;
+                 exit_code:int; timed_out:bool; cleanup:bool; duration_ms:int }
+  | Unavailable
+
 type tool_card = {
   id : string;
-  kind : [ `Read | `Search | `Edit | `Shell ];
+  task_id : int option;
+  kind : [ `Read | `Search | `Edit | `Shell | `Check ];
   summary : string;
   detail : string;
   file_uri : string option;
-  expanded : bool;
+  result : observation;
+  failed : bool;
 }
+
+(* Journal rows have a short, human-readable face. Keep exact values and
+   captured output separate until the reader explicitly opens a row. *)
+type record_body = Capture of tool_card | Fields of (string * string) list
+type journal_item = {
+  key : string;
+  stamp : string;
+  label : string;
+  subject : string;
+  body : record_body;
+}
+
+type hit_direction = Previous | Next
+
+let journal_tabs = [Tab_timeline;Tab_changes;Tab_evidence;Tab_workspace]
+let next_tab active direction =
+  let tabs = if direction=Next then journal_tabs else List.rev journal_tabs in
+  let index = Option.get (List.find_index ((=) active) tabs) in
+  List.nth tabs ((index+1) mod List.length tabs)
 
 type approval_prompt = {
   call_id : string;
@@ -25,14 +59,24 @@ type approval_prompt = {
 }
 
 type evidence_badge = {
-  status : [ `Verified | `Validated | `Incomplete | `Stale | `Uncertain ];
+  status : [ `Verified | `Validated | `Incomplete | `Stale | `Uncertain
+             | `Blocked | `Unavailable | `Cancelled | `Contradicted ];
   label : string;
   receipt_detail : string;
   expanded : bool;
 }
 
 type hitbox_action =
-  | Click_card of string
+  | Click_card of int
+  | Click_journal
+  | Click_plan
+  | Click_task of int
+  | Click_close
+  | Click_open
+  | Click_search
+  | Click_pick of hit_direction
+  | Click_record of string
+  | Click_command of string
   | Click_tab of inspector_tab
   | Click_approval of [ `Allow | `Always | `Diff | `Deny ]
   | Click_evidence
@@ -55,6 +99,8 @@ type chat_message =
   | Chat_assistant of string
 
 type pending_action =
+  | Action_plan of int * Tasks.change
+  | Action_show of panel
   | Action_open_models
   | Action_trust
   | Action_untrust
@@ -93,12 +139,26 @@ type model = {
   workspace_trusted : bool;
   cache_hit_pct : int option;
   cost_usd : float option;
-  drawer_open : bool;
+  panel : panel option;
+  plan : Tasks.t;
+  plan_local : bool;
+  checklist_after : int;
+  task_index : int;
+  task_filter : int option;
+  history_query : string;
+  searching : bool;
+  task_input : string option;
+  plan_notice : string option;
+  selected_card : int option;
+  output_offset : int;
+  plan_offset : int;
+  reader : journal_item option;
+  reader_offset : int;
   active_tab : inspector_tab;
-  timeline_lines : string list;
-  changes_lines : string list;
-  workspace_lines : string list;
+  journal : (inspector_tab * journal_item list) list;
+  journal_selection : (inspector_tab * string) list;
   palette_open : bool;
+  palette_selected : int option;
   palette_query : string;
   models_picker_open : bool;
   available_models : string list;
@@ -117,7 +177,6 @@ type model = {
   approval : approval_prompt option;
   review_offset : int option;
   evidence : evidence_badge option;
-  hover_row : int option;
   scroll_offset : int;
   auto_scroll : bool;
   status_flash : string option;
@@ -129,6 +188,8 @@ let selected_limit m = List.assoc_opt m.model_label m.model_limits
 
 let commands = [
   "/models", (Action_open_models, "Browse and switch provider models");
+  "/history", (Action_show Commands, "Browse commands and output   Ctrl+O");
+  "/journal", (Action_show Journal, "Activity, changes and checks   Ctrl+B");
   "/trust", (Action_trust, "Review and grant trust for this workspace");
   "/untrust", (Action_untrust, "Revoke workspace trust and disable workspace tools");
   "/verify", (Action_verify, "Run the project verification profile");
@@ -138,6 +199,7 @@ let commands = [
   "/revoke", (Action_revoke, "Clear all Always approvals for this live session");
   "/worktree", (Action_worktree, "Enter an isolated Git worktree");
   "/publish", (Action_publish, "Review and publish isolated changes to the base repository");
+  "/plan", (Action_show Plan, "Review tasks and inspect related commands");
   "/discard", (Action_discard, "Review and discard the isolated worktree");
 ]
 
@@ -157,12 +219,16 @@ let create ~cols ~rows ~workspace_label ~model_label =
     workspace_trusted = false;
     cache_hit_pct = None;
     cost_usd = None;
-    drawer_open = cols >= 140;
+    panel = None;
+    plan = Tasks.empty; plan_local=false; checklist_after=0; task_index=0; task_filter=None; history_query=""; searching=false; task_input=None; plan_notice=None;
+    selected_card = None;
+    output_offset = 0;
+    plan_offset = 0;
+    reader=None; reader_offset=0;
     active_tab = Tab_timeline;
-    timeline_lines = [];
-    changes_lines = [];
-    workspace_lines = [];
+    journal=[]; journal_selection=[];
     palette_open = false;
+    palette_selected = None;
     palette_query = "";
     models_picker_open = false;
     available_models = [];
@@ -180,7 +246,6 @@ let create ~cols ~rows ~workspace_label ~model_label =
     approval = None;
     review_offset = None;
     evidence = None;
-    hover_row = None;
     scroll_offset = 0;
     auto_scroll = true;
     status_flash = None;
@@ -214,3 +279,47 @@ let filter_models query models =
   let q = String.trim query in
   if q = "" then models
   else List.filter (fun id -> contains_ci ~needle:q ~hay:id) models
+
+let current_plan m =
+  let rec latest = function
+    | [] -> []
+    | Chat_user _ :: rest -> latest rest
+    | Chat_assistant text :: rest ->
+        match Checklist.parse text with [] -> latest rest | items -> items in
+  (* A user reset retires earlier fallback checklists too. Keep the messages
+     visible and allow future replies to start a fresh checklist. *)
+  let rec after n = function
+    | items when n=0 -> items
+    | [] -> []
+    | Chat_user _ :: rest when n=1 -> List.drop_while (function
+        | Chat_assistant _ -> true | Chat_user _ -> false) rest
+    | Chat_user _ :: rest -> after (n-1) rest
+    | Chat_assistant _ :: rest -> after n rest in
+  latest (List.rev (after m.checklist_after m.messages))
+
+let selected_task m = List.nth_opt m.plan.tasks (max 0 m.task_index)
+
+let visible_cards m =
+  if m.task_filter=None && m.history_query="" then m.cards
+  else List.filter (fun c ->
+    (m.task_filter=None || c.task_id=m.task_filter) &&
+    (m.history_query="" || contains_ci ~needle:m.history_query ~hay:c.summary)) m.cards
+
+let card_index m =
+  let last = max 0 (List.length (visible_cards m) - 1) in
+  min last (max 0 (Option.value ~default:last m.selected_card))
+
+let journal_items m = Option.value ~default:[] (List.assoc_opt m.active_tab m.journal)
+
+let journal_index m =
+  let key = List.assoc_opt m.active_tab m.journal_selection in
+  List.find_index (fun item -> Some item.key=key) (journal_items m) |> Option.value ~default:0
+
+let add_card m card =
+  let m = if m.panel = Some Commands then m
+    else {m with selected_card=None; output_offset=0} in
+  {m with cards=m.cards @ [card]}
+
+let reset_history m cards =
+  {m with cards; panel=None; task_index=0; task_filter=None; history_query=""; searching=false; task_input=None; plan_notice=None; selected_card=None; output_offset=0; plan_offset=0;
+    reader=None; reader_offset=0; journal_selection=[]; hitboxes=[]; auto_scroll=true}

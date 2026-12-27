@@ -32,6 +32,7 @@ type comparison_verdict =
   | Preserved_pass
   | Regressed
   | Both_failing
+  | Cancelled
   | Inconclusive of string
 
 type comparison_result = {
@@ -48,6 +49,8 @@ val workspace_tree_digest : root:string -> Content_digest.t
 val run_profile :
   ?sandbox_backend:Sandbox.backend ->
   ?require_sandbox:bool ->
+  ?should_cancel:(unit -> bool) ->
+  ?on_progress:(string -> unit) ->
   cwd:string ->
   postimage_digest:Content_digest.t ->
   profile:profile ->
@@ -61,6 +64,8 @@ val compare_baseline_candidate :
   ?implementation_paths:string list ->
   ?sandbox_backend:Sandbox.backend ->
   ?require_sandbox:bool ->
+  ?should_cancel:(unit -> bool) ->
+  ?on_progress:(string -> unit) ->
   baseline_cwd:string ->
   candidate_cwd:string ->
   profile:profile ->

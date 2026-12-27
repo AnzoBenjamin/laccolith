@@ -42,19 +42,15 @@ let run_headless ~timeouts ?(review=false) ?reexecution_scope ?resume ~prompt ~j
         | None -> (match Disclosure_policy.mentions ctx prompt with
           | Ok (content,_) -> content | Error reason -> refuse_disclosure ~json reason) in
       let view = Session_view.create () in
-      let previous = match Session_view.load view ctx with
-        | Ok p -> Session_history.items ~scope p.history
+      let projection = match Session_view.load view ctx with
+        | Ok p -> p
         | Error msg -> raise (Configuration_error msg) in
-      let transcript = previous @ [ Context_compiler.User_msg expanded_prompt ] in
-      let initial_compiled =
-        Context_compiler.compile_with_budget ~token_budget ~prefix ~transcript
-          ~suffix:
-            {
-              dirty_paths = [];
-              index_freshness = "baseline";
-              evidence_note = None;
-            }
-      in
+      let transcript = Session_history.items ~scope projection.history @
+          [Context_compiler.User_msg expanded_prompt] in
+      let rules = Approval_rules.create () in
+      let allowed = Option.is_some (Approval_rules.bind rules ctx route) in
+      let initial_compiled = Engine.compile ~allowed ~tool_calling ~generation:ctx.generation
+          ~planning:projection.planning ~scope ~token_budget ~prefix ~transcript in
       if json then (
         Printf.printf
           {|{"schema_version":1,"event":"turn_started","session_id":"%s","route":"%s","model":"%s","prefix_digest":"%s","estimated_tokens":%d,"context_window_tokens":%s,"max_input_tokens":%s,"max_output_tokens":%s,"input_budget_tokens":%s,"tool_calling":%s,"metadata_status":"%s","commands":%d}|}
@@ -111,7 +107,6 @@ let run_headless ~timeouts ?(review=false) ?reexecution_scope ?resume ~prompt ~j
                 else prerr_endline (plain msg)
             | _ -> ()
           in
-          let rules = Approval_rules.create () in
           let reused digest origin =
             if json then print_endline (Yojson.Basic.to_string (`Assoc [
               "schema_version", `Int 1; "event", `String "approval_reused";

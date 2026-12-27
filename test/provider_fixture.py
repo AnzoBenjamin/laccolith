@@ -26,8 +26,9 @@ RESPONSES = "openai_responses"
 ANTHROPIC = "anthropic_messages"
 GEMINI = "google_gemini"
 DONE = "data: [DONE]\n\n"
-READS = {"read_file", "list_dir", "glob", "grep", "outline"}
+READS = {"update_plan", "read_file", "list_dir", "glob", "grep", "outline"}
 TOOLS = {
+    "update_plan": dict(revision="0", tasks=[dict(id="new", title="Read", status="in_progress")]),
     "read_file": dict(path="source.txt"), "list_dir": dict(path="."),
     "glob": dict(pattern="*.txt"), "grep": dict(query="fixture-value"),
     "outline": dict(path="source.txt"),
@@ -59,6 +60,14 @@ def check_tools(dialect, tools):
             assert schema["additionalProperties"] is False
         assert schema.get("required", []) == [k for k in TOOLS[name] if (name, k) not in OPTIONAL]
         properties = {k: {"type": "string"} for k in TOOLS[name] if k != "edits"}
+        if name == "update_plan":
+            item = {"type": "object", "properties": {
+                key: {"type": "string"} for key in ("id", "title", "status")},
+                "required": ["id", "title", "status"]}
+            item["properties"]["status"]["enum"] = ["pending", "in_progress", "completed", "blocked", "skipped"]
+            if dialect != GEMINI:
+                item["additionalProperties"] = False
+            properties["tasks"] = {"type": "array", "items": item}
         if name == "edit_files_transaction":
             item = {"type": "object", "properties": {
                 key: {"type": "string"} for key in ("path", "old_text", "new_text")},

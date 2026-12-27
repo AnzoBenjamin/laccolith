@@ -28,6 +28,61 @@ let fixture f =
   Unix.mkdir root 0o700;
   f root
 
+let plan_context () =
+  let scope = "a" in
+  let row (kind,payload) : Store.journal_entry = {seq=0;session_id=sid;kind;payload;created_at=""} in
+  let extend p rows = ok (Planning.extend p (List.map row rows)) in
+  let start = extend Planning.empty ["user_prompt","request"] in
+  let args = {|{"revision":"0","tasks":[{"id":"new","title":"Scoped work","status":"in_progress"}]}|} in
+  let plan,event = ok (Planning.propose start ~scope args) in
+  let transcript = [Laccolith_agents.Context_compiler.User_msg "next"] in
+  let shared p scope = Planning.context p ~scope transcript <> transcript in
+  check "incremental and replayed revisions agree" (extend start [event]=plan);
+  check "plan titles follow disclosure scope" (shared plan scope && not (shared plan "other"));
+  check "other model cannot amend private plan" (Result.is_error (Planning.propose plan ~scope:"other"
+    {|{"revision":"1","tasks":[{"id":"1","title":"Scoped work","status":"completed"}]}|}));
+  check "replay rejects stale or unknown plan events"
+    (Result.is_error (Planning.extend plan [row event]) &&
+     Result.is_error (Planning.extend plan [row ("plan_change.v2","")]));
+  check "plan tool cannot change review mode" (Result.is_error (Planning.propose start ~scope
+    {|{"revision":"0","review":false,"tasks":[{"id":"new","title":"Work","status":"pending"}]}|}));
+  let cancel = Recovery.event_row (Turn_stopped Cancelled) in
+  let later = extend plan ["user_prompt","other";cancel;"rewind",""] in
+  check "unrelated cancellation retains an earlier plan" (shared later scope);
+  List.iter (fun barrier ->
+    let private_plan = extend plan [barrier] in
+    check "withheld plan remains locally inspectable"
+      (private_plan.plan=plan.plan && not (shared private_plan scope));
+    let fresh,_ = ok (Planning.change private_plan ~scope ~revision:1 Clear) in
+    check "reset retires old task IDs" (fresh.plan.next_id=2 && Planning.visible fresh scope))
+    [cancel; "rewind",""; "context_reset.v1",""]
+
+let inspections root = session root @@ fun ctx ->
+  let store = ctx.store in
+  let append id content =
+    Store.append_inspection store ~session_id:sid ~events:["fixture",id] ~id ~metadata:id
+      ~content ~limits:{max_entries=3;max_bytes=6} in
+  let lookup id text = Store.inspection_contents store ~id ~digest:(digest text) in
+  let permanent = Store.put_cas store ~content:"one" in
+  append "a" "one"; append "b" "one"; append "c" "two";
+  check "storage counted once per digest" (lookup "a" "one"=Some "one");
+  check "digest substitution refused" (lookup "a" "two"=None);
+  let rows () = Store.read_journal store ~session_id:sid in
+  let before = rows () in
+  check "duplicate pin rejected" (try append "a" "dup"; false with Failure _ -> true);
+  check "settlement and observation rolled back together" (rows ()=before);
+  append "d" "two";
+  check "count eviction does not resurrect shared pins" (lookup "a" "one"=None && lookup "b" "one"<>None);
+  append "e" "more";
+  check "byte eviction drops both old pins" (lookup "d" "two"=None && lookup "e" "more"=Some "more");
+  append "f" "oversize";
+  check "oversize body unavailable without flushing history"
+    (lookup "f" "oversize"=None && lookup "e" "more"<>None);
+  Store.prune_inspections store {max_entries=0;max_bytes=0};
+  check "disabled retention preserves settlement and audit metadata"
+    (lookup "e" "more"=None && List.length (rows ())=List.length before+6);
+  check "inspection eviction preserves evidence" (Store.get_cas store ~digest:permanent=Some "one")
+
 let approvals root = session root @@ fun ctx ->
   let module Rules = Approval_rules in
   let route = Laccolith_provider.Request_builder.route_of_user_config
@@ -174,6 +229,8 @@ let () = Eio_main.run @@ fun env ->
   | [|_;"--interrupt";root;boundary|] -> interrupt_process root boundary
   | _ ->
   List.iter (fun b -> fixture (process b)) ["before"; "admitted"; "result"];
+  plan_context ();
+  fixture inspections;
   fixture approvals;
   List.iter (fun b -> fixture (interrupted b))
     [Granted; Dispatched; Admitted; Installed; Receipted; Settled; Conflict];

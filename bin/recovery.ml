@@ -54,10 +54,11 @@ let pending entries =
   List.sort_uniq String.compare (Ids.elements ids @ processes @ Publication.pending entries @
                                  Workspace_tools.pending_transactions entries)
 
-let exchange (tc : Providers.assembled_tool_call) result =
+let exchange ?observation (tc : Providers.assembled_tool_call) result =
   "tool_exchange", Yojson.Basic.to_string (`Assoc [
     "call_id", `String tc.call_id; "tool", `String tc.name;
-    "args", `String tc.arguments_json; "result", `String result])
+    "args", `String tc.arguments_json; "result", `String result;
+    "observation", Option.fold ~none:`Null ~some:(fun id -> `String id) observation])
 
 (* The write-intent protocol has a second, mandatory durable admission in
    Direct_mutation before any filesystem effect. Do not infer this about

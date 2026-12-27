@@ -20,7 +20,12 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
       let owner = ref base in
       let rules = Approval_rules.create () in
       let ctx_ref = ref base.ctx in
+      let verification_job = ref None in
       let cleanup () =
+        (match !verification_job with
+         | None -> ()
+         | Some job -> Verify_cli.cancel_job job; ignore (Domain.join job.domain);
+             verification_job := None);
         ignore (Laccolith_sys.Term.leave_raw ());
         Fun.protect ~finally:(fun () -> Session_owner.close base)
           (fun () -> if !owner != base then Session_owner.close !owner)
@@ -67,62 +72,58 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
             | Some rel ->
                 Some ("file://" ^ Filename.concat !ctx_ref.workspace_root rel)
           in
-          let refresh_drawer (m : Tui_model.model) =
-            let tail_entries = Laccolith_store.recent_journal !ctx_ref.store
-                ~session_id:!ctx_ref.session_id ~limit:6
-            in
-            let timeline_lines =
-              List.map
-                (fun (e : Laccolith_store.journal_entry) ->
-                  let p =
-                    let s =
-                      String.map (function '\n' | '\r' -> ' ' | c -> c)
-                        e.payload
-                    in
-                    if String.length s > 56 then String.sub s 0 56 ^ "…" else s
-                  in
-                  Printf.sprintf "#%02d %-14s %s" e.seq e.kind p)
-                tail_entries
-            in
-            let receipts =
-              Laccolith_store.recent_edit_receipts !ctx_ref.store
-                ~session_id:!ctx_ref.session_id ~limit:6
-            in
-            let changes_lines =
-              receipts
-              |> List.map (fun (r : Laccolith_store.edit_receipt) ->
-                     Printf.sprintf "%s · %s (%s→%s)" r.id r.rel_path
-                       (String.sub
-                          (Laccolith_core.Types.Content_digest.to_hex
-                             r.preimage_digest)
-                          0 8)
-                       (String.sub
-                          (Laccolith_core.Types.Content_digest.to_hex
-                             r.postimage_digest)
-                          0 8))
-            in
-            let _, instr_files = build_session_prefix ~workspace_root:!ctx_ref.workspace_root in
-            let workspace_lines =
-              [
-                Printf.sprintf "root=%s · session=%s" !ctx_ref.workspace_root
-                  !ctx_ref.session_id;
-                Printf.sprintf "project_config=%s · instructions=%s"
-                  (project_status ~workspace_root:!ctx_ref.workspace_root)
-                  (if instr_files = [] then "none"
-                   else String.concat "," instr_files);
-                Printf.sprintf "route=%s (%s) · generation=%d" base_route.name
-                  (Request_builder.credential_kind base_route) !ctx_ref.generation;
-              ]
-            in
-            {
-              m with
-              session_label = !ctx_ref.session_id;
-              timeline_lines;
-              changes_lines;
-              workspace_lines;
-              workspace_trusted = Workspace_state.trusted ~workspace_root:!ctx_ref.workspace_root;
-            }
-          in
+          let refresh_plan_scope (m:Tui_model.model) =
+            if m.streaming_reply<>None then m
+            else match Session_view.load view !ctx_ref with
+              | Error _ -> {m with plan_local=true}
+              | Ok p ->
+                  let plan_local = m.plan.tasks<>[] &&
+                    let route = Request_builder.with_model base_route m.model_label in
+                    let scope = Disclosure_policy.scope ~workspace_root:!ctx_ref.workspace_root route in
+                    not (Planning.visible p.planning scope) in
+                  {m with plan_local;checklist_after=p.planning.cleared_turn} in
+          (* Do not project messages and edit receipts during ordinary chat. *)
+          let refresh_journal (m:Tui_model.model) =
+            if m.panel<>Some Journal then m else
+            let ctx = !ctx_ref in
+            let _, files = build_session_prefix ~workspace_root:ctx.workspace_root in
+            let workspace = [
+              "Folder",ctx.workspace_root;
+              "Access",(if m.workspace_trusted then "Trusted" else "Workspace tools disabled");
+              "Provider",base_route.name;
+              "Credentials",Request_builder.credential_kind base_route;
+              "Config",project_status ~workspace_root:ctx.workspace_root;
+              "Instructions",(if files=[] then "None loaded" else String.concat ", " files);
+              "Generation",string_of_int ctx.generation;
+              "Session",ctx.session_id
+            ] in
+            {m with journal=Journal_view.sections ctx ~workspace m.cards} in
+          let refresh_drawer (m:Tui_model.model) =
+            {m with session_label= !ctx_ref.session_id;
+              workspace_trusted=Workspace_state.trusted ~workspace_root:!ctx_ref.workspace_root}
+            |> refresh_plan_scope |> refresh_journal in
+          let handle_input (m:Tui_model.model) key =
+            match !verification_job, key with
+            | Some job, (Input_parser.Key_esc | Input_parser.Key_ctrl 'c') ->
+                Verify_cli.cancel_job job;
+                {m with status_flash=Some "Cancelling verification..."}
+            | Some job, key ->
+                let next = Tui_model.handle_event m key in
+                let next = {next with pending_action=None; pending_prompt=None;
+                  status_flash=Some ("Verify: " ^ Verify_cli.job_progress job
+                    ^ " · Esc or Ctrl+C cancels")} in
+                (match m.panel,next.panel with
+                 | Some Journal,Some Journal -> next
+                 | _,Some Journal -> refresh_journal next
+                 | Some Journal,_ -> {next with journal=[]}
+                 | _ -> next)
+            | None, key ->
+                let next = Tui_model.handle_event m key in
+                match m.panel,next.panel with
+                | Some Journal,Some Journal -> next
+                | _,Some Journal -> refresh_journal next
+                | Some Journal,_ -> {next with journal=[]}
+                | _ -> next in
           let m0 =
             {
               (Tui_model.create ~cols:caps.term_cols ~rows:caps.term_rows
@@ -133,7 +134,10 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
               available_models = List.map (fun (m : Request_builder.model_metadata) -> m.id) !model_catalog;
               model_limits = model_limits !model_catalog;
               model_details = model_details !model_catalog;
-              cards = [];
+              cards = Command_history.restore !ctx_ref; plan=initial.planning.plan;
+              theme_mode = (if Sys.getenv_opt "NO_COLOR" <> None || Sys.getenv_opt "TERM" = Some "dumb"
+                then No_color else Obsidian);
+              glyph_tier = (if Sys.getenv_opt "TERM" = Some "dumb" then Ascii else Unicode);
               evidence = None;
               status_flash =
                 (match resume_session_id with
@@ -164,12 +168,17 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
           let next_events timeout_ms = match !queued with
             | [] -> read_events timeout_ms
             | keys -> queued := []; keys in
-          let should_cancel () =
-            let rec scan = function
-              | (Input_parser.Key_esc | Key_ctrl 'c') :: rest -> queued := rest; true
-              | _ :: rest -> scan rest
-              | [] -> false in
-            scan (next_events 0) in
+          let resize (m:Tui_model.model) =
+            let caps = Laccolith_sys.capabilities () in
+            if caps.term_cols=m.cols && caps.term_rows=m.rows then m
+            else {m with cols=caps.term_cols; rows=caps.term_rows; hitboxes=[]} in
+          let rec wait_input next m =
+            let events = next 50 in
+            let sized = resize m in
+            if sized == m && !verification_job=None && List.for_all (function
+              | Input_parser.Mouse {kind=(Move | Release);_} -> true | _ -> false) events
+            then wait_input next m
+            else sized,events in
           let wait_for_approval (m : Tui_model.model) =
             let rec modal_loop cur =
               let rendered, frame = Tui_model.render cur in
@@ -180,8 +189,13 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                 match rendered.approval_decision with
                 | Some dec -> ({ rendered with approval_decision = None }, dec)
                 | None ->
-                    let evs = read_events 50 in
-                    modal_loop (List.fold_left Tui_model.handle_event rendered evs)
+                    let sized,evs = wait_input read_events rendered in
+                    let rec decide m = function
+                      | [] -> m
+                      | key :: rest ->
+                          let m = Tui_model.handle_event m key in
+                          if m.approval_decision<>None then m else decide m rest in
+                    modal_loop (decide sized evs)
             in
             modal_loop m
           in
@@ -196,6 +210,7 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
             let metadata = Request_builder.find_model_metadata !model_catalog route.model in
             let scope = Disclosure_policy.scope ~workspace_root:!ctx_ref.workspace_root route in
             let prefix, _ = build_session_prefix ~workspace_root:!ctx_ref.workspace_root in
+            let prefix = {prefix with system_prompt=prefix.system_prompt ^ Checklist.instruction} in
             if route.model = "auto" then
               {m with pending_prompt=None; streaming_reply=None;
                status_flash=Some "No concrete model selected; open /models and choose one"}
@@ -211,28 +226,36 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
             else (match Disclosure_policy.mentions !ctx_ref prompt with
               | Error reason -> {m with pending_prompt=None; streaming_reply=None; status_flash=Some reason}
               | Ok (expanded_prompt, attached_files) ->
-                let m =
-                  if attached_files = [] then m
-                  else
-                    let card : Tui_model.tool_card =
-                      {
-                        id = next_card_id ();
-                        kind = `Read;
-                        summary =
-                          "attached " ^ String.concat ", " attached_files;
-                        detail = "  expanded @file mention via openat/O_NOFOLLOW";
-                        file_uri = file_uri_of_rel (List.nth_opt attached_files 0);
-                        expanded = false;
-                      }
-                    in
-                    { m with cards = m.cards @ [ card ] }
-                in
+                let m = List.fold_left (fun m (path,content) ->
+                  Tui_model.add_card m (Command_history.local !ctx_ref m.plan {id=next_card_id (); task_id=None; kind=`Read; summary="attached " ^ path;
+                    detail="Attached with the prompt"; file_uri=file_uri_of_rel (Some path);
+                    failed=false; result=File content})) m attached_files in
                 let live = ref m and text = Buffer.create 256 in
                 let draw () =
-                  let updated, frame = Tui_model.render !live in
+                  let updated, frame = Tui_model.render (resize !live) in
                   live := updated;
                   ignore (Laccolith_sys.Term.write_sync frame)
                 in
+                (* Only inspection and scroll keys reach the reducer while
+                   waiting. Never queue inspector input for a later grant. *)
+                let should_cancel () =
+                  let before = !live in
+                  let rec scan = function
+                    | [] -> false
+                    | (Input_parser.Key_ctrl 'c') :: rest ->
+                        live := Tui_model.switch !live None; queued := rest; true
+                    | Key_esc :: rest when !live.panel=None -> queued := rest; true
+                    | (Key_ctrl ('o'|'t'|'b') | Mouse _ | Key_page_up | Key_page_down as key) :: rest ->
+                        live := handle_input !live key; scan rest
+                    | key :: rest ->
+                        if !live.panel<>None && key<>Key_ctrl 'q' then
+                          live := handle_input !live key;
+                        scan rest in
+                  let cancel = scan (next_events 0) in
+                  live := resize !live;
+                  if not cancel && before != !live then draw ();
+                  cancel in
+                if attached_files<>[] then draw ();
                 let interruption = ref "Outcome uncertain" in
                 let stream (ev : Providers.normalized_event) =
                   match ev with
@@ -240,7 +263,7 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                       Buffer.add_string text d;
                       live := { !live with streaming_reply=Some (Disclosure_policy.text (Buffer.contents text));
                         status_flash=Some "Streaming (Esc to cancel)" };
-                      draw ()
+                      if !live.panel=None then draw ()
                   | Usage u ->
                       let input = match route.dialect, u.input_tokens with
                         | Anthropic_messages, Some n ->
@@ -260,11 +283,13 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                 in
                 let reply s =
                   Buffer.clear text;
-                  if s <> "" then live := { !live with streaming_reply=None;
-                    messages = !live.messages @ [Tui_model.Chat_assistant s] }
+                  let messages = if s="" then !live.messages
+                    else !live.messages @ [Tui_model.Chat_assistant s] in
+                  live := { !live with streaming_reply=Some ""; messages;
+                    status_flash=Some "Working" };
+                  if s<>"" then draw ()
                 in
-                let reused_rule = ref false in
-                let reused _digest _origin = reused_rule := true in
+                let reused _digest _origin = () in
                 let approve _digest title preview_lines always_scope =
                   let updated, decision = wait_for_approval
                       { !live with approval=Some { call_id=next_card_id ();title;preview_lines;always_scope;
@@ -276,19 +301,20 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                   | Decision_cancel -> Engine.Cancel
                   | Decision_deny reason -> Engine.Deny reason
                 in
-                let tool name (out : Tool_dispatch.dispatch_outcome) =
-                  let write = Tool_dispatch.classify_risk name = Write_workspace in
-                  let summary = if !reused_rule then "[Always] " ^ out.summary else out.summary in
-                  reused_rule := false;
-                  let card : Tui_model.tool_card = {
-                    id=next_card_id (); kind=out.card_kind; summary;
-                    detail=out.detail; file_uri=file_uri_of_rel out.target_rel_path; expanded=false } in
-                  live := refresh_drawer { !live with cards= !live.cards @ [card];
-                    evidence=(if write || name="run_command" then None else !live.evidence);
-                    status_flash=Some out.summary };
-                  draw ()
-                in
-                let result = Engine.run ~timeouts ~metadata ~view ~ctx:!ctx_ref ~route ~scope ~prefix ~rules
+                let target = ref None in
+                let tool _name (out:Tool_dispatch.dispatch_outcome) =
+                  target := file_uri_of_rel out.target_rel_path in
+                let on_plan plan =
+                  live := refresh_journal { !live with plan; status_flash=Some "Plan updated" };
+                  draw () in
+                let on_card (card:Tui_model.tool_card) =
+                  let card = {card with file_uri= !target} in
+                  target := None;
+                  live := refresh_drawer { (Tui_model.add_card !live card) with
+                    evidence=(if card.kind=`Edit || card.kind=`Shell then None else !live.evidence);
+                    status_flash=Some "Waiting for model (Esc to cancel)" };
+                  draw () in
+                let result = Engine.run ~on_card ~on_plan ~timeouts ~metadata ~view ~ctx:!ctx_ref ~route ~scope ~prefix ~rules
                   ~prompt:expanded_prompt {should_cancel;stream;reply;approve;reused;tool} in
                 refresh_drawer { !live with streaming_reply=None;pending_prompt=None;
                   status_flash=Some (match result with
@@ -302,14 +328,19 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
             ctx_ref := next.ctx;
             if prior != base then Session_owner.close prior;
             let entries = Laccolith_store.read_journal next.ctx.store ~session_id:next.ctx.session_id in
+            let history = Session_history.extend [] entries in
+            let planning = match Planning.extend Planning.empty entries with
+              | Ok p -> p | Error msg -> raise (Configuration_error msg) in
+            let m = Tui_model.reset_history {m with plan=planning.plan} (Command_history.restore !ctx_ref) in
             refresh_drawer {m with mutation_mode=mode; pending_action=None; evidence=None;
               workspace_label=Filename.basename next.ctx.workspace_root;
-              messages=Session_history.messages entries; cards=[]; used_tokens=None;
+              messages=Session_history.chat history; used_tokens=None;
               cache_hit_pct=None; status_flash=Some status}
           in
           let checkout : Terminal_worktree.t = {base;active_worktree;switch_session;wait_for_approval} in
           let handle_pending_action (m : Tui_model.model) action =
-            let paused = match Session_view.load view !ctx_ref with
+            let projection = Session_view.load view !ctx_ref in
+            let paused = match projection with
               | Error _ -> true
               | Ok p -> not (Session_view.stable p) in
             let m = Tui_model.before_action m action in
@@ -349,9 +380,42 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                        with Workspace_state.Unsafe_state _ -> "Trust refused: workspace or policy changed")
                   | _ -> "Workspace trust unchanged" in
                 refresh_drawer {reviewed with approval=None; review_offset=None; status_flash=Some status}
+            | Tui_model.Action_show panel ->
+                Tui_model.switch {m with pending_action=None; status_flash=None} (Some panel)
+                |> refresh_journal
             | _ when paused || base_pending () ->
                 {m with pending_action=None;
                 status_flash=Some "Session not settled; inspect before making changes"}
+            | Tui_model.Action_plan (revision,change) ->
+                let prior = (Result.get_ok projection).planning in
+                let route = Request_builder.with_model base_route m.model_label in
+                let scope = Disclosure_policy.scope ~workspace_root:!ctx_ref.workspace_root route in
+                let panel = Tui_model.switch {m with pending_action=None; status_flash=None} (Some Plan) in
+                (match Planning.change prior ~revision ~scope change with
+                 | Error msg -> {panel with plan_notice=Some msg}
+                 | Ok (next,(kind,payload)) ->
+                     Laccolith_store.append_event !ctx_ref.store ~session_id:!ctx_ref.session_id ~kind ~payload;
+                     let task_index = match change with
+                       | Add _ -> List.length next.plan.tasks-1
+                       | Move (_,by) -> m.task_index+by
+                       | Clear -> 0 | _ -> m.task_index in
+                     let notice = match change with
+                       | Review -> Approval_rules.clear rules; Some "Review active · return to chat to plan"
+                       | Accept -> Some "Review ended · tool approvals still apply"
+                       | _ -> None in
+                     refresh_drawer {panel with plan=next.plan; task_index; plan_notice=notice})
+            | Tui_model.Action_verify ->
+                let candidate_root = Option.map (fun lease -> lease.Laccolith_verify.Worktree.path)
+                  !active_worktree in
+                let job = Verify_cli.start_job
+                  ~workspace_root:!ctx_ref.workspace_root
+                  ~base_workspace_root ~candidate_root in
+                verification_job := Some job;
+                {m with pending_action=None; evidence=None;
+                  status_flash=Some "Verify: starting · Esc or Ctrl+C cancels"}
+            | (Action_shell_escape _ | Action_undo | Action_publish | Action_discard | Action_worktree)
+               when m.plan.review ->
+                {m with pending_action=None;status_flash=Some "Execution paused · Ctrl+T to review plan"}
             | Tui_model.Action_open_models -> (
                 match Request_builder.fetch_model_catalog base_route with
                 | Ok catalog ->
@@ -398,18 +462,17 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                         let card : Tui_model.tool_card =
                           {
                             id = next_card_id ();
-                            kind = `Edit;
+                            task_id=None; kind = `Edit;
                             summary =
                               Printf.sprintf "undo %s (restored %s)" rel hex;
-                            detail = "  Private recovery image restored";
+                            detail = "Private recovery image restored";
                             file_uri = file_uri_of_rel (Some rel);
-                            expanded = false;
+                            failed=false; result=Text ("Restored revision " ^ hex);
                           }
                         in
                         {
-                          m with
+                          (Tui_model.add_card m (Command_history.local !ctx_ref m.plan card)) with
                           pending_action = None;
-                          cards = m.cards @ [ card ];
                           status_flash = Some ("Restored " ^ rel);
                         }
                         |> refresh_drawer
@@ -425,14 +488,13 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                 Laccolith_store.append_event !ctx_ref.store
                   ~session_id:!ctx_ref.session_id ~kind:"rewind"
                   ~payload:"rewind_last_turn";
-                let msgs = match Session_view.load view !ctx_ref with
-                  | Ok p -> Session_history.chat p.history
+                let history = match Session_view.load view !ctx_ref with
+                  | Ok p -> p.history
                   | Error msg -> raise (Configuration_error msg) in
                 {
-                  m with
+                  (Tui_model.reset_history m (Command_history.restore !ctx_ref)) with
                   pending_action = None;
-                  messages = msgs;
-                  cards = [];
+                  messages = Session_history.chat history;
                   status_flash = Some "Rewound conversation only; file changes retained";
                 }
                 |> refresh_drawer
@@ -454,47 +516,36 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                 Approval_rules.clear rules;
                 let arguments_json = Yojson.Basic.to_string (`Assoc ["command", `String cmd]) in
                 let out = match Tool_dispatch.prepare ~timeouts !ctx_ref ~name:"run_command" ~arguments_json with
-                  | Error message -> {Tool_dispatch.ok=false; summary=message; detail=message;
+                  | Error message -> {Tool_dispatch.ok=false; display=Model_result;
+                      summary=message; detail="Command unavailable";
                       output_for_model=message; card_kind=`Shell; target_rel_path=None}
                   | Ok proposal -> proposal.apply () in
-                let card : Tui_model.tool_card =
-                  {
-                    id = next_card_id ();
-                    kind = `Shell;
-                    summary = "! " ^ out.summary;
-                    detail =
-                      "  "
-                      ^ String.map (function '\n' | '\r' -> ' ' | c -> c)
-                          (if String.length out.output_for_model > 120 then
-                             String.sub out.output_for_model 0 120 ^ "…"
-                           else out.output_for_model);
-                    file_uri = None;
-                    expanded = true;
-                  }
-                in
-                {
-                  m with
-                  pending_action = None;
-                  cards = m.cards @ [ card ];
-                  auto_scroll = true;
-                  status_flash = Some out.summary;
-                }
-                |> refresh_drawer
+                let card = Command_history.of_outcome ~task_id:None ~id:(next_card_id ()) ~prefix:""
+                    ~file_uri:None out in
+                let card = Command_history.local !ctx_ref m.plan card in
+                refresh_drawer { (Tui_model.add_card m card) with pending_action=None;
+                  status_flash=Some (if card.failed then "Command failed" else "Command finished") }
             | Tui_model.Action_worktree -> Terminal_worktree.enter checkout m
             | Tui_model.Action_publish -> Terminal_worktree.publish checkout m
             | Tui_model.Action_discard -> Terminal_worktree.discard checkout m
-            | Tui_model.Action_verify -> Verify_cli.in_session ~ctx:!ctx_ref ~base_workspace_root
-                ~lease:!active_worktree ~refresh_drawer m
+          in
+          let poll_verification (m:Tui_model.model) =
+            match !verification_job with
+            | None -> m
+            | Some job ->
+                match Verify_cli.take_job_result job with
+                | None ->
+                    {m with status_flash=Some ("Verify: " ^ Verify_cli.job_progress job
+                      ^ " · Esc or Ctrl+C cancels")}
+                | Some result ->
+                    verification_job := None;
+                    let candidate_root = Option.map (fun lease -> lease.Laccolith_verify.Worktree.path)
+                      !active_worktree in
+                    Verify_cli.finish_job ~ctx:!ctx_ref ~base_workspace_root
+                      ~candidate_root ~refresh_drawer m result
           in
           let rec loop m =
-            let live_caps = Laccolith_sys.capabilities () in
-            let m_sized =
-              if live_caps.term_cols <> m.Tui_model.cols
-                 || live_caps.term_rows <> m.Tui_model.rows
-              then
-                { m with cols = live_caps.term_cols; rows = live_caps.term_rows }
-              else m
-            in
+            let m_sized = poll_verification (resize m) in
             let m_rendered, frame = Tui_model.render m_sized in
             ignore (Laccolith_sys.Term.write_sync frame);
             if m_rendered.quit_requested then ()
@@ -505,16 +556,16 @@ let run_tui ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
                   match m_rendered.pending_prompt with
                   | Some prompt -> loop (run_agent_turn m_rendered prompt)
                   | None ->
-                      let evs = next_events 50 in
-                      if evs = [] then loop m_rendered
-                      else
-                        let rec handle (prev : Tui_model.model) = function
-                          | [] -> prev
-                          | event :: rest ->
-                              let next = Tui_model.handle_event prev event in
-                              if prev.model_label <> next.model_label then Approval_rules.clear rules;
-                              if next.pending_prompt <> None then (queued := rest; next)
-                              else handle next rest in
-                        loop (handle m_rendered evs))
+                      let sized, evs = wait_input next_events m_rendered in
+                      let rec handle (prev : Tui_model.model) = function
+                        | [] -> prev
+                        | event :: rest ->
+                            let next = handle_input prev event in
+                            let next = if prev.model_label = next.model_label then next else (
+                              Approval_rules.clear rules;
+                              refresh_plan_scope next) in
+                            if next.pending_prompt <> None || next.pending_action<>None then (queued := rest; next)
+                            else handle next rest in
+                      loop (handle sized evs))
           in
           loop m0)

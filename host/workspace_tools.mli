@@ -41,9 +41,13 @@ type edit_result = {
 }
 
 type cmd_result = {
+  duration_ms : int;
   exit_code : int;
   timed_out : bool;
   cleanup_observed : bool;
+  stdout : string;
+  stderr : string;
+  truncated : bool;
   inline_stdout : string;
   inline_stderr : string;
   spilled_cas : Content_digest.t option;

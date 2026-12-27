@@ -75,6 +75,14 @@ let init_schema db =
           byte_len INTEGER NOT NULL,
           created_at TEXT NOT NULL
         )|};
+      {|CREATE TABLE IF NOT EXISTS inspection_cas (
+          digest TEXT PRIMARY KEY, content TEXT NOT NULL, byte_len INTEGER NOT NULL
+        )|};
+      {|CREATE TABLE IF NOT EXISTS inspection_pins (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE, digest TEXT NOT NULL REFERENCES inspection_cas(digest)
+        )|};
+      {|CREATE INDEX IF NOT EXISTS inspection_by_digest ON inspection_pins(digest)|};
       {|CREATE TABLE IF NOT EXISTS edit_receipts (
           id TEXT PRIMARY KEY,
           session_id TEXT NOT NULL,
@@ -273,6 +281,14 @@ let recent_journal store ~session_id ~limit =
   journal_rows store "ORDER BY seq DESC LIMIT ?" [|session_id; string_of_int (max 0 limit)|]
   |> List.rev
 
+let recent_activity store ~session_id ~kinds ~limit =
+  match kinds with
+  | [] -> []
+  | _ ->
+      let placeholders = String.concat "," (List.map (fun _ -> "?") kinds) in
+      journal_rows store ("AND kind IN (" ^ placeholders ^ ") ORDER BY seq DESC LIMIT ?")
+        (Array.of_list (session_id :: kinds @ [string_of_int (max 0 limit)]))
+
 let fork_session store ~from_session_id ~new_session_id ~workspace_root
     ~max_seq =
   let entries = read_journal store ~session_id:from_session_id in
@@ -450,3 +466,56 @@ let settle_edits store ~session_id ~event edits =
   (* Recovery checks the journal first. A duplicate receipt here is a
      conflict, never a reason to record an unearned settlement. *)
   send_batch store (List.map receipt edits @ [journal_row session_id event])
+
+(* This is an evictable CAS namespace. Evidence artifacts and undo images
+   have independent lifetimes. Forks share a pin by immutable observation ID. *)
+type retention = { max_entries:int; max_bytes:int }
+
+let trim_inspections db limits =
+  let exec sql params = Sql.exec db ~sql ~params in
+  exec "DELETE FROM inspection_pins WHERE seq IN
+        (SELECT seq FROM inspection_pins ORDER BY seq DESC LIMIT -1 OFFSET ?)"
+    [|string_of_int (max 0 limits.max_entries)|];
+  exec {|DELETE FROM inspection_pins WHERE digest IN (
+           SELECT digest FROM (
+             SELECT c.digest, SUM(c.byte_len) OVER (ORDER BY MAX(p.seq) DESC) AS used
+             FROM inspection_cas c JOIN inspection_pins p ON p.digest=c.digest
+             GROUP BY c.digest
+           ) WHERE used > CAST(? AS INTEGER))|}
+    [|string_of_int (max 0 limits.max_bytes)|];
+  exec "DELETE FROM inspection_cas WHERE NOT EXISTS
+        (SELECT 1 FROM inspection_pins WHERE inspection_pins.digest=inspection_cas.digest)" [||]
+
+let prune_inspections store limits =
+  submit store (fun db -> transaction db (fun () -> trim_inspections db limits))
+
+let append_inspection store ~session_id ~events ~id ~metadata ~content ~limits =
+  let digest = Content_digest.(to_hex (of_string content)) in
+  let row = journal_row session_id ("observation.v1", metadata) in
+  submit store (fun db -> transaction db (fun () ->
+    execute db (List.map (journal_row session_id) events);
+    execute db [row];
+    if limits.max_entries>0 && String.length content<=limits.max_bytes then (
+      Sql.exec db ~sql:"INSERT OR IGNORE INTO inspection_cas(digest,content,byte_len) VALUES (?,?,?)"
+        ~params:[|digest; content; string_of_int (String.length content)|];
+      Sql.exec db ~sql:"INSERT INTO inspection_pins(id,digest) VALUES (?,?)" ~params:[|id;digest|]);
+    trim_inspections db limits))
+
+let inspection_contents store =
+  (* Index the small pins once. Fetch only bodies referenced by the caller's
+     journal, once per distinct digest, even when many reads were identical. *)
+  let pins = Hashtbl.create 64 and bodies = Hashtbl.create 32 in
+  send_query store ~sql:"SELECT id,digest FROM inspection_pins" ~params:[||]
+  |> List.iter (function [|id;digest|] -> Hashtbl.replace pins id digest | _ -> ());
+  fun ~id ~digest ->
+    if Hashtbl.find_opt pins id <> Some digest then None
+    else match Hashtbl.find_opt bodies digest with
+      | Some body -> body
+      | None ->
+          let body = match send_query store ~sql:{|SELECT content FROM inspection_cas
+              WHERE digest=? AND byte_len=length(CAST(content AS BLOB))|}
+              ~params:[|digest|] with
+            | [[|content|]] when Content_digest.(to_hex (of_string content))=digest -> Some content
+            | _ -> None in
+          Hashtbl.add bodies digest body;
+          body

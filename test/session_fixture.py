@@ -7,6 +7,7 @@ from pathlib import Path
 import pty
 import select
 import signal
+import sqlite3
 import subprocess
 import struct
 import sys
@@ -81,6 +82,25 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                          "function": {"name": "run_command", "arguments": json.dumps({
                              "command": "echo ran >> marker; sleep 1"})}}]}
                 reason = "tool_calls"
+            elif text in ("native-plan", "advance-plan", "stale-plan"):
+                first = text == "native-plan"
+                tasks = [{"id": "new" if first else "1", "title": "Inspect module",
+                          "status": "in_progress" if first else "completed"},
+                         {"id": "new" if first else "2", "title": "Implement change",
+                          "status": "pending" if first else "in_progress"}]
+                args = {"revision": "1" if text == "advance-plan" else "0", "tasks": tasks}
+                delta = {"tool_calls": [{"index": 0, "id": f"plan-{len(requests)}", "type": "function",
+                         "function": {"name": "update_plan", "arguments": json.dumps(args)}}]}
+                reason = "tool_calls"
+            elif last["role"] == "tool" and text.startswith('{"revision":'):
+                delta = {"content": "plan recorded"}
+                reason = "stop"
+            elif text == "plan-ui":
+                delta = {"content": "## Plan\n- [x] Inspect files\n- [-] Fix renderer\n- [ ] Run tests"}
+                reason = "stop"
+            elif text == "plan-done":
+                delta = {"content": "## Plan\n- [x] Inspect files\n- [x] Fix renderer\n- [x] Run tests"}
+                reason = "stop"
             elif text == "read-parity":
                 delta = {"tool_calls": [{"index": 0, "id": f"parity-{len(requests)}", "type": "function",
                     "function": {"name": "read_file", "arguments": '{"path":"foo"}'}}]}
@@ -435,6 +455,277 @@ assert os.read(0, 1) == bytes([3])
     rows("replay", parity_sid, "--json")
     assert len(requests) == replay_before
 
+    # Inspect the actual terminal byte stream. Start each observation at a
+    # fresh frame so echoed commands cannot masquerade as captured output.
+    def next_frame(ui):
+        ui.wait(b"\x1b[?2026h")
+        while b"\x1b[?2026l" not in ui.buf:
+            assert select.select([ui.master], [], [], 5)[0], ui.buf[-1000:]
+            ui.buf += os.read(ui.master, 65536)
+        frame, ui.buf = ui.buf.split(b"\x1b[?2026l", 1)
+        return frame
+
+    ui = Terminal(opts, "resume", parity_sid)
+    try:
+        while b"\x1b[?2026h" not in ui.buf:
+            assert select.select([ui.master], [], [], 5)[0]
+            ui.buf += os.read(ui.master, 65536)
+        assert b"\x1b[?1000h" in ui.buf and b"\x1b[?1006h" in ui.buf
+        assert b"\x1b[?1003h" not in ui.buf and b"\x1b[?1002h" not in ui.buf
+        initial = next_frame(ui)
+        assert b"1 command" in initial
+        ui.send(b"\x1b[<35;20;2M")
+        assert not select.select([ui.master], [], [], .18)[0], "idle pointer repainted the screen"
+        ui.send(b"\x0f")
+        recorded = next_frame(ui)
+        assert b"Recorded result" in recorded and b"old-tool-result" in recorded
+        ui.send(b"qplan-ui\r")
+        ui.wait(b"completed")
+        assert "## Plan" in requests[-1][0]["content"]
+        ui.send(b"draft")
+        draft = next_frame(ui)
+        assert b"Fix renderer" in draft.split(b"\r\n")[1] and b"1/3" in draft
+        ui.send(b"\x1b[<0;5;2M")
+        plan = next_frame(ui)
+        assert b"Assistant checklist" in plan and b"Run tests" in plan
+        ui.send(b"\x1b")
+        assert b"draft_" in next_frame(ui)
+        ui.send(b"\x7f"*5 + b"plan-done\r")
+        ui.wait(b"completed")
+        ui.send(b"\x14")
+        assert b"3/3" in next_frame(ui)
+        ui.send(b"q/rewind\r")
+        ui.wait(b"Rewound")
+        ui.send(b"\x14")
+        assert b"1/3" in next_frame(ui)
+        ui.send(b"qread-parity\r")
+        ui.wait(b"completed")
+        ui.send(b"\x0f")
+        read = next_frame(ui)
+        assert b"File contents" in read and b"1 | " in read and b"old-tool-result" in read
+        ui.send(b"qattach @report.txt\r")
+        ui.wait(b"completed")
+        ui.send(b"\x0f")
+        attachment = next_frame(ui)
+        assert b"trusted-only" in attachment and b"[REDACTED]" in attachment
+        assert b"PlantedMarker" not in attachment
+        ui.send(b"q!cat report.txt; echo issue >&2; exit 7\r")
+        ui.wait(b"Command failed")
+        ui.send(b"\x0f")
+        result = next_frame(ui)
+        assert all(s in result for s in [b"exit=7", b"stdout", b"stderr", b"issue", b"[REDACTED]"])
+        assert b"PlantedMarker" not in result
+        ui.send(b"q!head -c 12000 /dev/zero | tr '\\0' a; echo END_OF_CAPTURE\r")
+        ui.wait(b"Command finished")
+        ui.send(b"\x0fG")
+        assert b"END_OF_CAPTURE" in next_frame(ui)
+        (cwd / "file.txt").write_text("start")
+        ui.send(b"qupdate-file\r")
+        ui.wait(b"[y] Allow once")
+        ui.send(b"\x0f")
+        assert b"Approval required" in next_frame(ui)
+        ui.send(b"y")
+        ui.wait(b"completed")
+        ui.send(b"\x0f")
+        diff = next_frame(ui)
+        assert b"Applied diff" in diff and b"- start" in diff and b"+ next start" in diff
+        ui.send(b"qupdate-file\r")
+        ui.wait(b"[y] Allow once")
+        ui.send(b"nkeep current file\r")
+        ui.wait(b"completed")
+        ui.send(b"\x0f")
+        denied = next_frame(ui)
+        assert b"keep current file" in denied and b"Applied diff" not in denied
+        assert (cwd / "file.txt").read_text() == "next start"
+    finally:
+        ui.close()
+    progress("pinned plan, replay, local streams, spill, edit result and denial passed")
+
+    native_sid = rows("-p", "plan-seed", "--json")[0]["session_id"]
+    (cwd / "file.txt").write_text("start")
+    ui = Terminal(opts, "resume", native_sid)
+    try:
+        ui.wait(b"Resumed session")
+        for prompt in (b"native-plan", b"read-parity", b"stale-plan", b"advance-plan"):
+            ui.send(prompt + b"\r")
+            ui.wait(b"completed")
+            if prompt == b"stale-plan":
+                assert "Stale plan revision" in requests[-1][-1]["content"]
+        ui.send(b"\x14")
+        plan = next_frame(ui)
+        assert b"1/2 done" in plan and b"1 result" in plan and b"r2" in plan, plan
+        ui.send(b"r")
+        ui.wait(b"Review active")
+    finally:
+        ui.close()
+    ui = Terminal(opts, "resume", native_sid)
+    try:
+        ui.wait(b"Resumed session")
+        ui.send(b"!touch review-leak\r")
+        ui.wait(b"Execution paused")
+        ui.send(b"update-file\r")
+        ui.wait(b"completed")
+        assert "Plan review active" in requests[-1][-1]["content"]
+        assert not (cwd / "review-leak").exists() and (cwd / "file.txt").read_text() == "start"
+        ui.send(b"\x14A")
+        ui.wait(b"Review ended")
+        ui.send(b"qupdate-file\r")
+        ui.wait(b"[y] Allow once")
+        ui.send(b"y")
+        ui.wait(b"completed")
+        ui.send(b"!cat report.txt; echo task-err >&2\r")
+        ui.wait(b"Command finished")
+        ui.send(b"/verify\r")
+        ui.wait(b"Verify: ")
+        ui.send(b"\x14")
+        plan = next_frame(ui)
+        assert b"4 results" in plan and b"1 check" in plan, plan
+        ui.send(b"aReview documentation\r")
+        ui.wait(b"r5")
+        ui.send(b"K")
+        ui.wait(b"r6")
+        ui.send(b"x")
+        ui.wait(b"r7")
+    finally:
+        ui.close()
+    before = len(requests)
+    ui = Terminal(opts, "resume", native_sid)
+    try:
+        ui.wait(b"Resumed session")
+        ui.send(b"\x14")
+        plan = next_frame(ui)
+        assert plan.index(b"#1") < plan.index(b"#3") < plan.index(b"#2") and b"Skipped" in plan
+        ui.send(b"\r")
+        check = next_frame(ui)
+        assert b"Task #2" in check and b"Receipt " in check and b"replay consistent" in check, check
+        ui.send(b"\x1b[A")
+        proc = next_frame(ui)
+        assert b"stderr" in proc and b"task-err" in proc and b"[REDACTED]" in proc
+        assert b"PlantedMarker" not in proc
+        ui.send(b"\x1b[A")
+        assert b"Applied diff" in next_frame(ui)
+        ui.send(b"\x1b[A")
+        denial = next_frame(ui)
+        assert b"Plan review active" in denial and b"Applied diff" not in denial
+        ui.send(b"q\x1b[A\x1b[A\r")
+        read = next_frame(ui)
+        assert b"Task #1" in read and b"old-tool-result" in read, read
+        assert len(requests) == before
+    finally:
+        ui.close()
+    progress("native plan, review boundary, stable task links and verification replay passed")
+
+    # Technical data belongs in the opened record. Both the journal and
+    # command browser can be explored without executing any new operation.
+    ui = Terminal(opts, "resume", native_sid)
+    try:
+        ui.wait(b"Resumed session")
+        ui.send(b"draft\x02")
+        activity = next_frame(ui)
+        assert b"[Activity]" in activity and b"Plan" in activity and b"Enter open" in activity
+        assert all(s not in activity for s in (b"observation.v1", b"run_event.v1", b"plan_change.v1",
+                                               b'"digest"', b"PlantedMarker", b"receipt edit-"))
+        ui.send(b"\x1b[C")
+        changes = next_frame(ui)
+        assert b"[Changes]" in changes and b"file.txt" in changes and b"Receipt" not in changes
+        ui.send(b"\r")
+        detail = next_frame(ui)
+        assert b"Receipt" in detail and b"Before" in detail and b"After" in detail
+        ui.send(b"\x1b")
+        assert b"[Changes]" in next_frame(ui)
+        ui.send(b"\t")
+        checks = next_frame(ui)
+        assert b"[Checks]" in checks and b"Receipt " not in checks
+        ui.send(b"\r")
+        detail = next_frame(ui)
+        assert b"Receipt " in detail and b"replay consistent" in detail
+        ui.send(b"q\t")
+        workspace = next_frame(ui)
+        assert b"[Workspace]" in workspace and b"Folder" in workspace and b"Access" in workspace
+        assert native_sid.encode() not in workspace
+        ui.send(b"q")
+        assert b"draft_" in next_frame(ui)
+        ui.send(b"\x7f"*5 + b"/history\r")
+        ui.wait(b"/ Search")
+        ui.send(b"/edit file.txt\r")
+        preview = next_frame(ui)
+        assert b"Applied diff" in preview and b"Basis" not in preview and b"receipt edit-" not in preview
+        ui.send(b"\r")
+        detail = next_frame(ui)
+        assert b"Basis" in detail and b"Result" in detail and b"receipt " in detail
+        ui.send(b"q")
+        assert b"Find" in next_frame(ui)
+        ui.send(b"q/journal\r")
+        ui.wait(b"[Workspace]")
+        assert len(requests) == before
+    finally:
+        ui.close()
+    progress("journal sections, command preview, reader, search and return navigation passed")
+
+    [projection] = rows("inspect", native_sid)
+    assert projection["plan"]["revision"] == "7" and not projection["plan"]["review"]
+    assert [t["id"] for t in projection["plan"]["tasks"]] == ["1", "3", "2"]
+    audit = rows("replay", native_sid, "--json")
+    assert audit[-1]["plan"] == projection["plan"]
+    observations = [json.loads(e["payload"]) for e in audit if e.get("kind") == "observation.v1"]
+    assert [o["task"] for o in observations] == [1, 2, 2, 2, 2]
+    assert "PlantedMarker" not in json.dumps(audit)
+    [db] = Path(home, ".local", "state", "laccolith").glob("*/journal.db")
+    with sqlite3.connect(db) as conn:
+        assert all("PlantedMarker" not in row[0] for row in conn.execute("SELECT content FROM inspection_cas"))
+        conn.execute("UPDATE journal_events SET payload='bad' WHERE session_id=? AND kind='verification_bundle.v1'",
+                     (native_sid,))
+        conn.execute("UPDATE inspection_cas SET content=replace(content,'task-err','fake-err') WHERE digest=?",
+                     (observations[-2]["digest"],))
+    ui = Terminal(opts, "resume", native_sid)
+    try:
+        ui.wait(b"Resumed session")
+        ui.send(b"\x0f")
+        broken = next_frame(ui)
+        assert b"Incomplete check record" in broken and b"replay consistent" not in broken
+        ui.send(b"\x1b[A")
+        broken = next_frame(ui)
+        assert b"Output unavailable" in broken and b"fake-err" not in broken
+    finally:
+        ui.close()
+    no_history = dict(opts, env=dict(env, LACCOLITH_HISTORY_ENTRIES="0"))
+    ui = Terminal(no_history, "resume", native_sid)
+    try:
+        ui.wait(b"Resumed session")
+        ui.send(b"\x0f/read_file\r")
+        assert b"No matching commands" in next_frame(ui)
+        ui.send(b"\x1b")
+        next_frame(ui)
+        ui.send(b"/read foo\r")
+        missing = next_frame(ui)
+        assert b"Output unavailable" in missing and b"old-tool-result" not in missing, missing
+    finally:
+        ui.close()
+    assert len(requests) == before
+    progress("corrupt captures, incomplete verification, disabled history and filtered lookup passed")
+    ui = Terminal(opts, "resume", native_sid)
+    try:
+        ui.wait(b"Resumed session")
+        ui.send(b"/model other\r")
+        ui.wait(b"Switched model to other")
+        ui.send(b"\x14")
+        assert b"Local only" in next_frame(ui)
+        ui.send(b"qseparate-context\r")
+        ui.wait(b"completed")
+        assert "Inspect module" not in json.dumps(requests[-1])
+        ui.send(b"/plan clear\r")
+        ui.wait(b"No assistant checklist")
+        ui.send(b"q/plan add New task\r")
+        ui.wait(b"#4")
+        ui.send(b"q/plan review\r")
+        ui.wait(b"Review active")
+    finally:
+        ui.close()
+    [projection] = rows("inspect", native_sid)
+    assert projection["plan"]["review"] and projection["plan"]["tasks"] == [
+        {"id": "4", "title": "New task", "status": "pending"}]
+    progress("plan disclosure boundary, explicit reset and user-created tasks passed")
+
     # A provider-reported cache hit updates the TUI HUD and durable usage row.
     usage_sid = rows("-p", "usage-seed", "--json")[0]["session_id"]
     progress("usage session seeded")
@@ -743,6 +1034,10 @@ assert os.read(0, 1) == bytes([3])
         tui.send(b"cancel-me\r")
         assert started.wait(8)
         tui.wait(b"waiting")
+        tui.send(b"\x0f")
+        tui.wait(b"Esc back", timeout=3)
+        tui.send(b"\x1b")
+        tui.wait(b"Streaming", timeout=3)
         tui.send(b"\x03/models\r")
         tui.wait(b"cancelled", timeout=3)
         tui.wait(b"Select a model")

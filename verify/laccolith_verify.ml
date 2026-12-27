@@ -30,6 +30,7 @@ type comparison_verdict =
   | Preserved_pass
   | Regressed
   | Both_failing
+  | Cancelled
   | Inconclusive of string
 
 type comparison_result = {
@@ -67,6 +68,7 @@ let comparison_verdict_to_string = function
   | Preserved_pass -> "preserved_pass"
   | Regressed -> "regressed"
   | Both_failing -> "both_failing"
+  | Cancelled -> "cancelled"
   | Inconclusive reason -> "inconclusive:" ^ reason
 
 let workspace_tree_digest ~root = (Manifest.read ~root).digest
@@ -116,20 +118,29 @@ let recheck_source ~root result =
   if Content_digest.equal result.receipt.postimage_digest (workspace_tree_digest ~root)
   then result else invalidate "source_changed_during_verification" result
 
-let execute_profile ~cwd ~backend ~profile ~checker ~actual_argv =
+let execute_profile ?should_cancel ~cwd ~backend ~profile ~checker ~actual_argv =
   let max_output_bytes = Replay.output_limit in
   let argv = profile.argv and timeout_ms = profile.timeout_ms in
   match backend with
   | Some (Sandbox.Bwrap bin) when profile.level = Evidence.Validated ->
-      Sandbox.run_dune ~bin ~source:cwd ~checker ~argv:actual_argv ~timeout_ms ~max_output_bytes
+      Sandbox.run_dune ?should_cancel ~bin ~source:cwd ~checker ~argv:actual_argv
+        ~timeout_ms ~max_output_bytes
   | _ when profile.level = Evidence.Validated -> Error (`Unavailable "immutable check boundary unavailable")
   | Some backend ->
       let policy : Sandbox.policy =
         { workspace_root = cwd; writable = true; allow_network = false } in
-      Sandbox.run_sandboxed ~backend ~policy ~argv ~timeout_ms ~max_output_bytes ()
+      Sandbox.run_sandboxed ?should_cancel ~backend ~policy ~argv ~timeout_ms
+        ~max_output_bytes ()
   | None ->
-      Laccolith_sys.Proc.run ~cwd ~argv ~timeout_ms ~max_output_bytes
-      |> Result.map_error (fun e -> `Sys e)
+      match should_cancel with
+      | None ->
+          Laccolith_sys.Proc.run ~cwd ~argv ~timeout_ms ~max_output_bytes
+          |> Result.map (fun out -> out, false)
+          |> Result.map_error (fun e -> `Sys e)
+      | Some should_cancel ->
+          Laccolith_sys.Proc.run_cancellable ~should_cancel ~cwd ~argv
+            ~timeout_ms ~max_output_bytes
+          |> Result.map_error (fun e -> `Sys e)
 
 (* Each command runs in a fresh disposable copy. The source and the copy
    must agree at admission. Only the Dune adapter requires a read-only mount. *)
@@ -138,13 +149,19 @@ let cleanup_failed = Result.map (fun result ->
   { invalid with receipt = {invalid.receipt with cleanup_observed=false};
                  decision = {invalid.decision with status=Uncertain} })
 
-let run ~declared ?sandbox_backend ?(require_sandbox=false) ~cwd ~postimage_digest ~profile () =
+let run ~declared ?sandbox_backend ?(require_sandbox=false) ?should_cancel ?on_progress
+    ~cwd ~postimage_digest ~profile () =
   if Array.length profile.argv = 0 then Error Laccolith_sys.Invalid_path else
+  let should_cancel = Option.value ~default:(fun () -> false) should_cancel in
+  let on_progress = Option.value ~default:(fun _ -> ()) on_progress in
   let profile = admitted_profile profile in
+  on_progress "Checking sandbox availability";
   let backend = if require_sandbox || profile.level=Validated then
       Some (Sandbox.qualified sandbox_backend) else None in
   let sandbox_backend = Option.map Sandbox.backend_to_string backend in
+  on_progress "Scanning workspace";
   let inputs = Manifest.read ~root:cwd in
+  on_progress "Capturing verification scope";
   let capture () = Replay.capture ~cwd ~name:profile.name ~engine:profile.engine
       ~level:profile.level ~timeout_ms:profile.timeout_ms ~argv:profile.argv ~declared
       ~backend ~inputs:(Some inputs) in
@@ -154,6 +171,12 @@ let run ~declared ?sandbox_backend ?(require_sandbox=false) ~cwd ~postimage_dige
     Ok (make ~truncated:false ~skipped_inputs:inputs.skipped ~verdict:Unavailable
           ~cleanup_observed:true ~exit_code:126 ~timed_out:false ~stdout:"" ~stderr:reason)
   in
+  let cancelled () =
+    Ok (make ~truncated:false ~skipped_inputs:inputs.skipped ~verdict:Cancelled
+          ~cleanup_observed:true ~exit_code:130 ~timed_out:false ~stdout:""
+          ~stderr:"verification cancelled")
+  in
+  if should_cancel () then cancelled () else
   match backend with
   | Some (Sandbox.Unavailable reason) -> unavailable ("sandbox_unavailable: " ^ reason)
   | Some (Sandbox.Seatbelt _) when profile.level=Validated -> unavailable "immutable check boundary unavailable"
@@ -166,53 +189,68 @@ let run ~declared ?sandbox_backend ?(require_sandbox=false) ~cwd ~postimage_dige
       if inputs.skipped <> 0 || not (Content_digest.equal inputs.digest postimage_digest) then
         incomplete "source manifest incomplete or changed"
       else
-        Scratch.with_directory "laccolith-check-" ~cleanup_failed (fun dir ->
+        (on_progress "Preparing scratch workspace";
+         Scratch.with_directory "laccolith-check-" ~cleanup_failed (fun dir ->
           let root = dir.path in
           match Manifest.stage ~cwd ~root inputs with
           | Error _ -> incomplete "staging failed"
           | Ok () when not (Content_digest.equal (workspace_tree_digest ~root) inputs.digest) ->
               incomplete "staging manifest mismatch"
           | Ok () ->
-              match execute_profile ~cwd:root ~backend ~profile ~checker ~actual_argv with
-              | Error (`Sys e) -> Error e
-              | Error (`Unavailable reason) -> unavailable reason
-              | Ok out ->
-                  let verdict : Evidence.verdict =
-                    if out.timed_out then Uncertain
-                    else if out.exit_code = 127 then Unavailable
-                    else if out.exit_code = 0 then Passed
-                    else Failed in
-                  let staged = if Scratch.owned dir then Manifest.read ~root else inputs in
-                  let result = make ~truncated:out.truncated ~verdict ~skipped_inputs:inputs.skipped
-                    ~cleanup_observed:out.cleanup_observed ~exit_code:out.exit_code
-                    ~timed_out:out.timed_out ~stdout:out.stdout ~stderr:out.stderr in
-                  let result =
-                    if not (Content_digest.equal staged.digest inputs.digest) then
-                      invalidate "staged_inputs_changed_during_execution" result
-                    else if capture () <> (scope,replay,checker,actual_argv) then
-                      invalidate "checker_changed_during_execution" result
-                    else if not (String.is_valid_utf_8 replay) || Disclosure.redact replay <> replay
-                            || not (replay_matches result.receipt replay) then
-                      invalidate "unreplayable_scope" result
-                    else result in
-                  Ok (recheck_source ~root:cwd result))
+              if should_cancel () then cancelled () else (
+                on_progress ("Running " ^ profile.name);
+                match execute_profile ~should_cancel ~cwd:root ~backend ~profile ~checker ~actual_argv with
+                | Error `Cancelled -> cancelled ()
+                | Error (`Sys e) -> Error e
+                | Error (`Unavailable reason) -> unavailable reason
+                | Ok (out, cancelled) ->
+                    on_progress "Finalizing verification";
+                    let verdict : Evidence.verdict =
+                      if cancelled then Cancelled
+                      else if out.timed_out then Uncertain
+                      else if out.exit_code = 127 then Unavailable
+                      else if out.exit_code = 0 then Passed
+                      else Failed in
+                    let staged = if Scratch.owned dir then Manifest.read ~root else inputs in
+                    let result = make ~truncated:out.truncated ~verdict ~skipped_inputs:inputs.skipped
+                      ~cleanup_observed:out.cleanup_observed ~exit_code:out.exit_code
+                      ~timed_out:out.timed_out ~stdout:out.stdout ~stderr:out.stderr in
+                    let result =
+                      if not (Content_digest.equal staged.digest inputs.digest) then
+                        invalidate "staged_inputs_changed_during_execution" result
+                      else if capture () <> (scope,replay,checker,actual_argv) then
+                        invalidate "checker_changed_during_execution" result
+                      else if not (String.is_valid_utf_8 replay) || Disclosure.redact replay <> replay
+                              || not (replay_matches result.receipt replay) then
+                        invalidate "unreplayable_scope" result
+                      else result in
+                    Ok (recheck_source ~root:cwd result)))
+         )
 
 let run_profile = run ~declared:[]
 
-let compare_baseline_candidate ?(implementation_paths=[]) ?sandbox_backend ?(require_sandbox = false)
+let compare_baseline_candidate ?(implementation_paths=[]) ?sandbox_backend
+    ?(require_sandbox = false) ?should_cancel ?on_progress
     ~baseline_cwd ~candidate_cwd ~profile () =
   let run_profile = run ~declared:implementation_paths in
+  let should_cancel = Option.value ~default:(fun () -> false) should_cancel in
+  let on_progress = Option.value ~default:(fun _ -> ()) on_progress in
   let base_digest = workspace_tree_digest ~root:baseline_cwd in
   let cand_digest = workspace_tree_digest ~root:candidate_cwd in
+  on_progress "Verifying baseline";
   match
-    run_profile ?sandbox_backend ~require_sandbox ~cwd:baseline_cwd
-      ~postimage_digest:base_digest ~profile ()
+    run_profile ?sandbox_backend ~require_sandbox ~should_cancel ~on_progress
+      ~cwd:baseline_cwd ~postimage_digest:base_digest ~profile ()
   with
   | Error e -> Error e
+  | Ok baseline when baseline.receipt.verdict = Cancelled ->
+      Ok {scope=baseline.receipt.scope; baseline; candidate=baseline;
+          verdict=Cancelled; same_scope=false}
   | Ok baseline -> (
+      on_progress "Verifying candidate";
       match
-        run_profile ?sandbox_backend ~require_sandbox ~cwd:candidate_cwd
-          ~postimage_digest:cand_digest ~profile ()
+        run_profile ?sandbox_backend ~require_sandbox ~should_cancel ~on_progress
+          ~cwd:candidate_cwd ~postimage_digest:cand_digest ~profile ()
       with
       | Error e -> Error e
       | Ok candidate ->
@@ -225,7 +263,8 @@ let compare_baseline_candidate ?(implementation_paths=[]) ?sandbox_backend ?(req
             && baseline.receipt.skipped_inputs = 0 && candidate.receipt.skipped_inputs = 0
           in
           let verdict =
-            if not same_scope then Inconclusive "scope_mismatch"
+            if candidate.receipt.verdict = Cancelled then Cancelled
+            else if not same_scope then Inconclusive "scope_mismatch"
             else if not (baseline.receipt.cleanup_observed && candidate.receipt.cleanup_observed) then
               Inconclusive "cleanup_unconfirmed"
             else

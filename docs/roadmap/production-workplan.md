@@ -71,11 +71,14 @@ laccolith-sys        (Zig, .a)     openat/O_NOFOLLOW, PTY/process groups,
 laccolith-host       (OCaml + Eio) workspace trust, policy, mutation broker,
                                    Eio command interpreter, process/net host
 laccolith-store      (OCaml)       dedicated single-writer Eio SQLite domain,
-                                   WAL journal, CAS artifacts, recovery
+                                   WAL journal, index and memory namespaces,
+                                   CAS artifacts, retrieval cache, recovery
 laccolith-provider   (OCaml)       route registry, Angstrom SSE decoders,
                                    token counting, cache accounting, retries
-laccolith-index      (OCaml)       gitignore discovery, tree-sitter outlines,
-                                   graph queries, generations, freshness
+laccolith-index      (OCaml)       repository snapshots, file metadata,
+                                   structural producers, graph facts,
+                                   immutable generations, codemap projections,
+                                   retrieval and freshness
 laccolith-verify     (OCaml)       candidate staging, toolchain adapters,
                                    comparisons, investigation, witness replay
 laccolith-agents     (OCaml)       multi-step loop, roles, subagents,
@@ -354,20 +357,76 @@ Azure/OpenRouter/compatibility retry and rate matrix remain open.
 
 ## Milestone 3 — Repository Intelligence, Roles, Subagents & Memory (Phases 7–9)
 
-### Phase 7 — Repository intelligence (`laccolith-index`)
+### Phase 7 — Durable repository intelligence, codemaps & retrieval (`laccolith-index`)
 
-- Implement content-addressed index generations, incremental updates, watcher
-  invalidation, `tree-sitter` structural outlines (via `laccolith-sys`), import
-  resolution with unresolved closure, symbol/call graphs, and freshness reports.
-- Add optional trusted language-server / `compiler-libs` producers behind
-  explicit producer receipts.
-- Exercise watcher overflow, branch switches, changed ignore rules, renames,
-  deleted files and missing language servers. Mark invalid generations stale
-  until rescanned. Compare incremental results against a fresh full build.
+- Define a pure, versioned index model with workspace identity, repository
+  revision, ignore-policy digest, generation ID, parent generation, producer
+  set, coverage, unresolved closure, and status (`fresh`, `partial`, `stale`,
+  or `invalid`). Keep the model independent of SQLite and filesystem effects.
+- Add separate repository-intelligence namespaces to `laccolith-store` for
+  generations, file metadata, symbols, relations, producer receipts, codemap
+  projections, and retrieval-cache entries. All writes use the existing
+  single-writer Eio domain. Keep exact source bodies under an explicit private
+  source-artifact policy; never reuse redacted observation CAS as the identity
+  store for source code.
+- Build the initial file and metadata baseline. Record relative path, content
+  digest, size, mode, language, generated/source classification, Git revision
+  when available, and the ignore-policy inputs that determined inclusion.
+- Add `tree-sitter` structural producers through `laccolith-sys` and keep the
+  parsed facts and graph logic in OCaml. Produce qualified symbols, scopes,
+  source ranges, imports, definitions, references, calls, and dependency edges.
+  Add optional trusted language-server and `compiler-libs` producers only with
+  explicit producer identity, input digests, coverage, and unavailable reasons.
+- Resolve imports and relations where the producer supports them. Preserve an
+  unresolved closure for missing modules, unsupported languages, generated
+  code, and ambiguous resolution. Never turn partial resolution into a complete
+  dependency claim.
+- Implement incremental generation updates for edits, creates, deletes,
+  renames, branch changes, and ignore-rule changes. Add native watcher
+  invalidation with overflow recovery and a full-scan fallback. Reuse unaffected
+  facts only when their input digests and producer identities still match.
+- Add retrieval queries for lexical text, paths, symbols, definitions,
+  references, callers, callees, imports, dependency neighborhoods, documents,
+  scripts, and CI metadata. Rank bounded results for a task and return source
+  paths/ranges, content digests, generation identity, producer identity,
+  coverage, unresolved closure, freshness, and truncation status with every
+  result.
+- Make the codemap a derived projection over indexed facts. Include repository
+  roots, packages/modules, entry points, configuration, build/test structure,
+  documentation, scripts, generated files, and dependency neighborhoods. Each
+  codemap item carries source references and the generation dependencies that
+  invalidate it.
+- Cache queries by workspace, generation, scope, producer set, and normalized
+  query. Invalidate cached results when a generation is stale or a dependency
+  changes. Do not present a stale or partial cache entry as current knowledge.
+- Add explicit `index` and `codemap` inspection/refresh/query surfaces so a user
+  can see generation status, coverage, unresolved dependencies, producer
+  failures, and the source of each retrieved fact. Model-facing retrieval stays
+  behind the same host read boundary.
+- Integrate retrieval with the context compiler. Supply the actual index
+  generation and dirty paths to the volatile suffix, inject a small
+  source-linked codemap summary for a new task, and select task-specific facts
+  and snippets under the provider token budget. Keep the immutable prompt
+  prefix stable for provider caching.
+- Treat every retrieval result as context only. It can guide investigation and
+  context selection, but it cannot mint a read capability, edit lease, process
+  approval, verification receipt, or evidence claim. The host still performs
+  the current read and basis check before mutation or verification.
 
-**Gate M3.1:** Repeated queries over unchanged generations match; edits
-invalidate affected generations; partial coverage is surfaced and never grants
-mutation authority.
+**Gate M3.1:** A positive fixture builds a full generation, repeats queries over
+unchanged inputs with identical results, applies a single-file edit through an
+incremental update, and shows the changed codemap and dependency neighborhood
+while reusing unaffected facts. Retrieval results include source links,
+producer identity, generation, coverage, freshness, and bounded ranking. The
+context compiler consumes the real generation and a source-linked summary.
+
+A planted-negative fixture covers stale writes, watcher overflow, branch
+switches, changed ignore rules, renames, deletions, unresolved imports,
+partial parser coverage, and stale query-cache entries. Each case is surfaced
+as stale, partial, unresolved, or invalid; no case grants mutation or
+verification authority. A missing tree-sitter grammar or language server
+returns an explicit unavailable producer result. Incremental output is compared
+with a fresh full rebuild before the generation is accepted.
 
 ### Phase 8 — Full role model & authenticated subagents
 
@@ -385,18 +444,37 @@ cannot escalate capabilities or convert prose into receipts.
 
 ### Phase 9 — Governed memory & learning
 
-- Implement session records, explicit pinned notes, project and user memory
-  scopes with source links, dependency hashes, privacy labels, expiry,
-  correction, supersession, forgetting, and contradiction handling.
-- Implement the post-turn extraction outbox with deduplication, poison-job
-  quarantine, redaction, and explicit promotion. Memory never grants execution
-  or verification authority.
-- Test deletion while extraction is queued and after a session fork or
-  restore. Prevent forgotten records from reappearing through indexes,
-  cached summaries or retries. Show retained audit metadata and its expiry.
+- Keep repository facts in the index and keep cross-session learning in a
+  separate governed memory projection. Memory records may reference index
+  generations and source facts, but they never replace current repository
+  retrieval.
+- Define memory records with project or user scope, source references,
+  dependency and generation hashes, privacy labels, creation and expiry
+  policy, correction and supersession links, contradiction state, deletion
+  state, and provenance for promotion or user pinning.
+- Implement the post-turn extraction outbox with redaction, deterministic
+  deduplication, idempotency keys, explicit promotion, poison-job quarantine,
+  and retry state. Model text or tool output can propose a memory candidate;
+  it cannot promote the candidate or create authority by itself.
+- Make memory retrieval report scope, freshness, invalidators, uncertainty,
+  contradictions, and unavailable sources. Invalidate memory and retrieval
+  caches when a source generation changes, a source is deleted, or a record is
+  forgotten or superseded.
+- Add session, project, and user memory inspection, pin, correct, supersede,
+  forget, and retention controls. Keep the audit metadata needed to explain
+  when a record was promoted and when it expires.
+- Test deletion while extraction is queued, after a session fork, and after
+  restore. Ensure forgotten records cannot reappear through index projections,
+  codemap summaries, retrieval caches, retries, or replay.
 
-**Gate M3.3:** Stale, injected, or contradicted memory is detected and cannot
-satisfy current verification obligations.
+**Gate M3.3:** A positive case promotes a source-linked project memory record
+and retrieves it with its scope, generation dependency, and expiry. Planted
+negative cases cover stale source facts, prompt injection, contradictory
+records, revoked privacy scope, queued extraction after deletion, fork/restore,
+and cache replay. These cases remain visible as stale, contradicted, expired,
+forgotten, or unavailable and cannot satisfy a current verification obligation
+or grant execution authority. Poisoned and unavailable extraction jobs are
+retained with explicit terminal status.
 
 ---
 

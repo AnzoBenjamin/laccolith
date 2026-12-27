@@ -53,7 +53,22 @@ let with_interrupt f =
   Fun.protect ~finally:(fun () -> Sys.set_signal Sys.sigint previous)
     (fun () -> f (fun () -> Atomic.get interrupted))
 
-let run ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix ~rules ~prompt hooks =
+(* Keep headless estimates and provider requests on the same scoped input. *)
+let compile ~allowed ~tool_calling ~generation ~planning ~scope ~token_budget ~prefix ~transcript =
+  let open Context_compiler in
+  let prefix, transcript =
+    if not allowed then {prefix with trusted_instructions=[]},transcript
+    else if tool_calling=Some false then
+      {prefix with system_prompt=prefix.system_prompt ^
+        " The selected model does not support tool calling; do not claim workspace inspection or edits."}, transcript
+    else {prefix with system_prompt=prefix.system_prompt ^ Planning.instruction planning ~scope},
+         Planning.context planning ~scope transcript in
+  let index_freshness = if allowed then Printf.sprintf "gen-%d" generation else "untrusted" in
+  compile_with_budget ~token_budget ~prefix ~transcript
+    ~suffix:{dirty_paths=[]; index_freshness; evidence_note=None}
+
+let run ?(on_plan=ignore) ?(on_card=ignore) ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix ~rules ~prompt hooks =
+  ignore (Command_history.limits ());
   let token_budget = Request_builder.request_input_budget_tokens route metadata in
   let tool_calling = Option.bind metadata (fun m -> m.tool_calling) in
   let session_id = ctx.session_id in
@@ -61,15 +76,22 @@ let run ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.h
   match Session_view.load ~recover:true view ctx with
   | Error msg -> Failed msg
   | Ok p when p.pending <> [] -> Uncertain
-  | Ok {state; history; _} ->
+  | Ok {state; history; planning; _} ->
+    let planning = ref planning in
+    let active_task () = if Planning.visible !planning scope then
+        Command_history.current_task !planning.plan else None in
+    let reused = ref false in
     let transcript = ref (Session_history.items ~scope history) in
     let current = ref state in
     let approved : (_, Tool_dispatch.proposal * (Approval_rules.scope * Approval_rules.grant) option) Hashtbl.t =
       Hashtbl.create 4 in
-    let transition ?(rows=[]) event =
+    let transition ?card ?(rows=[]) event =
       let next, commands = State_machine.step !current event in
       if next == !current then failwith "rejected run transition";
-      append (Recovery.event_row event :: rows);
+      let events = Recovery.event_row event :: rows in
+      (match card with
+       | None -> append events
+       | Some observation -> Command_history.record ctx ~events observation; on_card observation);
       current := next;
       commands
     in
@@ -90,15 +112,8 @@ let run ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.h
       | [Dispatch_model _] ->
           let allowed = trusted () in
           let tools_available = allowed && tool_calling <> Some false in
-          let prefix =
-            if not allowed then {prefix with Context_compiler.trusted_instructions=[]}
-            else if tool_calling = Some false then
-              {prefix with system_prompt=prefix.system_prompt ^
-                " The selected model does not support tool calling; do not claim workspace inspection or edits."}
-            else prefix in
-          let freshness = if allowed then Printf.sprintf "gen-%d" ctx.generation else "untrusted" in
-          let compiled = Context_compiler.compile_with_budget ~token_budget ~prefix ~transcript:!transcript
-            ~suffix:{dirty_paths=[]; index_freshness=freshness; evidence_note=None} in
+          let compiled = compile ~allowed ~tool_calling ~generation:ctx.generation ~planning:!planning
+              ~scope ~token_budget ~prefix ~transcript:!transcript in
           let body = Request_builder.build_request_body ~include_tools:tools_available ?metadata route ~compiled in
           if Disclosure_policy.scope ~workspace_root:ctx.workspace_root route <> scope ||
              (authority <> None && not allowed) then stop Blocked
@@ -176,10 +191,11 @@ let run ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.h
       | cmd :: rest ->
           let find (req : tool_request) = List.find (fun (tc : Providers.assembled_tool_call) ->
             tc.call_id = Id.to_string req.call_id) calls in
-          let settle req (tc : Providers.assembled_tool_call) tail rows result outcome =
+          let settle ?card req (tc : Providers.assembled_tool_call) tail rows result outcome =
             let exchange = Context_compiler.Tool_exchange {call_id=req.call_id; tool_name=req.name;
                 arguments=tc.arguments_json;result} in
-            let commands = transition ~rows:(Recovery.exchange tc result :: rows) outcome in
+            let observation = Option.map (fun (card:Laccolith_tui.Tui_model.tool_card) -> card.id) card in
+            let commands = transition ?card ~rows:(Recovery.exchange ?observation tc result :: rows) outcome in
             execute calls (exchange :: results) (tail @ commands)
           in
           match cmd with
@@ -196,6 +212,22 @@ let run ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.h
                 append (rows @ [Recovery.event_row (Turn_stopped Approval_required);
                     "turn_stopped", label Blocked]);
                 Blocked
+              else if req.name="update_plan" then (
+                let update = match Planning.propose !planning ~scope tc.arguments_json with
+                  | Ok _ when List.length calls<>1 -> Error "Send plan changes separately from workspace operations"
+                  | decision -> decision in
+                let ok, result, rows = match update with
+                  | Error message -> false, "update_plan failed: " ^ message, []
+                  | Ok (next,row) -> true, Planning.snapshot next.plan, [row] in
+                let outcome = if ok then Tool_ok result else Tool_error result in
+                let exchange = Context_compiler.Tool_exchange {call_id=req.call_id; tool_name=req.name;
+                    arguments=tc.arguments_json;result} in
+                let commands = transition ~rows:(Recovery.exchange tc result :: rows)
+                    (Tool_completed {call_id=req.call_id;outcome}) in
+                (match update with Ok (next,_) -> planning := next; on_plan next.plan | Error _ -> ());
+                hooks.tool req.name {ok;summary=(if ok then "Plan updated" else result);
+                  detail="";output_for_model=result;card_kind=`Search;display=Model_result;target_rel_path=None};
+                execute calls (exchange::results) (rest @ commands))
               else (
                 let operation = Store.fresh_id ctx.store ~prefix:"tool" in
                 append [Recovery.effect_admitted operation tc];
@@ -210,27 +242,32 @@ let run ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.h
                       | Some (scope, grant) ->
                           Approval_rules.valid grant && Approval_rules.scope ctx proposal = Some scope in
                     let out = if valid && trusted () then proposal.apply ~operation_id:operation ()
-                      else {Tool_dispatch.ok=false;summary="Approval expired or scope changed";
+                      else {Tool_dispatch.ok=false;display=Model_result;summary="Approval expired or scope changed";
                             detail="Fresh approval required";output_for_model="Approval scope changed";
                             card_kind=`Edit;target_rel_path=None} in
                     Option.iter (fun (scope, grant) ->
                       Approval_rules.finish rules scope grant ~ok:(out.ok && trusted ())) repeat;
                     Approval_rules.invalidate_paths rules proposal;
                     out in
+                let prefix = if !reused then "[Always] " else "" in
+                reused := false;
+                let card = Command_history.of_outcome ~task_id:(active_task ()) ~id:operation
+                    ~file_uri:None ~prefix out in
                 hooks.tool req.name out;
                 let result = Disclosure_policy.text out.output_for_model in
                 let outcome = if out.ok then Tool_ok result else Tool_error result in
                 if not out.ok && req.risk = Process_exec &&
                    Process_record.outstanding (Process_record.project (Store.read_journal ctx.store ~session_id)) <> []
-                then (Approval_rules.clear rules; Uncertain)
+                then (Approval_rules.clear rules; Command_history.record ctx ~events:[] card; on_card card; Uncertain)
                 else if not out.ok && req.risk = Write_workspace &&
                    List.exists ((<>) operation) (pending (Store.read_journal ctx.store ~session_id))
-                then Uncertain
-                else settle req tc rest [Recovery.effect_settled operation] result
+                then (Command_history.record ctx ~events:[] card; on_card card; Uncertain)
+                else settle ~card req tc rest [Recovery.effect_settled operation] result
                   (Tool_completed {call_id=req.call_id;outcome}))
           | Prompt_approval (req :: more) ->
               let tc = find req in
-              let prepared = if trusted () then
+              let prepared = if !planning.plan.review then Error "Plan review active. No execution until user review."
+                else if trusted () then
                   Tool_dispatch.prepare ~timeouts ctx ~name:req.name ~arguments_json:tc.arguments_json
                 else Error "Workspace trust changed" in
               let scope = Option.bind (Result.to_option prepared) (Approval_rules.scope ctx) in
@@ -260,12 +297,21 @@ let run ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.h
                   Hashtbl.replace approved req.call_id (proposal, repeat);
                   let commands = transition ~rows:(("approval_consumed.v1",proposal.digest) :: rows)
                       (Approval_granted {call_id=req.call_id}) in
+                  reused := Option.is_some remembered;
                   Option.iter (fun (grant : Approval_rules.grant) ->
                     hooks.reused proposal.digest grant.origin) remembered;
                   execute calls results (commands @ tail)
               | Deny feedback ->
                   let feedback = Disclosure_policy.text feedback in
-                  settle req tc tail [] ("Denied: " ^ feedback)
+                  let target = Tool_dispatch.extract_json_string
+                      (if req.name="run_command" then "command" else "path") tc.arguments_json in
+                  let summary = req.name ^ " · denied" ^ Option.fold ~none:"" ~some:(fun t -> " · " ^ t) target in
+                  let card : Laccolith_tui.Tui_model.tool_card = {
+                    id=Store.fresh_id ctx.store ~prefix:"denied"; task_id=active_task ();
+                    kind=(if req.name="run_command" then `Shell else `Edit);
+                    summary=Disclosure_policy.text summary; detail="No operation performed";
+                    result=Text feedback; file_uri=None; failed=true } in
+                  settle ~card req tc tail [] ("Denied: " ^ feedback)
                     (Approval_denied {call_id=req.call_id;feedback=Some feedback})
               | Cancel -> stop Cancelled
               | Block -> stop ~rows:["approval_blocked",req.name] Blocked)

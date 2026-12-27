@@ -2,7 +2,14 @@ open Laccolith_core
 open Laccolith_core.Types
 module Tools = Workspace_tools
 
+type display =
+  | Model_result
+  | Read_contents of string
+  | Applied_patch of string list
+  | Captured of { command : string; pty : bool; capture : Workspace_tools.cmd_result }
+
 type dispatch_outcome = {
+  display : display;
   ok : bool;
   summary : string;
   detail : string;
@@ -31,7 +38,7 @@ let decode ~name arguments_json =
   let* fields = object_fields arguments_json in
   let value key = function
     | `String s -> Tool_registry.Text s
-    | `List _ as json when key = "edits" -> Tool_registry.Structured_json (Yojson.Basic.to_string json)
+    | `List _ as json when key = "edits" || key = "tasks" -> Tool_registry.Structured_json (Yojson.Basic.to_string json)
     | _ -> Tool_registry.Other in
   Tool_registry.decode ~name (List.map (fun (k,v) -> k, value k v) fields)
 
@@ -49,8 +56,8 @@ let tool_error_to_string (e : Tools.tool_error) = match e with
   | External_modification_conflict -> "external modification conflict"
   | Missing_recovery_image -> "missing private recovery image"
 
-let outcome ?path ?(ok=true) card_kind summary detail output_for_model =
-  {ok; summary; detail; output_for_model; card_kind; target_rel_path=path}
+let outcome ?path ?(display=Model_result) ?(ok=true) card_kind summary detail output_for_model =
+  {ok; display; summary; detail; output_for_model; card_kind; target_rel_path=path}
 
 let refused ?path kind message = outcome ?path ~ok:false kind message message message
 let read ctx rel_path max_bytes =
@@ -75,6 +82,7 @@ let list_dir (ctx : Tools.host_ctx) dir =
 let execute_read (ctx : Tools.host_ctx) ~name ~arguments_json =
   let call = decode ~name arguments_json in
   let run (op : Tool_registry.call) = match op with
+    | Read (Update_plan _) -> Error "Plan updates require a session owner"
     | Read (Read_file rel) ->
         let path = Rel_path.to_string rel in
         let* r = read ctx path (256 * 1024) in
@@ -83,8 +91,9 @@ let execute_read (ctx : Tools.host_ctx) ~name ~arguments_json =
         let body = String.concat "\n" lines in
         let body = if String.length body <= 16000 then body else
           String.sub body 0 16000 ^ Printf.sprintf "\n... [truncated; %d total lines, %d bytes]" n bytes in
-        Ok (outcome ~path `Read (Printf.sprintf "read %s (%d lines, %dB)" path n bytes)
-          (Printf.sprintf "  digest=%s · cap minted (gen %d)" (short (Tools.Capability.read_digest r.cap)) ctx.generation) body)
+        Ok (outcome ~path ~display:(Read_contents r.content) `Read
+          (Printf.sprintf "read %s (%d line%s, %dB)" path n (if n=1 then "" else "s") bytes)
+          ("Digest  " ^ Content_digest.to_hex (Tools.Capability.read_digest r.cap)) body)
     | Read (List_dir dir) -> list_dir ctx dir
     | Read (Glob pattern) ->
         let files, truncated = Laccolith_index.discover ctx.ws_handle ?pattern ~max_files:200 () in
@@ -139,11 +148,12 @@ let run ?operation_id ctx mode command argv ~timeout_ms =
   | Error e -> refused `Shell ("Command failed: " ^ tool_error_to_string e)
   | Ok cr ->
       let combined = cr.inline_stdout ^ (if cr.inline_stderr = "" then "" else "\n[stderr]\n" ^ cr.inline_stderr) in
-      let spill = match cr.spilled_cas with Some d -> " · cas=" ^ short d | None -> "" in
-      outcome ~ok:(cr.exit_code=0 && not cr.timed_out && cr.cleanup_observed) `Shell
+      let spill = match cr.spilled_cas with Some d -> "Stored output  " ^ Content_digest.to_hex d | None -> "" in
+      outcome ~display:(Captured {command; pty=mode=Pty; capture=cr})
+        ~ok:(cr.exit_code=0 && not cr.timed_out && cr.cleanup_observed) `Shell
         (Printf.sprintf "run %s (exit=%d%s)" (truncate_str 36 command) cr.exit_code
            (if cr.timed_out then ", timed out" else ""))
-        (Printf.sprintf "  cleanup_observed=%b%s" cr.cleanup_observed spill)
+        spill
         (Printf.sprintf "exit_code=%d timed_out=%b cleanup_observed=%b\n%s"
            cr.exit_code cr.timed_out cr.cleanup_observed combined)
 
@@ -166,7 +176,7 @@ let edit_outcome path op = function
       let pre = short er.preimage_digest and post = short er.postimage_digest in
       outcome ~path `Edit
         (Printf.sprintf "%s %s (+%d/-%d · receipt %s)" op path er.lines_added er.lines_removed er.receipt_id)
-        (Printf.sprintf "  pre=%s → post=%s · /undo ready" pre post)
+        "/undo ready"
         (Printf.sprintf "%s applied to %s (+%d/-%d lines). Receipt: %s. Preimage: %s, Postimage: %s."
            op path er.lines_added er.lines_removed er.receipt_id pre post)
 
@@ -226,6 +236,10 @@ let prepare ?(timeouts=Agent_timeouts.defaults) (ctx : Tools.host_ctx) ~name ~ar
   let checked_path path =
     let rel = Rel_path.to_string path in
     if Laccolith_index.protected_path rel then Error "invalid or protected path" else Ok rel in
+  let receipt path pre =
+    match Laccolith_store.recent_edit_receipts ctx.store ~session_id:ctx.session_id ~limit:1 with
+    | [r] when r.rel_path=path && Content_digest.equal r.preimage_digest pre -> "Receipt " ^ r.id
+    | _ -> "Receipt unavailable" in
   let hex s = Content_digest.to_hex (Content_digest.of_string s) in
   let lines prefix text = List.map (fun line -> prefix ^ line) (String.split_on_char '\n' text) in
   let plan ~title ~preview ~preimage ~postimage ~repeat install =
@@ -237,7 +251,13 @@ let prepare ?(timeouts=Agent_timeouts.defaults) (ctx : Tools.host_ctx) ~name ~ar
       let now = Unix.gettimeofday () in
       if !used || now < issued || now -. issued > 300. || ctx.generation <> generation then
         refused `Edit "approval expired or already consumed"
-      else (used := true; install operation_id digest) in
+      else (
+        used := true;
+        let out = install operation_id digest in
+        if out.ok && out.card_kind = `Edit then
+          let detail = Printf.sprintf "%s\nBasis   %s\nResult  %s" (String.trim out.detail) preimage postimage in
+          {out with display=Applied_patch preview; detail}
+        else out) in
     let lines = title :: preview @ ["basis " ^ preimage; "result " ^ postimage] in
     Ok {digest; preimage; postimage; title; lines; repeat; apply} in
   match call with
@@ -263,7 +283,7 @@ let prepare ?(timeouts=Agent_timeouts.defaults) (ctx : Tools.host_ctx) ~name ~ar
         ~preimage:(hex r.content) ~postimage:"absent" ~repeat:(Invalidate_paths [path])
         (fun operation_id _ -> match Tools.delete_file ?operation_id ~expected:r.content ctx ~rel_path:path with
           | Error e -> refused ~path `Edit ("delete_file failed: " ^ tool_error_to_string e)
-          | Ok pre -> outcome ~path `Edit ("delete " ^ path) "  private recovery image pinned"
+          | Ok pre -> outcome ~path `Edit ("delete " ^ path) (receipt path pre ^ " · private recovery image pinned")
               (Printf.sprintf "Deleted %s (preimage digest %s)." path (short pre)))
   | Write (Move_file {src; dst}) ->
       let* src = checked_path src in
@@ -274,7 +294,7 @@ let prepare ?(timeouts=Agent_timeouts.defaults) (ctx : Tools.host_ctx) ~name ~ar
         ~preimage:digest ~postimage:digest ~repeat:(Invalidate_paths [src;dst])
         (fun operation_id _ -> match Tools.move_file ?operation_id ~expected:r.content ctx ~src_rel:src ~dst_rel:dst with
           | Error e -> refused ~path:src `Edit ("move_file failed: " ^ tool_error_to_string e)
-          | Ok pre -> outcome ~path:src `Edit ("move " ^ src ^ " → " ^ dst) "  atomic no-replace rename · private recovery image pinned"
+          | Ok pre -> outcome ~path:src `Edit ("move " ^ src ^ " → " ^ dst) (receipt src pre ^ " · atomic no-replace rename")
               (Printf.sprintf "Moved %s to %s (digest %s)." src dst (short pre)))
   | Write (Edit_files_transaction encoded) ->
       let* edits = parse_transaction_edits encoded in
@@ -295,7 +315,8 @@ let prepare ?(timeouts=Agent_timeouts.defaults) (ctx : Tools.host_ctx) ~name ~ar
           | Ok result ->
               let summary = Printf.sprintf "Committed transaction %s (%d files)" result.tx_id (List.length result.receipts) in
               outcome ~ok:true `Edit summary
-                ("  durable ordered manifest · private recovery images pinned · paths=" ^ String.concat ", " paths)
+                (String.concat "\n" (List.map2 (fun path (r : Tools.edit_result) ->
+                  Printf.sprintf "%s · receipt %s" path r.receipt_id) paths result.receipts))
                 (summary ^ ". " ^ String.concat " " (List.map (fun (r : Tools.edit_result) ->
                   Printf.sprintf "%s receipt=%s" r.receipt_id (short r.postimage_digest)) result.receipts)))
   | Run_command {command; mode} ->

@@ -42,6 +42,10 @@ val read_journal : t -> session_id:string -> journal_entry list
     [seq]. Nonpositive limits yield an empty list. *)
 val recent_journal : t -> session_id:string -> limit:int -> journal_entry list
 val read_journal_after : t -> session_id:string -> seq:int -> journal_entry list
+
+(** Newest first. Apply the kind filter before the limit. *)
+val recent_activity : t -> session_id:string -> kinds:string list -> limit:int -> journal_entry list
+
 val fork_session :
   t ->
   from_session_id:string ->
@@ -97,3 +101,10 @@ val settle_undo : t -> session_id:string -> id:string -> unit
 val settle_edits :
   t -> session_id:string -> event:(string * string) ->
   (string * Rel_path.t * Content_digest.t * Content_digest.t) list -> unit
+
+type retention = { max_entries:int; max_bytes:int }
+val prune_inspections : t -> retention -> unit
+(* Commit the redacted inspection and its enclosing settlement together. *)
+val append_inspection : t -> session_id:string -> events:(string * string) list ->
+  id:string -> metadata:string -> content:string -> limits:retention -> unit
+val inspection_contents : t -> (id:string -> digest:string -> string option)

@@ -1,4 +1,11 @@
+type display =
+  | Model_result
+  | Read_contents of string
+  | Applied_patch of string list
+  | Captured of { command : string; pty : bool; capture : Workspace_tools.cmd_result }
+
 type dispatch_outcome = {
+  display : display;
   ok : bool;
   summary : string;
   detail : string;
@@ -7,6 +14,7 @@ type dispatch_outcome = {
   target_rel_path : string option;
 }
 
+val decode : name:string -> string -> (Laccolith_core.Tool_registry.call,string) result
 val classify_risk : string -> Laccolith_core.State_machine.risk_class
 val extract_json_string : string -> string -> string option
 val execute_read : Workspace_tools.host_ctx -> name:string -> arguments_json:string -> dispatch_outcome

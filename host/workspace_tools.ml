@@ -2,9 +2,13 @@ open Laccolith_core.Types
 include Mutation_support
 
 type cmd_result = {
+  duration_ms : int;
   exit_code : int;
   timed_out : bool;
   cleanup_observed : bool;
+  stdout : string;
+  stderr : string;
+  truncated : bool;
   inline_stdout : string;
   inline_stderr : string;
   spilled_cas : Content_digest.t option;
@@ -33,12 +37,14 @@ let run_approved_argv ?operation_id ?(pty=false) ctx ~argv ~timeout_ms ~inline_l
         ~session_id:ctx.session_id ~id ~origin ~pty ~argv ~timeout_ms ~max_output_bytes in
       let record state = let kind,payload = Process_record.encode admission state in append ctx kind payload in
       record Admitted;
+      let started = Unix.gettimeofday () in
       match
         (if pty then Laccolith_sys.Proc.run_pty else Laccolith_sys.Proc.run) ~cwd:ctx.workspace_root
           ~argv:(Array.of_list argv) ~timeout_ms ~max_output_bytes
       with
       | Error e -> record (Unavailable (Native.error_to_string e)); Error (Sys_error e)
       | Ok outcome ->
+          let duration_ms = max 0 (int_of_float ((Unix.gettimeofday () -. started) *. 1000.)) in
           record (Observed {exit_code=outcome.exit_code; timed_out=outcome.timed_out;
             truncated=outcome.truncated; cleanup_observed=outcome.cleanup_observed});
           let redact s = if String.contains s '\000' || not (String.is_valid_utf_8 s) then
@@ -60,9 +66,10 @@ let run_approved_argv ?operation_id ?(pty=false) ctx ~argv ~timeout_ms ~inline_l
           in
           Ok
             {
-              exit_code = outcome.exit_code;
+              duration_ms; exit_code = outcome.exit_code;
               timed_out = outcome.timed_out;
               cleanup_observed = outcome.cleanup_observed;
+              stdout; stderr; truncated=outcome.truncated;
               inline_stdout; inline_stderr;
               spilled_cas;
             })

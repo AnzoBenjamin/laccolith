@@ -38,6 +38,72 @@ scoped to the same workspace, trust epoch, route, endpoint, model and resolved
 credential fingerprint. Common credential patterns are redacted before output
 and persistence as defense in depth; redaction never authorizes disclosure.
 
+### Following a long turn
+
+The conversation keeps a single row for command history. Click it or press
+`Ctrl+O` to inspect a read, applied diff, search result or process output.
+Use Up/Down to select a command, `j`/`k` or the wheel to scroll, and
+Page Up/Page Down to move a page. `Esc` returns to your draft. These controls
+also work while waiting for a model. Approval prompts take priority.
+
+### Planning and reviewing work
+
+Press `Ctrl+T` or type `/plan`. The header keeps progress and the current
+task in view, with a completed item when space permits. The plan opens on
+the current task. Click a task or press Enter to see its reads, edits, runs,
+denials and checks. Esc returns to the same task. In either command list,
+`/` filters command summaries by name or path. Enter keeps the filter and
+Esc clears it. `Ctrl+B` opens the journal and Tab switches sections.
+
+| Plan key | Action |
+|---|---|
+| `a`, then Enter | Add a task. The composer also accepts `/plan add TITLE` |
+| Up/Down or `j`/`k` | Select a task |
+| `J` / `K` | Move the task down or up, keeping its results |
+| `s` / `p` / `b` | Start, return to pending, or mark blocked |
+| `d` / `x` | Mark done or skip remaining work |
+| `r` / Shift+A | Enter review mode or accept the plan and leave review |
+
+For a planning pass, run `/plan review`, press Esc and describe the work.
+The model can inspect the workspace and propose steps. Review pauses
+workspace edits, process execution, local shell escapes, verification and
+worktree changes in this session. It survives restart. Accepting a plan
+grants no permissions and starts no work. Send a follow-up to continue.
+The usual approval prompts still apply.
+
+Trusted tool-capable models can use `update_plan`. Each task keeps its ID
+through reordering. One task can be active at a time. Changes to a plan
+are locked while the model runs. Skipping a task changes its status and
+does not interrupt a running process. Task completion is a progress report.
+Only verification receipts support a check result. Without a native plan,
+the header can display an assistant Markdown checklist.
+
+`laccolith inspect ID` and the final `replay ID --json` record include the
+plan and revision. Plan titles are shared with the same trusted provider
+destination as the conversation. A cancelled or rewound turn that updated
+the plan leaves it local. Use `/plan clear` to start fresh. This retains
+the audit trail, existing results and review mode.
+
+### Retained command output
+
+Resuming opens redacted captures from local host storage. The inspector
+shows numbered reads, applied diffs, process streams and exit details,
+and recorded checks. A PTY can combine streams. Local `!` results survive
+restart under a generic command label to keep shell source out of the
+inspector log. Older sessions can show shorter model results. Missing,
+damaged and evicted bodies are labeled unavailable. Opening a result
+never reruns a tool or sends the capture to a provider.
+
+By default each workspace keeps up to 500 captures and 32 MiB of distinct
+encoded bodies. Set `LACCOLITH_HISTORY_ENTRIES` and
+`LACCOLITH_HISTORY_BYTES` to nonnegative integers. Either limit at zero
+disables retention and prunes existing inspector bodies when the TUI
+opens or the next capture is written. This affects all sessions and forks
+in that workspace. These limits cover the inspector cache only. Journal
+metadata, provider exchanges, process spill artifacts, evidence and undo
+images have separate lifetimes. Redaction covers common patterns and may
+miss secrets. Pruning is logical deletion, without secure erasure.
+
 The TUI also measures display cells for wide Unicode, combining marks and
 common emoji clusters, with narrow terminal fallbacks. Use the reviewed
 headless resume form `laccolith resume ID -p PROMPT --json --review` to answer
@@ -50,8 +116,6 @@ provider returns cached input-token usage. The loopback fixture exercises this
 path; it does not establish live-provider cache behavior.
 
 Eight route-specific dialect paths are implemented for OpenAI Responses, OpenAI
-Chat Completions, Anthropic Messages, Gemini, Vertex Gemini, native LM Studio,
-Bedrock Converse and supervised CLI bridges.
 Chat Completions, Anthropic Messages, Gemini, Vertex Gemini, native LM Studio,
 Bedrock Converse and supervised CLI bridges. Bedrock credentials use explicit
 AWS environment references; Vertex binds project and location in the route;
@@ -97,7 +161,7 @@ laccolith tui --model-timeout-ms 600000
 laccolith -p 'Review the build logs' --json --command-timeout-ms 120000
 ```
 
-While waiting for a model, press `Esc` or `Ctrl+C` in the TUI, even before
+While waiting for a model, press `Esc` in the conversation or `Ctrl+C` anywhere in the TUI, even before
 the first response arrives. Send another prompt immediately or use `/models`
 to switch models. In headless mode, `Ctrl+C` during a model request exits
 with code 5. Resume with `laccolith resume ID`. A local cancellation leaves

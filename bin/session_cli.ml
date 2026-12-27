@@ -17,6 +17,11 @@ let run_sessions () =
               s.status (plain s.workspace_root))
           sessions))
 
+let session_plan entries =
+  match Planning.extend Planning.empty entries with
+  | Ok p -> Planning.snapshot_json p.plan
+  | Error msg -> raise (Configuration_error msg)
+
 let run_replay ~session_id_opt ~json =
   let cwd = Sys.getcwd () in
   let db_path = state_db_path ~workspace_root:cwd in
@@ -40,6 +45,7 @@ let run_replay ~session_id_opt ~json =
           let state = match Engine.replay ~session_id entries with
             | Ok state -> state
             | Error msg -> raise (Configuration_error msg) in
+          let plan = session_plan entries in
           let phase = Laccolith_core.State_machine.phase_to_string state.phase in
           let pending = List.length (Engine.pending entries) in
           let evidence = Verification_log.summaries store entries in
@@ -60,9 +66,9 @@ let run_replay ~session_id_opt ~json =
                 print_newline ())
               entries;
             Printf.printf
-              {|{"schema_version":1,"event":"replay_completed","session_id":"%s","entries":%d,"transcript_items":%d,"phase":"%s","pending_effects":%d,"evidence":%s}|}
+              {|{"schema_version":1,"event":"replay_completed","session_id":"%s","entries":%d,"transcript_items":%d,"phase":"%s","pending_effects":%d,"plan":%s,"evidence":%s}|}
               (Laccolith_provider.Request_builder.json_escape session_id)
-              (List.length entries) (List.length transcript) phase pending (Yojson.Basic.to_string (`List evidence));
+              (List.length entries) (List.length transcript) phase pending (Yojson.Basic.to_string plan) (Yojson.Basic.to_string (`List evidence));
             print_newline ())
           else (
             Printf.printf
@@ -114,6 +120,7 @@ let session_operation session_id action =
           "phase",`String (Laccolith_core.State_machine.phase_to_string state.phase);
           "turn",`Int state.turn_index; "step",`Int state.step_index;
           "pending_effects",`Int (List.length pending); "pending",`List pending;
+          "plan",session_plan entries;
           "evidence",`List (Verification_log.summaries store entries);
           "status",`String (if pending <> [] then "uncertain" else "no_pending_effect")])); None
     | `Resolve id ->

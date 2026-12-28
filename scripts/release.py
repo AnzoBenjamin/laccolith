@@ -44,6 +44,11 @@ def require_version(version: str) -> str:
     return version
 
 
+def require_release_version(version: str) -> str:
+    require(version != "0.1.0-dev", "choose a release version distinct from the development build")
+    return require_version(version)
+
+
 def host_target() -> str:
     system = {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}.get(platform.system())
     machine = platform.machine().lower()
@@ -320,7 +325,7 @@ def main() -> int:
         if args.command in ("package", "assemble"):
             require(re.fullmatch("[0-9a-f]{40}", args.revision), "expected a full Git commit SHA")
         if args.command == "version":
-            require(version != "0.1.0-dev", "choose a release version distinct from the development build")
+            require_release_version(version)
             print(version)
         elif args.command == "inspect":
             print(json.dumps(inspect_cli(args.cli, args.target, version), sort_keys=True))

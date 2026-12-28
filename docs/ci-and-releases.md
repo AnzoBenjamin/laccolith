@@ -1,10 +1,26 @@
 # Continuous integration and releases
 
-[CI](../.github/workflows/ci.yml) runs the development profile on branch
-pushes and pull requests. New commits cancel superseded runs for the same
-branch or pull request. Tags alone do not trigger a release.
-[Release](../.github/workflows/release.yml) runs only from a manual dispatch.
-It uses the release profile and a version compiled into the executable.
+## Merge policy
+
+Open pull requests against `main`. The required **CI gate** runs after the
+workflow checks, native platforms, Arch build and Windows ABI matrix. A
+failed, cancelled or skipped group blocks the gate. Keep the branch up to
+date and use GitHub's merge button after the checks pass. The ruleset
+requires a pull request with zero mandatory reviewers and blocks force
+pushes and deletion.
+
+[CI](../.github/workflows/ci.yml) runs the development profile on pull
+requests into `main`, merge groups, pushes to `main` and manual dispatches.
+A new commit cancels the previous run for that pull request. A feature
+branch without a pull request can be checked with
+`gh workflow run ci.yml --ref BRANCH`. Tags never publish a release.
+
+Inspect failed steps with `gh run view RUN_ID --log-failed`. Each native
+job uploads its validation logs and evidence when validation starts,
+including failures. Inspect the job annotations for runner allocation
+failures. After fixing a code failure, push the fix. For a transient
+runner failure, rerun the failed jobs on the same commit with
+`gh run rerun RUN_ID --failed`. Keep all required checks enabled.
 
 ## Platform checks
 
@@ -14,7 +30,7 @@ It uses the release profile and a version compiled into the executable.
 | Arch Linux rolling | x86-64 | Native development build and full suite in the Arch build image, plus the Linux package in the Arch base image |
 | Debian 13 and Fedora 44 | x86-64 and ARM64 | Linux package with each distribution's runtime libraries |
 | macOS 15 | Intel x86-64 | Native build, full suite, package and unpacked CLI |
-| macOS 26 | Apple Silicon ARM64 | Native build, full suite, package and unpacked CLI with deployment target 15.0 |
+| macOS 15 | Apple Silicon ARM64 | Native build, full suite, package and unpacked CLI with deployment target 15.0 |
 | Windows Server 2025 | x86-64 | Native CLI, filesystem and process fixtures, provider loopback, ConPTY, ZIP and both PowerShell installers |
 | Windows 11 | ARM64 | Native C ABI and package validation |
 | Windows Server 2025 with WSL2 | x86-64 | Linux package inside Ubuntu 24.04, including a WSL2 kernel check |
@@ -50,8 +66,9 @@ metadata. The loopback tests exercise actual HTTP requests in that environment.
 ## Build a release
 
 1. Open [Actions → Release](https://github.com/AnzoBenjamin/laccolith/actions/workflows/release.yml)
-   and select **Run workflow**. Select the branch or tag containing the
-   commit to build.
+   and select **Run workflow**. Use `main` for drafts and publication.
+   Its push CI must have passed on the selected commit. A branch or tag
+   can also be used for an artifacts-only rehearsal.
 2. Enter a version such as `1.2.3` or `1.2.3-rc.1`. Omit the `v` prefix and
    build metadata. A prerelease suffix marks a GitHub release as a prerelease.
 3. Choose the delivery mode and run the workflow. Review the selected commit
@@ -85,8 +102,20 @@ ZIP, both installers and `SHA256SUMS`. The Unix archives contain `laccolith`,
 `README.md` and `BUILD.json`. The ZIP includes `laccolith.exe`, runtime DLLs and
 their notices. The metadata binds the version, target, ABI, Git commit,
 validated source digest and executable digest. GitHub delivery uses the tag
-`v<version>`. A conflicting tag or existing release is never replaced.
-To publish an existing draft, review and publish it through GitHub.
+`v<version>`. Choose an unused version. A matching tag or existing release
+blocks delivery. Jobs for one version are serialized.
+
+The delivery job downloads the assembly by artifact ID and checks the digest
+of `SHA256SUMS` from the assembly job before checking its seven files. It
+creates a draft and downloads the uploaded assets to check them again.
+Only `publish` promotes that draft automatically. A failed upload or check
+can leave a draft. Inspect its commit and compare every asset with the
+Actions bundle before publishing it through GitHub. Issue a new patch
+version to correct a published release. Never replace an existing asset.
+
+Development evidence is retained for 14 days and release evidence for 90.
+The assembled bundle is available for 30 days. Intermediate native archives
+are available for seven days. After they expire, start a new build.
 
 Only the optional GitHub Release job has permission to write repository
 contents. It downloads the assembled files and verifies their checksums

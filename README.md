@@ -22,11 +22,11 @@ to configure a provider. The [installation guide](docs/install.md) covers
 manual downloads, checksums, PATH settings, and platform requirements.
 
 [CI and releases](docs/ci-and-releases.md) describes the Linux distributions,
-macOS and Windows checks. Routine CI runs the development profile. Use
+macOS and Windows checks. Open pull requests against `main`. The required **CI gate** checks the development profile. Use
 [Actions → Release](https://github.com/AnzoBenjamin/laccolith/actions/workflows/release.yml)
 for versioned Linux and macOS archives on x86-64 and ARM64 and a native
 Windows x64 ZIP. The default delivery mode builds an Actions bundle.
-Publication is an explicit choice.
+Drafts and publication require a successful CI run on the selected `main` commit.
 
 ## Run the development build
 

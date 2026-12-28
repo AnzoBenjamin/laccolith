@@ -948,3 +948,19 @@ index-zero content delta. Keep it out of the transcript and usage. Reject
 extra markers, partial frames, error events and other trailing data. A turn
 with any tool calls retains strict terminal validation. Responses framing
 continues to follow ADR-033.
+
+## ADR-036 — Gate main and stage releases from validated builds
+
+Use one required CI check on pull requests into `main`. Require a successful
+result from each group even if a dependency was cancelled or skipped. Keep
+native architecture checks and executable installer tests in the workflow.
+On Windows, wait for the process handles of observed job members and confirm
+job accounting has reached zero before reporting cleanup. An observation
+failure leaves cleanup unconfirmed.
+
+Allow artifact rehearsals on a selected ref. Reserve GitHub release delivery
+for a successful push build of that exact main commit. Rebuild under the
+release profile and verify all five archives against one source digest.
+Bind the write job to the assembly's immutable artifact ID and manifest
+digest. Verify the staged draft's uploaded bytes before publishing. Keep
+manual dispatch, explicit publication and read-only build jobs.

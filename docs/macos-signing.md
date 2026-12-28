@@ -9,9 +9,9 @@ Gatekeeper or organizational policy may block a downloaded ad hoc build.
 The [signing helper](../scripts/ci/macos-sign.sh) checks the staged CLI before
 validation records its SHA-256. It requires a single architecture matching
 the native runner, a macOS deployment target of 15.0, and direct dependencies
-under `/usr/lib/` or `/System/Library/Frameworks/`. CI uses `macos-26` for
-Apple Silicon and `macos-15-intel` for Intel. The deployment target alone
-cannot establish runtime coverage on earlier Apple Silicon systems.
+under `/usr/lib/` or `/System/Library/Frameworks/`. CI uses `macos-15` for
+Apple Silicon and `macos-15-intel` for Intel. Both runners exercise the
+configured minimum OS version.
 
 ## Sign a local build
 

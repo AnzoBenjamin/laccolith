@@ -35,6 +35,11 @@ static void test_console(void) {
     CHECK(GetConsoleCursorInfo(out, &before));
     CHECK(!laccolith_sys_term_enter_raw() && !laccolith_sys_term_enter_raw());
     CHECK(GetConsoleMode(in, &mode) && !(mode & (ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT)));
+    CHECK(mode & ENABLE_VIRTUAL_TERMINAL_INPUT);
+    /* Inject native INPUT_RECORDs without the host rewriting repeats,
+       control characters or arrow keys into its own VT stream. The ConPTY
+       fixture separately drives the normal VT mode through the real CLI. */
+    CHECK(SetConsoleMode(in, mode & ~ENABLE_VIRTUAL_TERMINAL_INPUT));
     CHECK(GetConsoleMode(out, &mode) && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING));
     CHECK(!laccolith_sys_term_write_sync((const uint8_t *)"ok \xe2\x9c\x93", 6));
     CHECK(FlushConsoleInputBuffer(in));
@@ -54,6 +59,9 @@ static void test_console(void) {
     uint8_t key;
     for (size_t i = 0; i < sizeof(expected) - 1; i++) {
         CHECK(!laccolith_sys_term_read_input(500, &key, 1, &n));
+        if (n != 1 || key != (uint8_t)expected[i])
+            fprintf(stderr, "input byte %zu: expected %02x, received %zu bytes (first %02x)\n",
+                    i, (unsigned)(uint8_t)expected[i], n, n ? (unsigned)key : 0);
         CHECK(n == 1 && key == (uint8_t)expected[i]);
     }
     CHECK(!laccolith_sys_term_read_input(5, &key, 1, &n) && n == 0);

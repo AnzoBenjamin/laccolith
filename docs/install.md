@@ -39,7 +39,7 @@ your local build before using `--force` or `-Force` to replace it.
 | `linux-x86_64` | 64-bit Intel or AMD Linux, including x64 WSL2 | glibc, libcurl.so.4, libsqlite3.so.0, libzstd.so.1 |
 | `linux-arm64` | 64-bit Arm Linux | Same libraries built for AArch64 |
 | `macos-x86_64` | Intel Mac, macOS 15 or later | System curl and SQLite libraries |
-| `macos-arm64` | Apple Silicon, deployment target macOS 15, CI runner macOS 26 | System curl and SQLite libraries |
+| `macos-arm64` | Apple Silicon, macOS 15 or later | System curl and SQLite libraries |
 | `windows-x86_64` | x64 Windows, CI runner Windows Server 2025 | Bundled libcurl and runtime DLLs. Keep them beside `laccolith.exe`. |
 
 Linux builds use Ubuntu 24.04 and require a compatible glibc distribution.

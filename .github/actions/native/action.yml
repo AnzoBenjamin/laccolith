@@ -80,6 +80,7 @@ runs:
       with:
         name: evidence-${{ inputs.platform }}-${{ inputs.target }}-${{ inputs.version && 'release' || 'dev' }}
         path: ${{ runner.temp }}/laccolith-ci/evidence/
+        retention-days: ${{ inputs.version && 90 || 14 }}
         if-no-files-found: error
 
     - name: Package the tested binary and smoke-test the unpacked archive

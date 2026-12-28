@@ -283,17 +283,59 @@ static int winproc_wait(HANDLE process, uint32_t timeout_ms,
     }
 }
 
-/* A signalled leader alone is insufficient. Confirm there are no active
-   processes left in the job, including descendants that closed stdio. */
+/* Job accounting can reach zero before a terminated process handle is
+   signalled. Pin the current members before termination, while we can still
+   enumerate them, then wait on those handles as well as checking the job. */
+static JOBOBJECT_BASIC_PROCESS_ID_LIST *winproc_members(HANDLE job) {
+    for (DWORD capacity = 16; capacity <= 65536; capacity *= 2) {
+        DWORD bytes = sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) +
+                      (capacity - 1) * sizeof(ULONG_PTR);
+        JOBOBJECT_BASIC_PROCESS_ID_LIST *ids = malloc(bytes);
+        if (!ids) return NULL;
+        BOOL ok = QueryInformationJobObject(job, JobObjectBasicProcessIdList,
+                                             ids, bytes, NULL);
+        DWORD error = GetLastError();
+        if (ok && ids->NumberOfProcessIdsInList == ids->NumberOfAssignedProcesses)
+            return ids;
+        free(ids);
+        if (!ok && error != ERROR_MORE_DATA) break;
+    }
+    return NULL;
+}
+
+static int winproc_join(HANDLE process, ULONGLONG start) {
+    ULONGLONG elapsed = GetTickCount64() - start;
+    DWORD remaining = elapsed >= 2000 ? 0 : (DWORD)(2000 - elapsed);
+    return WaitForSingleObject(process, remaining) == WAIT_OBJECT_0;
+}
+
 static int winproc_cleanup(HANDLE job, HANDLE leader) {
-    TerminateJobObject(job, 1);
-    if (WaitForSingleObject(leader, 2000) != WAIT_OBJECT_0) return 0;
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *ids = winproc_members(job);
+    DWORD count = ids ? ids->NumberOfProcessIdsInList : 0;
+    HANDLE *members = count ? calloc(count, sizeof(HANDLE)) : NULL;
+    int observed = ids != NULL && (!count || members != NULL);
+    for (DWORD i = 0; members && i < count; i++) {
+        DWORD pid = (DWORD)ids->ProcessIdList[i];
+        if (pid == GetProcessId(leader)) continue;
+        members[i] = OpenProcess(SYNCHRONIZE, FALSE, pid);
+        if (!members[i] && GetLastError() != ERROR_INVALID_PARAMETER) observed = 0;
+    }
+    free(ids);
+    /* Never skip termination if we could not acquire observation handles. */
     ULONGLONG start = GetTickCount64();
+    if (!TerminateJobObject(job, 1)) observed = 0;
+    if (!winproc_join(leader, start)) observed = 0;
+    for (DWORD i = 0; members && i < count; i++) {
+        if (members[i] && !winproc_join(members[i], start)) observed = 0;
+        winproc_close(&members[i]);
+    }
+    free(members);
+    /* Also cover descendants created between the snapshot and termination. */
     do {
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
         if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
                                        &info, sizeof(info), NULL)) return 0;
-        if (info.ActiveProcesses == 0) return 1;
+        if (info.ActiveProcesses == 0) return observed;
         Sleep(5);
     } while (GetTickCount64() - start < 2000);
     return 0;

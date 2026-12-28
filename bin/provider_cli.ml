@@ -7,15 +7,15 @@ let print_capabilities_json (c : Laccolith_sys.capabilities) =
     c.is_tty c.term_cols c.term_rows;
   print_newline ()
 
-let print_doctor ~(timeouts : Laccolith_host.Agent_timeouts.t) (c : Laccolith_sys.capabilities) =
+let print_doctor ?provider ~(timeouts : Laccolith_host.Agent_timeouts.t) (c : Laccolith_sys.capabilities) =
   let mark b = if b then "✓" else "✗" in
   let cwd = Sys.getcwd () in
-  let route = active_route () and proj_status = project_status ~workspace_root:cwd in
+  let route = active_route ?name:provider () and proj_status = project_status ~workspace_root:cwd in
   let _, instr_files = build_session_prefix ~workspace_root:cwd in
-  Printf.printf "◆ laccolith %s (OCaml 5 + Zig laccolith-sys ABI v%d)\n"
-    version c.abi_version;
-  Printf.printf "  %s POSIX openat/O_NOFOLLOW write fence\n"
-    (mark c.has_openat_nofollow);
+  Printf.printf "◆ laccolith %s (OCaml 5 + %s laccolith-sys ABI v%d)\n"
+    version (if Sys.win32 then "Win32" else "Zig") c.abi_version;
+  if Sys.win32 then print_endline "  · Windows handle-relative workspace access · reparse points refused"
+  else Printf.printf "  %s POSIX openat/O_NOFOLLOW write fence\n" (mark c.has_openat_nofollow);
   Printf.printf "  %s PTY (pipe mode available)\n" (mark c.has_pty);
   Printf.printf "  %s SGR mouse\n" (mark c.has_vt_mouse);
   Printf.printf "  · terminal: %s (%dx%d)\n"

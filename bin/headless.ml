@@ -10,14 +10,14 @@ let read_all_stdin () =
    with End_of_file -> ());
   String.trim (Buffer.contents buf)
 
-let run_headless ~timeouts ?(review=false) ?reexecution_scope ?resume ~prompt ~json () =
+let run_headless ?provider ~timeouts ?(review=false) ?reexecution_scope ?resume ~prompt ~json () =
   let open Laccolith_core in
   let open Laccolith_agents in
   let open Laccolith_provider in
   let open Laccolith_host in
   let prompt = if prompt = "-" then read_all_stdin () else prompt in
   let cwd = Sys.getcwd () in
-  let selection = resolve_model (active_route ()) in
+  let selection = resolve_model (active_route ?name:provider ()) in
   (match selection.selection_error with
    | Some msg -> raise (Configuration_error ("model selection failed: " ^ msg))
    | None -> ());

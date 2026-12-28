@@ -154,6 +154,27 @@ let mutate_path rel_path run =
   if String.contains rel_path '\000' then Error Invalid_path
   else match run () with 0 -> Ok () | rc -> Error (decode_err rc)
 
+module Windows = struct
+  external raw_private_dir : string -> int = "caml_laccolith_win_private_dir"
+  external raw_check_owner : string -> bool -> int = "caml_laccolith_win_check_owner"
+  external raw_identity : string -> int * string = "caml_laccolith_win_identity"
+  external raw_random : bytes -> int = "caml_laccolith_win_random"
+
+  let private_dir path = mutate_path path (fun () -> raw_private_dir path)
+  let check_owner path ~is_dir = mutate_path path (fun () -> raw_check_owner path is_dir)
+  let identity path =
+    if String.contains path '\000' then Error Invalid_path
+    else match raw_identity path with
+      | 0, id -> Ok id
+      | code, _ -> Error (decode_err code)
+  let random n =
+    if n < 1 || n > 65536 then Error Invalid_path else
+    let data = Bytes.create n in
+    match raw_random data with
+    | 0 -> Ok (Bytes.unsafe_to_string data)
+    | code -> Error (decode_err code)
+end
+
 let unlink_nofollow dirfd ~rel_path =
   mutate_path rel_path (fun () -> raw_unlink dirfd rel_path)
 
@@ -182,29 +203,55 @@ module Proc = struct
     int * int * bool * bool * bool * string * string * bool
     = "caml_laccolith_sys_run_process"
 
+  let separator = if Sys.win32 then ';' else ':'
+
   let search_path () =
-    Option.value ~default:"/usr/bin:/bin" (Sys.getenv_opt "PATH")
-    |> String.split_on_char ':' |> List.filter (fun p -> not (Filename.is_relative p))
+    Option.value ~default:(if Sys.win32 then "" else "/usr/bin:/bin") (Sys.getenv_opt "PATH")
+    |> String.split_on_char separator
+    |> List.filter (fun p -> not (Filename.is_relative p) &&
+       (not Sys.win32 || (String.length p >= 3 && p.[1] = ':' && List.mem p.[2] ['\\';'/'])))
+
+  let system_path name =
+    search_path () |> List.map (fun dir -> Filename.concat dir name)
+    |> List.find_opt (fun path ->
+      try
+        if not Sys.win32 then Unix.access path [Unix.X_OK];
+        (Unix.stat path).st_kind = Unix.S_REG
+      with Unix.Unix_error _ -> false)
+
+  let resolve ~cwd name =
+    if Sys.win32 then (
+      let name = if Filename.extension name = "" then name ^ ".exe" else name in
+      if String.lowercase_ascii (Filename.extension name) <> ".exe" then None
+      else if not (Filename.is_relative name) then Some name
+      else if String.contains name '/' || String.contains name '\\'
+        then Some (Filename.concat cwd name)
+      else system_path name)
+    else if String.contains name '/' then Some name else system_path name
 
   let executable name =
-    if String.contains name '/' then name
-    else
-      search_path () |> List.map (fun dir -> Filename.concat dir name)
-      |> List.find_opt (fun path ->
-        try Unix.access path [Unix.X_OK]; (Unix.stat path).st_kind = Unix.S_REG
-        with Unix.Unix_error _ -> false)
-      |> Option.value ~default:"/dev/null/unavailable"
+    resolve ~cwd:(Sys.getcwd ()) name
+    |> Option.value ~default:(if Sys.win32 then "" else "/dev/null/unavailable")
 
-  let environment () = [| "PATH=" ^ String.concat ":" (search_path ()); "LANG=C";
-    "CI=1"; "NO_COLOR=1"; "GIT_PAGER=cat"; "GIT_TERMINAL_PROMPT=0"; "TERM=dumb" |]
+  let environment () =
+    let windows_base =
+      if Sys.win32 then
+        ["SystemRoot";"WINDIR";"TEMP";"TMP"] |> List.filter_map (fun key ->
+          Option.map (fun value -> key ^ "=" ^ value) (Sys.getenv_opt key))
+      else [] in
+    Array.of_list (["PATH=" ^ String.concat (String.make 1 separator) (search_path ()); "LANG=C";
+      "CI=1"; "NO_COLOR=1"; "GIT_PAGER=cat"; "GIT_TERMINAL_PROMPT=0"; "TERM=dumb"] @ windows_base)
 
   let run_mode lock_fd pty should_cancel ~cwd ~argv ~timeout_ms ~max_output_bytes =
     if Array.length argv = 0 || max_output_bytes < 0 || timeout_ms <= 0 || timeout_ms > 0x7fffffff
        || String.contains cwd '\000' || Array.exists (fun s -> String.contains s '\000') argv
     then Error Invalid_path
     else
+      match resolve ~cwd argv.(0) with
+      | None when Sys.win32 -> Error Not_found
+      | program ->
       let argv = Array.copy argv in
-      argv.(0) <- executable argv.(0);
+      argv.(0) <- Option.value ~default:"/dev/null/unavailable" program;
       let env = environment () in
       let rc, exit_code, timed_out, truncated, cleanup_observed, stdout, stderr, cancelled =
         raw_run cwd argv timeout_ms max_output_bytes (pty, env, lock_fd, should_cancel)

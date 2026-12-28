@@ -86,8 +86,14 @@ let frame m lines =
 let header m =
   let p = Theme.of_mode m.theme_mode and g = Glyphs.of_tier m.glyph_tier in
   let mode = if m.cols < 68 then "" else "  " ^ g.edit_direct ^ " " ^ printable m.mutation_mode in
-  let right = shorten ~width:(m.cols/2) (printable m.model_label ^ mode) in
   let brand = if m.cols < 50 then g.brand else g.brand ^ " laccolith" in
+  let budget = m.cols - cells brand - 12 in
+  let provider = printable m.provider_label and model = printable m.model_label in
+  let route = if provider="" then shorten ~width:budget model else
+    let room = budget - 3 in
+    let provider = shorten ~width:(room - min (cells model) (room / 2)) provider in
+    provider ^ " · " ^ shorten ~width:(room - cells provider) model in
+  let right = if cells route + cells mode <= budget then route ^ mode else route in
   let room = m.cols - cells brand - cells right - 7 in
   let name = shorten ~width:room (printable m.workspace_label) in
   let gap = String.make (max 1 (room-cells name+1)) ' ' in
@@ -132,8 +138,8 @@ let render_stream m =
           push ""
       | Chat_assistant txt ->
           push
-            (Printf.sprintf "  %s%s%s %s%s" p.bold p.ok g.brand m.model_label
-               p.reset);
+            (* A settled reply may predate the current model or provider. *)
+            (Printf.sprintf "  %s%s%s Assistant%s" p.bold p.ok g.brand p.reset);
           List.iter push (render_markdown_lines p ~width:content_w (Checklist.compact txt));
           push "")
     m.messages;
@@ -218,31 +224,33 @@ let render_stream m =
   let stream = List.rev !vlines in
   vlines := [];
 
-  (* Interactive /models Picker Overlay *)
-  if m.models_picker_open then (
-    let matches = filter_models m.models_query m.available_models in
+  Option.iter (fun picker ->
+    let title, active, details, click = match picker with
+      | Models -> "Models", original.model_label, m.model_details, (fun id -> Click_model id)
+      | Providers routes -> "Providers", original.provider_label, routes, (fun id -> Click_provider id) in
+    let matches = picker_matches m in
     let total = List.length matches in
     let window_size = max 1 (min 10 (m.rows - 9)) in
     let start_idx =
-      if m.models_selected >= window_size then m.models_selected - window_size + 1
+      if m.picker_selected >= window_size then m.picker_selected - window_size + 1
       else 0
     in
     push
-      (Printf.sprintf "  %s╭─ Models (%d matching): %s_%s" p.border_focus total
-         (printable m.models_query) p.reset);
+      (Printf.sprintf "  %s╭─ %s (%d matching): %s_%s" p.border_focus title total
+         (tail ~width:(m.cols - 29) (printable m.picker_query)) p.reset);
     if total = 0 then
       push
-        (Printf.sprintf "  %s│%s %s(no models loaded or matching)%s"
+        (Printf.sprintf "  %s│%s %sNo matches%s"
            p.border_focus p.reset p.muted p.reset)
     else
       matches
       |> List.iteri (fun idx id ->
              if idx >= start_idx && idx < start_idx + window_size then
-               let is_sel = idx = m.models_selected in
-               let is_cur = id = m.model_label in
+               let is_sel = idx = m.picker_selected in
+               let is_cur = id = active in
                let marker = if is_sel then "▸" else " " in
                let cur_tag = if is_cur then " (active)" else "" in
-               let detail = Option.value ~default:"" (List.assoc_opt id m.model_details) in
+               let detail = Option.value ~default:"" (List.assoc_opt id details) in
                let color = if is_sel then p.bold ^ p.accent else "" in
                push
                  ~mk_hitboxes:(fun mr ->
@@ -251,15 +259,15 @@ let render_stream m =
                        row = mr;
                        col_start = 3;
                        col_end = m.cols;
-                       action = Click_model id;
+                       action = click id;
                      };
                    ])
                  (Printf.sprintf "  %s│%s %s%s %s%s%s%s" p.border_focus p.reset
-                    color marker (printable id) (if detail = "" then "" else " · " ^ printable detail)
-                    cur_tag p.reset));
+                    color marker (printable id) cur_tag
+                    (if detail = "" then "" else " · " ^ printable detail) p.reset));
     push
-      (Printf.sprintf "  %s╰─ [↑/↓ select · Enter switch · Esc close]%s"
-         p.border_focus p.reset));
+      (Printf.sprintf "  %s╰─ ↑/↓  Enter switch  Esc back%s"
+         p.border_focus p.reset)) m.picker;
 
   if m.palette_open then (
     let matches = filter_commands m.palette_query in
@@ -268,7 +276,9 @@ let render_stream m =
     let size = min 5 (max 1 (m.rows / 4 - 1)) in
     push (Printf.sprintf "  %sCommands  %d%s  %s_%s" p.accent total p.reset
       (tail ~width:(m.cols-21) (printable m.palette_query)) p.reset);
-    if total=0 then push "  No matches" else
+    if provider_argument m.palette_query then
+      push "  Enter to switch for this session"
+    else if total=0 then push "  No matches" else
     Inspection.window ~size ~index matches |> List.iter (fun (i,(cmd,desc)) ->
       let active = Some i = m.palette_selected in
       let rail = if active then g.rail_active else g.rail_settled in
@@ -312,7 +322,7 @@ let render_stream m =
     let hud = Inspection.line ~mk_hitboxes ("  " ^ p.muted ^ usage ^ String.make pad ' ' ^
       controls ^ p.reset) in
     if m.palette_open then List.rev !vlines
-    else if m.models_picker_open then List.rev !vlines @ List.map Inspection.line flash
+    else if m.picker<>None then List.rev !vlines @ List.map Inspection.line flash
     else List.map Inspection.line flash @
       (if m.cards <> [] then Inspection.commands_strip m else if m.rows>=16 then [rule] else []) @
       [Inspection.line composer;hud]
@@ -324,7 +334,7 @@ let render_stream m =
   let visible = List.filteri (fun i _ -> i>=first && i<first+height) stream in
   let pad = List.init (max 0 (height-List.length visible)) (fun _ -> Inspection.line "") in
   let original =
-    if m.approval<>None || m.models_picker_open || m.palette_open then original
+    if m.approval<>None || m.picker<>None || m.palette_open then original
     else {original with scroll_offset=first; auto_scroll=first=max_scroll} in
   frame original (header_lines @ visible @ pad @ footer_lines)
 

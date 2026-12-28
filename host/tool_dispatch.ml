@@ -164,6 +164,8 @@ let command_plan mode cmd =
         Ok (argv, repeat, "argv: " ^ String.concat " " (List.map (Printf.sprintf "%S") argv))
     | Unsafe_shell ((Empty_command | Invalid_control_character | Unclosed_quote) as reason) ->
         Error (Shell_policy.unsafe_reason_to_string reason)
+    | Unsafe_shell _ when Sys.win32 ->
+        Error "Windows requires an explicit executable and arguments. Implicit shell syntax is unavailable."
     | Unsafe_shell reason ->
         Ok (["/bin/sh"; "-c"; cmd], Once, "/bin/sh -c · " ^ Shell_policy.unsafe_reason_to_string reason) in
   Ok (argv, repeat, ["$ " ^ cmd; note])

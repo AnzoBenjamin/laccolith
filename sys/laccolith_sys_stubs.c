@@ -10,11 +10,16 @@
 #include <sqlite3.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#include "windows_files.h"
+#else
 #include <pthread.h>
 #include <fcntl.h>
-#include <errno.h>
 #include <sys/file.h>
 #include <unistd.h>
+#endif
 #include <string.h>
 
 #include "laccolith_sys.h"
@@ -160,6 +165,9 @@ CAMLprim value caml_laccolith_sys_unlink_nofollow(value dirfd, value path) {
 /* Use a new open file description for each attempt. A dup would share the
    lock with another caller using the same workspace handle. */
 CAMLprim value caml_laccolith_sys_try_lock(value dirfd) {
+#ifdef _WIN32
+    return Val_int(laccolith_win_try_lock(Int_val(dirfd)));
+#else
     int fd = openat(Int_val(dirfd), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return Val_int(-1);
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -167,6 +175,7 @@ CAMLprim value caml_laccolith_sys_try_lock(value dirfd) {
         return Val_int(-1);
     }
     return Val_int(fd);
+#endif
 }
 
 /* These pointers refer to CAMLparam/CAMLlocal roots on the calling thread.
@@ -458,12 +467,31 @@ static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata
     return ctx->cancel.cancelled ? 0 : total;
 }
 
-static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
 static CURLcode curl_startup = CURLE_FAILED_INIT;
+
+#ifdef _WIN32
+static INIT_ONCE curl_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_curl(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+    (void)once; (void)parameter; (void)context;
+    curl_startup = curl_global_init(CURL_GLOBAL_DEFAULT);
+    return TRUE;
+}
+
+static int ensure_curl(void) {
+    return InitOnceExecuteOnce(&curl_once, init_curl, NULL, NULL) != 0;
+}
+#else
+static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
 
 static void init_curl(void) {
     curl_startup = curl_global_init(CURL_GLOBAL_DEFAULT);
 }
+
+static int ensure_curl(void) {
+    return pthread_once(&curl_once, init_curl) == 0;
+}
+#endif
 
 static struct curl_slist *copy_headers(value headers) {
     struct curl_slist *list = NULL;
@@ -513,7 +541,7 @@ static CURLcode http_transfer(const char *url, struct curl_slist *headers,
                               const char *body, size_t body_len, long timeout_ms,
                               curl_write_callback write_cb, void *sink, cancel_ctx_t *cancel,
                               long *http_status, char errbuf[CURL_ERROR_SIZE]) {
-    if (pthread_once(&curl_once, init_curl) != 0) return CURLE_FAILED_INIT;
+    if (!ensure_curl()) return CURLE_FAILED_INIT;
     if (curl_startup != CURLE_OK) return curl_startup;
     CURL *curl = curl_easy_init();
     if (!curl) return CURLE_FAILED_INIT;
@@ -650,6 +678,7 @@ CAMLprim value caml_laccolith_http_get(
 
 /* --- Terminal Raw Mode, SGR Mouse & Synchronized Output --- */
 
+#ifndef _WIN32
 #include <poll.h>
 #include <termios.h>
 #include <unistd.h>
@@ -737,6 +766,8 @@ int32_t laccolith_sys_term_read_input(
     return LACCOLITH_OK;
 }
 
+#endif
+
 CAMLprim value caml_laccolith_term_enter_raw(value v_unit) {
     CAMLparam1(v_unit);
     CAMLreturn(Val_int((int)laccolith_sys_term_enter_raw()));
@@ -773,8 +804,10 @@ CAMLprim value caml_laccolith_term_read_input(value v_timeout_ms) {
     CAMLreturn(v_result);
 }
 
+#ifndef _WIN32
 #include <dirent.h>
 #include <sys/stat.h>
+#endif
 
 /* Each step starts from the previously opened directory. Return file kind
    and executable bit from fstatat so callers need no pathname traversal. */
@@ -783,6 +816,25 @@ CAMLprim value caml_laccolith_sys_directory(value root, value rel, value create)
     CAMLlocal5(result, entries, pair, name, cell);
     int rc = 0;
     entries = Val_emptylist;
+#ifdef _WIN32
+    laccolith_win_entry *items = NULL;
+    size_t count = 0;
+    if (strlen(String_val(rel)) != caml_string_length(rel)) rc = LACCOLITH_ERR_INVALID_PATH;
+    else rc = laccolith_win_directory(Int_val(root), String_val(rel), Bool_val(create), &items, &count);
+    if (rc == LACCOLITH_OK) {
+        for (size_t i = 0; i < count; ++i) {
+            name = caml_copy_string(items[i].name);
+            pair = caml_alloc_tuple(2);
+            Store_field(pair, 0, name);
+            Store_field(pair, 1, Val_int(items[i].kind));
+            cell = caml_alloc(2, 0);
+            Store_field(cell, 0, pair);
+            Store_field(cell, 1, entries);
+            entries = cell;
+        }
+    }
+    laccolith_win_free_entries(items, count);
+#else
     const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
     int fd = openat(Int_val(root), ".", flags);
     char *path = strdup(String_val(rel));
@@ -836,8 +888,50 @@ CAMLprim value caml_laccolith_sys_directory(value root, value rel, value create)
 done:
     free(path);
     if (fd >= 0) close(fd);
+#endif
     result = caml_alloc_tuple(2);
     Store_field(result, 0, Val_int(rc));
     Store_field(result, 1, entries);
     CAMLreturn(result);
+}
+
+/* NTFS ownership and stable workspace facts cross the same private host
+   boundary. A path never grants authority simply by being canonical. */
+CAMLprim value caml_laccolith_win_private_dir(value path) {
+#ifdef _WIN32
+    return Val_int(laccolith_win_private_dir(String_val(path)));
+#else
+    (void)path; return Val_int(LACCOLITH_ERR_UNAVAILABLE);
+#endif
+}
+
+CAMLprim value caml_laccolith_win_check_owner(value path, value is_dir) {
+#ifdef _WIN32
+    return Val_int(laccolith_win_check_owner(String_val(path), Bool_val(is_dir)));
+#else
+    (void)path; (void)is_dir; return Val_int(LACCOLITH_ERR_UNAVAILABLE);
+#endif
+}
+
+CAMLprim value caml_laccolith_win_identity(value path) {
+    CAMLparam1(path);
+    CAMLlocal2(pair, id);
+    char buf[64] = {0};
+    int rc = LACCOLITH_ERR_UNAVAILABLE;
+#ifdef _WIN32
+    rc = laccolith_win_identity(String_val(path), buf);
+#endif
+    id = caml_copy_string(buf);
+    pair = caml_alloc_tuple(2);
+    Store_field(pair, 0, Val_int(rc));
+    Store_field(pair, 1, id);
+    CAMLreturn(pair);
+}
+
+CAMLprim value caml_laccolith_win_random(value bytes) {
+#ifdef _WIN32
+    return Val_int(laccolith_win_random(Bytes_val(bytes), caml_string_length(bytes)));
+#else
+    (void)bytes; return Val_int(LACCOLITH_ERR_UNAVAILABLE);
+#endif
 }

@@ -22,6 +22,9 @@ version=${archive#laccolith-}
 version=${version%-"$target".tar.gz}
 cd "$work"
 test -x "$dir/laccolith"
+if [[ $(uname -s) == Darwin ]]; then
+  codesign --verify --strict --verbose=2 "$dir/laccolith"
+fi
 test -s "$dir/BUILD.json"
 test -s "$dir/README.md"
 test "$("$dir/laccolith" --version)" = "laccolith $version (sys-abi 5)"

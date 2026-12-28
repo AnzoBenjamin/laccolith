@@ -1,3 +1,5 @@
+# Release evidence compares the same tracked bytes across Windows and POSIX.
+* text=auto eol=lf
 # Git for Windows may otherwise convert scripts invoked through WSL.
 *.sh text eol=lf
 *.ml text eol=lf

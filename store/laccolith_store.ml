@@ -148,10 +148,27 @@ let with_runtime mgr f =
     Eio.Fiber.with_binding runtime rt (fun () ->
       Fun.protect ~finally:(fun () -> List.iter close_store rt.stores) f))
 
-(* The host supplies its private state directory outside the workspace. Set
-   restrictive permissions at creation, before SQLite creates any sidecars. *)
+(* On Windows the database and SQLite's auxiliary files inherit the directory
+   DACL. Check any existing files before SQLite can recover a pending journal,
+   then check the files SQLite created before handing the store to the host. *)
+let check_windows_database ~created path =
+  let check path ~is_dir ~optional =
+    match Laccolith_sys.Windows.check_owner path ~is_dir with
+    | Ok () -> ()
+    | Error Not_found when optional -> ()
+    | Error _ -> failwith "unsafe host database or sidecar"
+  in
+  check (Filename.dirname path) ~is_dir:true ~optional:false;
+  check path ~is_dir:false ~optional:(not created);
+  List.iter (fun suffix -> check (path ^ suffix) ~is_dir:false ~optional:true)
+    ["-wal"; "-shm"; "-journal"]
+
+let file_database path = path <> ":memory:" && path <> ""
+
 let open_database path =
-  if path <> ":memory:" && path <> "" then (
+  if file_database path then (
+    if Sys.win32 then check_windows_database ~created:false path
+    else
     match Unix.openfile path [O_CREAT; O_EXCL; O_WRONLY; O_CLOEXEC] 0o600 with
     | fd -> Unix.close fd
     | exception Unix.Unix_error (Unix.EEXIST, _, _) ->
@@ -173,6 +190,7 @@ let open_store ~db_path =
       let db = open_database db_path in
       Fun.protect ~finally:(fun () -> Sql.close_db db) (fun () ->
         init_schema db;
+        if Sys.win32 && file_database db_path then check_windows_database ~created:true db_path;
         Promise.resolve_ok signal ();
         let rec loop () = match Eio.Stream.take queue with
           | Job handle -> handle db; loop ()
@@ -204,11 +222,20 @@ let send_batch store statements =
 let send_exec store ~sql ~params = send_batch store [sql, params]
 let send_query store ~sql ~params = submit store (fun db -> Sql.query db ~sql ~params)
 
+(* GetFinalPathNameByHandle, used by Unix.realpath on Windows, resolves case
+   and short-name aliases. Keep the displayed path in ordinary DOS notation. *)
+let session_root path =
+  if not Sys.win32 then path
+  else
+    let full = Unix.realpath path in
+    if String.starts_with ~prefix:"\\\\?\\" full then String.sub full 4 (String.length full - 4)
+    else full
+
 let create_session store ~session_id ~workspace_root =
   send_exec store
     ~sql:
       "INSERT OR IGNORE INTO sessions (id, workspace_root, created_at, status) VALUES (?, ?, ?, ?)"
-    ~params:[| session_id; workspace_root; now_iso (); "active" |]
+    ~params:[| session_id; session_root workspace_root; now_iso (); "active" |]
 
 let list_sessions store =
   let rows =
@@ -235,7 +262,7 @@ let latest_session_id store ~workspace_root =
     send_query store
       ~sql:
         "SELECT id FROM sessions WHERE workspace_root = ? AND id NOT LIKE 'verify-%' ORDER BY rowid DESC LIMIT 1"
-      ~params:[| workspace_root |]
+      ~params:[| session_root workspace_root |]
   in
   match rows with
   | [ r ] when Array.length r >= 1 -> Some r.(0)
@@ -254,7 +281,7 @@ let append_event store ~session_id ~kind ~payload =
 
 let session_exists store ~workspace_root ~session_id =
   send_query store ~sql:"SELECT 1 FROM sessions WHERE id=? AND workspace_root=?"
-    ~params:[|session_id; workspace_root|] <> []
+    ~params:[|session_id; session_root workspace_root|] <> []
 
 let select_journal =
   "SELECT seq,session_id,kind,payload,created_at FROM journal_events WHERE session_id = ? "
@@ -300,7 +327,7 @@ let fork_session store ~from_session_id ~new_session_id ~workspace_root
     | None -> true | Some limit -> e.seq <= limit) entries in
   send_batch store
     (("INSERT INTO sessions (id,workspace_root,created_at,status) VALUES (?,?,?,?)",
-      [|new_session_id; workspace_root; now_iso (); "active"|]) ::
+      [|new_session_id; session_root workspace_root; now_iso (); "active"|]) ::
      (* Forks copy history only, not receipts, undo rights or private bytes. *)
      List.map (fun e -> journal_row ~projected:true new_session_id (e.kind, e.payload)) kept);
   List.length kept

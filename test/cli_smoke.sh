@@ -22,6 +22,10 @@ expect_status() {
   fi
 }
 
+# Bare interactive invocation is covered with a PTY in session_fixture.py.
+# A redirected command must remain a diagnostic and never open a session.
+run </dev/null | grep 'workspace trust: not granted' >/dev/null
+run --help | grep 'Open the interactive terminal' >/dev/null
 expect_status 2 init
 expect_status 2 init --provider ollama --provider openai
 expect_status 2 provider add ambiguous

@@ -1425,7 +1425,7 @@ let test_index_tools_and_tui_polish () =
         [ "claude-sonnet-5-6"; "claude-opus-5-6"; "gpt-6-astra"; "gemini-4-neon" ];
       model_limits = ["gpt-6-astra", Context_window 256000; "claude-opus-5-6", Input_limit 8192];
       model_details = ["gpt-6-astra", "ctx 256k · out 16k"];
-      models_picker_open = true;
+      picker = Some Models;
     }
   in
   let m_filt =
@@ -1435,7 +1435,7 @@ let test_index_tools_and_tui_polish () =
   let m_picked = Tui_model.handle_event m_filt Key_enter in
   check "tui /models picker filters and switches model on Enter"
     (m_picked.model_label = "gpt-6-astra" && Tui_model.selected_limit m_picked = Some (Context_window 256000) &&
-     not m_picked.models_picker_open);
+     m_picked.picker = None);
 
   let m_mrend, _ = Tui_model.render m_models in
   let opus_hb =
@@ -1451,7 +1451,7 @@ let test_index_tools_and_tui_polish () =
   let _, input_frame = Tui_model.render m_mclicked in
   check "tui /models picker mouse click switches to an exact input-only limit"
     (m_mclicked.model_label = "claude-opus-5-6" && has_sub input_frame "input ?/8192"
-    && not m_mclicked.models_picker_open);
+    && m_mclicked.picker = None);
 
   ignore
     (Laccolith_sys.Proc.run ~cwd:"/tmp" ~argv:[| "rm"; "-rf"; tmp_dir |]

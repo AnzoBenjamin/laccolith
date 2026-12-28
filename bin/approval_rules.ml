@@ -44,6 +44,7 @@ let scope (ctx : Workspace_tools.host_ctx) (proposal : Tool_dispatch.proposal) =
       if List.mem path Workspace_state.policy_files then None
       else Some {key=Edit path; before=proposal.preimage; after=proposal.postimage;
                  label=Printf.sprintf "Further edits to %S on top of the last result" path}
+  | Exact_argv _ when Sys.win32 -> None
   | Exact_argv (mode, (exe :: _ as argv)) ->
       Option.map (fun (path,digest) ->
         let name = match mode with Tool_dispatch.Pipe -> "pipe" | Pty -> "pty" in

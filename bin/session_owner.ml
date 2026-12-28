@@ -15,9 +15,9 @@ let acquire ~workspace_root ~session_id =
   let module Digest = Laccolith_core.Types.Content_digest in
   let name = Digest.to_hex (Digest.of_string session_id) ^ ".lock" in
   let path = Filename.concat (Workspace_state.directory ~workspace_root) name in
-  let fd = Unix.openfile path [O_CREAT; O_RDWR; O_CLOEXEC] 0o600 in
+  let fd = Workspace_state.open_lock path in
   try
-    Unix.lockf fd F_TLOCK 0;
+    Unix.lockf fd F_TLOCK Workspace_state.lock_length;
     fd
   with exn ->
     Unix.close fd;

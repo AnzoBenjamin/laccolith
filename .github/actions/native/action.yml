@@ -94,6 +94,7 @@ runs:
           --revision "$GITHUB_SHA" --version "$VERSION" --target "$TARGET" --profile "$PROFILE" \
           --output "$RUNNER_TEMP/package"
         bash test/package_smoke.sh "$RUNNER_TEMP/package" "$TARGET"
+        LACCOLITH_TEST_PACKAGE_DIR="$RUNNER_TEMP/package" python3 -B test/install_fixture.py install.sh
 
     - name: Share the tested package with the runtime checks
       if: inputs.package == 'true'

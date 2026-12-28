@@ -11,10 +11,22 @@ let saved_routes () =
   | Ok routes -> routes
   | Error e -> raise (Configuration_error (Laccolith_host.Config_trust.error_to_string e))
 
+(* Respect existing case-sensitive identities. A case-insensitive shorthand
+   is safe only when it selects exactly one saved destination. *)
+let find_route_name (routes : Laccolith_host.Config_trust.user_route list) name =
+  let names = List.map (fun (r : Laccolith_host.Config_trust.user_route) -> r.name) routes in
+  if List.mem name names then Ok name else
+  let folded = String.lowercase_ascii name in
+  match List.filter (fun n -> String.lowercase_ascii n = folded) names with
+  | [exact] -> Ok exact
+  | [] -> Error "no matching saved route"
+  | _ -> Error "ambiguous provider name, use the exact spelling from provider list"
+
 let saved_route name =
-  match List.find_opt (fun (r : Laccolith_host.Config_trust.user_route) -> r.name=name) (saved_routes ()) with
-  | Some r -> r
-  | None -> raise (Configuration_error "no matching saved route")
+  let routes = saved_routes () in
+  match find_route_name routes name with
+  | Error reason -> raise (Configuration_error reason)
+  | Ok exact -> List.find (fun (r : Laccolith_host.Config_trust.user_route) -> r.name=exact) routes
 
 let active_route ?name () =
   let module Builder = Laccolith_provider.Request_builder in

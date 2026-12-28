@@ -14,9 +14,14 @@ and keyboard, and visually unmistakable for Laccolith's evidence-first identity.
 ## Current development controls
 
 `/` starts an exact command; `Ctrl+K` searches the available commands. The
-palette and typed commands share one action table. `/models` opens the model
-picker and `/model NAME` selects directly. Unsupported slash commands stay
-local. `/undo` restores the latest eligible file change, `/rewind` hides the
+palette and typed commands share one action table. `/providers` lists saved
+providers and marks the active provider and saved default. Type to filter by
+name, use the arrows or wheel to move, and press Enter or click a row to
+switch. Esc closes the picker. `/provider CodexFree` selects a saved name
+directly. Exact spelling wins, and a unique case-insensitive match also works.
+`/models` opens the active provider's model picker and `/model NAME` selects
+directly. Unsupported slash commands stay local. `/undo` restores the latest
+eligible file change, `/rewind` hides the
 last conversation turn, and `/fork` starts a new session without approvals.
 `/verify`, `/worktree`, `/publish`, `/discard` and `/revoke` are local actions.
 
@@ -27,7 +32,22 @@ against `input`. `?` denotes a missing limit or usage count; changing models
 clears prior usage, cache and cost indicators. `/untrust` disables workspace
 tools across launches; `/trust` opens the workspace and policy digest review.
 
-A slow initial model lookup or `/models` refresh shows a cancellable status.
+The header and the journal's Workspace tab show the active provider and
+model. Switching affects this session only. Use `laccolith provider set-default NAME`
+to change the default for future launches. A switch resolves the destination's
+configured model, including `auto` discovery, and refreshes its metadata.
+Missing credentials, refused access, cancellation or a failed automatic
+selection keep the previous provider and model. If a switch fails, text typed
+during discovery stays in the composer for review. An explicit model can work
+without catalog metadata and displays an unavailable notice in that case.
+
+Switching clears reusable approvals and usage indicators. The local transcript
+and workspace trust stay in place. Each request includes only the latest
+continuous history with the same provider, endpoint, model, credentials and
+trust scope. Returning to a provider after chatting with another starts a new
+context. Trusted project instructions still apply at the new destination.
+
+A slow initial lookup, provider switch or `/models` refresh shows a cancellable status.
 The terminal still handles resize. Press `Esc` or `Ctrl+C` to cancel a lookup,
 verification or a running approved command. The owner waits for cleanup
 before continuing. A cancelled command can leave earlier effects in place.
@@ -55,14 +75,14 @@ occupies the same single row as one. An empty history takes no rows. The
 journal stays closed until requested, including on wide screens.
 
 ```text
-  ◆ laccolith  app                                     local  ✎ direct-guarded
+  ◆ laccolith  app                            local · shared  ✎ direct-guarded
   ┃ Plan  ^T  1/3  ━━──────  ▸ Update the renderer
   │ Done                     ✓ Trace tool dispatch
   ───────────────────────────────────────────────────────────────────────────
   You
   Make the output readable.
 
-  ◆ local
+  ◆ Assistant
   I found the result in the tool exchange.
 
   · Waiting for model (Esc to cancel)

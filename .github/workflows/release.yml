@@ -105,4 +105,4 @@ jobs:
             flags+=(--verify-tag)
           fi
           gh release create "$tag" --target "$GITHUB_SHA" --title "Laccolith $tag" \
-            --generate-notes "${flags[@]}" SHA256SUMS laccolith-*.tar.gz
+            --generate-notes "${flags[@]}" SHA256SUMS install.sh install.ps1 laccolith-*.tar.gz laccolith-*.zip

@@ -240,6 +240,10 @@ static int winproc_startup(winproc_stdio *io, STARTUPINFOEXW *si,
     if (pty) {
         int rc = winproc_pty(io, limit);
         if (rc) return rc;
+        /* Explicit NULL standard handles let ConPTY bind all three streams.
+           Otherwise Windows can copy a redirected parent's pipes even with
+           handle inheritance disabled (microsoft/terminal#11276). */
+        si->StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                        io->console, sizeof(io->console), NULL, NULL))
             return LACCOLITH_ERR_UNAVAILABLE;

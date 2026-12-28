@@ -96,6 +96,8 @@ int main(int argc, char **argv) {
     CHECK(UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                     console, sizeof(console), NULL, NULL));
     si.StartupInfo.cb = sizeof(si);
+    /* Bind to the pseudoconsole even when the test runner redirects stdio. */
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     CHECK(CreateProcessW(executable, command, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT,
                          NULL, workspace, &si.StartupInfo, &child));
     CloseHandle(input); input = NULL;

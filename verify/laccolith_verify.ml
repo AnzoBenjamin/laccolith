@@ -75,8 +75,12 @@ let workspace_tree_digest ~root = (Manifest.read ~root).digest
 
 let make_result ~scope ~profile ~postimage_digest ~skipped_inputs ~verdict ~cleanup_observed
     ~exit_code ~timed_out ~stdout ~stderr ~sandbox_backend ~replay ~truncated =
-  let id = In_channel.with_open_bin "/dev/urandom" (fun ic ->
-      Content_digest.of_string (really_input_string ic 32) |> Content_digest.to_hex) in
+  let entropy =
+    if Sys.win32 then (match Laccolith_sys.Windows.random 32 with
+      | Ok bytes -> bytes
+      | Error _ -> failwith "system random generator unavailable")
+    else In_channel.with_open_bin "/dev/urandom" (fun ic -> really_input_string ic 32) in
+  let id = Content_digest.of_string entropy |> Content_digest.to_hex in
   let receipt : Evidence.receipt =
     {
       id = Id.receipt ("verify-" ^ String.sub id 0 32);

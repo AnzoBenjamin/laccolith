@@ -7,15 +7,15 @@ let print_capabilities_json (c : Laccolith_sys.capabilities) =
     c.is_tty c.term_cols c.term_rows;
   print_newline ()
 
-let print_doctor ~(timeouts : Laccolith_host.Agent_timeouts.t) (c : Laccolith_sys.capabilities) =
+let print_doctor ?provider ~(timeouts : Laccolith_host.Agent_timeouts.t) (c : Laccolith_sys.capabilities) =
   let mark b = if b then "✓" else "✗" in
   let cwd = Sys.getcwd () in
-  let route = active_route () and proj_status = project_status ~workspace_root:cwd in
+  let route = active_route ?name:provider () and proj_status = project_status ~workspace_root:cwd in
   let _, instr_files = build_session_prefix ~workspace_root:cwd in
-  Printf.printf "◆ laccolith %s (OCaml 5 + Zig laccolith-sys ABI v%d)\n"
-    version c.abi_version;
-  Printf.printf "  %s POSIX openat/O_NOFOLLOW write fence\n"
-    (mark c.has_openat_nofollow);
+  Printf.printf "◆ laccolith %s (OCaml 5 + %s laccolith-sys ABI v%d)\n"
+    version (if Sys.win32 then "Win32" else "Zig") c.abi_version;
+  if Sys.win32 then print_endline "  · Windows handle-relative workspace access · reparse points refused"
+  else Printf.printf "  %s POSIX openat/O_NOFOLLOW write fence\n" (mark c.has_openat_nofollow);
   Printf.printf "  %s PTY (pipe mode available)\n" (mark c.has_pty);
   Printf.printf "  %s SGR mouse\n" (mark c.has_vt_mouse);
   Printf.printf "  · terminal: %s (%dx%d)\n"
@@ -92,6 +92,11 @@ let run_provider_probe ?name ~allow_billable () =
       | "auto", first :: _ -> Request_builder.with_model route first.id
       | _ -> route
     in
+    let timeout_ms = match Laccolith_host.Agent_timeouts.resolve
+        ~model_ms:(Sys.getenv_opt "LACCOLITH_MODEL_TIMEOUT_MS") ~command_ms:None with
+      | Ok t -> t.model_ms
+      | Error message -> raise (Configuration_error message) in
+    Printf.printf "  · testing model %s (timeout %d ms)\n%!" (plain eff_route.model) timeout_ms;
     let metadata = Request_builder.find_model_metadata catalog eff_route.model in
     let token_budget = Request_builder.request_input_budget_tokens eff_route metadata in
     let compiled =
@@ -121,7 +126,7 @@ let run_provider_probe ?name ~allow_billable () =
     let answer = Buffer.create 8 and completed = ref false and tool_call = ref false in
     let err = ref None in
     let res =
-      Runtime_io.provider_stream stream ~should_cancel:(fun () -> false) ~timeout_ms:20000 ~on_event:(fun ev ->
+      Runtime_io.provider_stream stream ~should_cancel:(fun () -> false) ~timeout_ms ~on_event:(fun ev ->
           (match ev with
           | Text_delta s -> Buffer.add_string answer s
           | Tool_call_delta _ -> tool_call := true
@@ -256,8 +261,8 @@ let run_provider_remove args =
   | Ok _ -> print_endline "Removed saved route"
   | Error e -> raise (Configuration_error (Laccolith_host.Config_trust.error_to_string e))
 
-let run_provider_models () =
-  let route = active_route () in
+let run_provider_models ?name () =
+  let route = active_route ?name () in
   match fetch_catalog route with
   | Error msg ->
       Printf.eprintf "✗ model discovery failed (%s): %s\n" (plain route.name) (plain msg);
@@ -266,12 +271,14 @@ let run_provider_models () =
       let show = function None -> "unknown" | Some s -> s in
       let show_int = function None -> "unknown" | Some n -> Printf.sprintf "%d" n in
       let show_list = function None -> "unknown" | Some xs -> String.concat "," xs in
-      Printf.printf "◆ %s models (%d) · metadata reported by provider:\n" route.name (List.length models);
+      Printf.printf "◆ %s models (%d) · ~ estimated from bundled model reference\n" route.name (List.length models);
       List.iter (fun (m : Laccolith_provider.Request_builder.model_metadata) ->
+        let d = Laccolith_provider.Request_builder.model_details m in
+        let mark missing value = if d.estimated && missing then "~" ^ value else value in
         Printf.printf
           "  · %s · context=%s tokens · max_input=%s tokens · max_output=%s tokens · input_price=%s · output_price=%s · tools=%s · input=%s · output=%s\n"
-          (plain m.id) (show_int m.context_window_tokens) (show_int m.max_input_tokens)
-          (show_int m.max_output_tokens)
+          (plain m.id) (mark true (show_int d.context)) (show_int m.max_input_tokens)
+          (mark (m.max_output_tokens=None) (show_int d.output))
           (plain (show m.input_price)) (plain (show m.output_price))
-          (match m.tool_calling with None -> "unknown" | Some true -> "yes" | Some false -> "no")
+          (mark (m.tool_calling=None) (match d.tools with None -> "unknown" | Some true -> "yes" | Some false -> "no"))
           (plain (show_list m.input_modalities)) (plain (show_list m.output_modalities))) models

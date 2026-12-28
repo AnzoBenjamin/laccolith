@@ -81,6 +81,7 @@ type hitbox_action =
   | Click_approval of [ `Allow | `Always | `Diff | `Deny ]
   | Click_evidence
   | Click_model of string
+  | Click_provider of string
 
 type hitbox = {
   row : int;
@@ -102,6 +103,8 @@ type pending_action =
   | Action_plan of int * Tasks.change
   | Action_show of panel
   | Action_open_models
+  | Action_open_providers
+  | Action_switch_provider of string
   | Action_trust
   | Action_untrust
   | Action_revoke
@@ -120,11 +123,13 @@ type approval_decision =
   | Decision_cancel
   | Decision_deny of string
 
-type token_limit = Context_window of int | Input_limit of int
+type token_limit = Context_window of int | Estimated_window of int | Input_limit of int
 
 let format_tokens n =
   if n >= 1000 && n mod 1000 = 0 then Printf.sprintf "%dk" (n / 1000)
   else string_of_int n
+
+type picker = Models | Providers of (string * string) list
 
 type model = {
   cols : int;
@@ -133,6 +138,7 @@ type model = {
   theme_mode : Theme.mode;
   workspace_label : string;
   session_label : string;
+  provider_label : string;
   model_label : string;
   mutation_mode : string;
   used_tokens : int option;
@@ -160,12 +166,12 @@ type model = {
   palette_open : bool;
   palette_selected : int option;
   palette_query : string;
-  models_picker_open : bool;
+  picker : picker option;
   available_models : string list;
   model_limits : (string * token_limit) list;
   model_details : (string * string) list;
-  models_query : string;
-  models_selected : int;
+  picker_query : string;
+  picker_selected : int;
   composer : string;
   pasted : bool;
   messages : chat_message list;
@@ -187,7 +193,8 @@ type model = {
 let selected_limit m = List.assoc_opt m.model_label m.model_limits
 
 let commands = [
-  "/models", (Action_open_models, "Browse and switch provider models");
+  "/models", (Action_open_models, "Choose a model for this provider");
+  "/providers", (Action_open_providers, "Switch for this session   /provider NAME");
   "/history", (Action_show Commands, "Browse commands and output   Ctrl+O");
   "/journal", (Action_show Journal, "Activity, changes and checks   Ctrl+B");
   "/trust", (Action_trust, "Review and grant trust for this workspace");
@@ -213,6 +220,7 @@ let create ~cols ~rows ~workspace_label ~model_label =
     theme_mode = Obsidian;
     workspace_label;
     session_label = "live";
+    provider_label = "";
     model_label;
     mutation_mode = "direct-guarded";
     used_tokens = None;
@@ -230,12 +238,12 @@ let create ~cols ~rows ~workspace_label ~model_label =
     palette_open = false;
     palette_selected = None;
     palette_query = "";
-    models_picker_open = false;
+    picker = None;
     available_models = [];
     model_limits = [];
     model_details = [];
-    models_query = "";
-    models_selected = 0;
+    picker_query = "";
+    picker_selected = 0;
     composer = ""; pasted=false;
     messages = [];
     pending_prompt = None;
@@ -267,7 +275,11 @@ let contains_ci ~needle ~hay =
     in
     loop 0
 
+let provider_argument query =
+  String.starts_with ~prefix:"/provider " query || String.starts_with ~prefix:"provider " query
+
 let filter_commands query =
+  if provider_argument query then [] else
   let q = String.trim query in
   if q = "" then slash_commands
   else
@@ -275,10 +287,14 @@ let filter_commands query =
       (fun (cmd, desc) -> contains_ci ~needle:q ~hay:(cmd ^ " " ^ desc))
       slash_commands
 
-let filter_models query models =
-  let q = String.trim query in
-  if q = "" then models
-  else List.filter (fun id -> contains_ci ~needle:q ~hay:id) models
+let picker_matches m =
+  let ids = match m.picker with
+    | None -> []
+    | Some Models -> m.available_models
+    | Some (Providers routes) -> List.map fst routes in
+  let q = String.trim m.picker_query in
+  if q = "" then ids
+  else List.filter (fun id -> contains_ci ~needle:q ~hay:id) ids
 
 let current_plan m =
   let rec latest = function

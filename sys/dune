@@ -7,6 +7,7 @@
 
 (rule
  (targets laccolith_abi.zig)
+ (enabled_if (<> %{os_type} Win32))
  (deps laccolith_sys.h laccolith_platform.h)
  (action
   (with-stdout-to %{targets}
@@ -14,6 +15,7 @@
 
 (rule
  (targets liblaccolith_sys.a)
+ (enabled_if (<> %{os_type} Win32))
  (deps laccolith_sys.zig laccolith_sys.h laccolith_abi.zig)
  ; Keep both caches inside this build context (or its Dune sandbox).
  (action
@@ -31,6 +33,29 @@
    -femit-bin=liblaccolith_sys.a
    laccolith_sys.zig)))
 
+(rule
+ (enabled_if (= %{os_type} Win32))
+ (targets liblaccolith_sys.a)
+ (deps windows_files.c windows_process.c windows_terminal.c
+       laccolith_sys.h windows_files.h ../scripts/ci/windows-build.py ../scripts/release.py)
+ (action (run python %{dep:../scripts/ci/windows-build.py} archive)))
+
+(rule
+ (targets cflags.sexp clibs.sexp)
+ (enabled_if (= %{os_type} Win32))
+ (action
+  (progn
+   (write-file cflags.sexp "(-I%{env:LACCOLITH_WIN_DEPS=.}/include)")
+   (write-file clibs.sexp "(-L%{env:LACCOLITH_WIN_DEPS=.}/lib -lsqlite3 -lcurl -ladvapi32 -lbcrypt -lntdll)"))))
+
+(rule
+ (targets cflags.sexp clibs.sexp)
+ (enabled_if (<> %{os_type} Win32))
+ (action
+  (progn
+   (write-file cflags.sexp "()")
+   (write-file clibs.sexp "(-lsqlite3 -lcurl)"))))
+
 (library
  (name laccolith_sys)
  (public_name laccolith.sys)
@@ -38,6 +63,7 @@
  (libraries unix)
  (foreign_stubs
   (language c)
-  (names laccolith_sys_stubs))
+  (names laccolith_sys_stubs)
+  (flags (:standard (:include cflags.sexp))))
  (foreign_archives laccolith_sys)
- (c_library_flags (-lsqlite3 -lcurl)))
+ (c_library_flags (:include clibs.sexp)))

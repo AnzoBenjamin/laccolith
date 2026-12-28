@@ -373,7 +373,7 @@ assert os.read(0, 1) == bytes([3])
     catalog_cwd = Path(home, "catalog-only")
     catalog_cwd.mkdir()
     catalog_env = dict(env, XDG_STATE_HOME=str(Path(home, "catalog-state")))
-    catalog_ui = Terminal(dict(cwd=catalog_cwd, env=catalog_env), "tui")
+    catalog_ui = Terminal(dict(cwd=catalog_cwd, env=catalog_env))
     try:
         assert catalog_waiting.wait(5)
         catalog_ui.wait(b"Loading models")

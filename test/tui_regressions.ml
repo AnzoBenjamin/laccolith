@@ -110,7 +110,8 @@ let test_rendering () =
     [{m with panel=Some Journal; active_tab=Tab_changes}; {m with panel=Some Journal; active_tab=Tab_workspace};
      {m with panel=Some Journal; active_tab=Tab_workspace; journal=[]}; {m with panel=Some Journal; active_tab=Tab_evidence};
      {m with palette_open=true; palette_query=attack};
-     {m with models_picker_open=true; models_query=attack; available_models=[attack]};
+     {m with picker=Some Models; picker_query=attack; available_models=[attack]};
+     {m with provider_label=attack; picker=Some (Providers [attack,attack])};
      {m with theme_mode=No_color}];
   let link uri = osc8_link ~mode:Native ~uri ~label:("read" ^ attack) in
   List.iter (fun uri -> let s = link uri in safe_frame s;
@@ -180,6 +181,39 @@ let test_approval () =
 let click_on m action =
   let h = List.find (fun h -> h.action=action) m.hitboxes in
   Mouse {kind=Press;button=Left;row=h.row;col=h.col_start}
+
+let test_providers () =
+  let m = {base with provider_label="commandcode"; model_label="shared";
+             available_models=["shared"]; used_tokens=Some 18; workspace_trusted=true} in
+  let run text = input m (parse_bytes (text ^ "\r")) in
+  check "slash palette advertises provider switching"
+    (contains (snd (render (input m (parse_bytes "/prov")))) "/provider NAME");
+  check "provider names retain case when submitted"
+    ((run "/provider CodexFree").pending_action=Some (Action_switch_provider "CodexFree"));
+  check "picker is a local action"
+    ((run "/providers").pending_action=Some Action_open_providers &&
+     (run "/providers").pending_prompt=None);
+  let picker = {m with picker=Some (Providers ["commandcode","default · shared"; "CodexFree","auto"])} in
+  let drawn,frame = render picker in
+  check "provider and model remain visible while browsing"
+    (contains frame "commandcode · shared" && contains frame "commandcode (active)" &&
+      contains frame "CodexFree · auto");
+  let picked x = x.picker=None && x.provider_label=m.provider_label && x.model_label=m.model_label &&
+    x.used_tokens=m.used_tokens && x.workspace_trusted &&
+    x.pending_action=Some (Action_switch_provider "CodexFree") in
+  check "mouse and keyboard request an exact route without changing it first"
+    (picked (handle_event drawn (click_on drawn (Click_provider "CodexFree"))) &&
+     picked (input drawn [Key_down;Key_enter]) &&
+     picked (input drawn (parse_bytes "cOdEx\r")));
+  let unmatched = input drawn (parse_bytes "none\r") in
+  check "no match cannot switch or send"
+    (unmatched.pending_action=None && unmatched.pending_prompt=None && unmatched.picker<>None);
+  let closed = handle_event unmatched Key_esc in
+  check "cancel clears stale targets and restores the previous provider"
+    (closed=m);
+  let narrow, frame = render {picker with cols=34; rows=10; picker_selected=1} in
+  check "narrow terminals show the selected provider"
+    (contains frame "CodexFree" && picked (handle_event narrow Key_enter))
 
 let card n =
   {id=string_of_int n; task_id=None; kind=`Read; summary=Printf.sprintf "read source-%d" n;
@@ -426,6 +460,7 @@ let test_frame_diff () =
     [Obsidian; Chalk; Native; No_color]
 
 let () =
+  test_providers ();
   test_frame_diff ();
   test_inspection ();
   test_readers ();

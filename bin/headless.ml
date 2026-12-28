@@ -10,22 +10,28 @@ let read_all_stdin () =
    with End_of_file -> ());
   String.trim (Buffer.contents buf)
 
-let run_headless ~timeouts ?(review=false) ?reexecution_scope ?resume ~prompt ~json () =
+let run_headless ?provider ~timeouts ?(review=false) ?reexecution_scope ?resume ~prompt ~json () =
   let open Laccolith_core in
   let open Laccolith_agents in
   let open Laccolith_provider in
   let open Laccolith_host in
   let prompt = if prompt = "-" then read_all_stdin () else prompt in
   let cwd = Sys.getcwd () in
-  let selection = resolve_model (active_route ()) in
+  let selection = resolve_model (active_route ?name:provider ()) in
   (match selection.selection_error with
    | Some msg -> raise (Configuration_error ("model selection failed: " ^ msg))
    | None -> ());
   let route = selection.route in
   let token_budget = Request_builder.request_input_budget_tokens route selection.selected in
-  let context_tokens = Option.bind selection.selected (fun m -> m.context_window_tokens) in
+  let details = Option.map Request_builder.model_details selection.selected in
+  let context_tokens = Option.bind details (fun d -> d.context) in
   let input_tokens = Option.bind selection.selected (fun m -> m.max_input_tokens) in
-  let output_tokens = Option.bind selection.selected (fun m -> m.max_output_tokens) in
+  let output_tokens = Option.bind details (fun d -> d.output) in
+  let metadata_status = match selection.catalog_warning, details with
+    | Some warning, _ -> warning
+    | None, Some d when d.estimated -> "estimated"
+    | None, _ when context_tokens=None && input_tokens=None -> "limits_unknown"
+    | None, _ -> "available" in
   let tool_calling = Option.bind selection.selected (fun m -> m.tool_calling) in
   let session_id = match resume with Some sid -> sid | None -> Workspace_state.fresh_session "headless" in
   let owner = open_session ~session_id in
@@ -62,7 +68,7 @@ let run_headless ~timeouts ?(review=false) ?reexecution_scope ?resume ~prompt ~j
           (Option.fold ~none:"null" ~some:string_of_int output_tokens)
           (Option.fold ~none:"null" ~some:string_of_int token_budget)
           (Option.fold ~none:"null" ~some:(fun value -> string_of_bool value) tool_calling)
-          (Request_builder.json_escape (Option.value ~default:"available" selection.catalog_warning))
+          (Request_builder.json_escape metadata_status)
           (if Request_builder.route_is_ready route then 1 else 0);
         print_newline ());
 

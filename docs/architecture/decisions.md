@@ -47,10 +47,7 @@ admitted subprocess or qualified WASM profiles.
   library build.
 - All Zig code stays strictly inside `laccolith-sys` behind a small, versioned
   C ABI; no domain logic, policy, or evidence semantics live in Zig.
-- Platform support is tiered honestly: **Linux and macOS are Tier 1**;
-  **Windows is supported via WSL2 first**, with native Windows (ConPTY, Job
-  Objects, Win32 handles, Credential Manager) promoted to Tier 1 only after a
-  dedicated platform qualification spike passes.
+- ADR-032 defines the separate native x64 Windows target and its qualification.
 
 **Follow-ups**
 
@@ -884,15 +881,86 @@ provide. Build independently on Arch in CI and exercise the Ubuntu archives
 on Arch, Debian and Fedora, using each distribution's system libraries.
 The macOS compiler omits its optional Homebrew zstd dependency.
 
-Exercise the x86-64 Linux archive on a Windows runner inside WSL2. On native
-Windows, check the C ABI and package verifier on both CPUs and the portable
-OCaml core and TUI suites on x86-64. Keep the separate Win32 qualification
-gate from ADR-001. Do not infer CLI support from these component tests.
+Exercise the x86-64 Linux archive on a Windows runner inside WSL2. ADR-032
+adds a separate native Windows x86-64 archive and an end-to-end gate.
 
 **Evidence**
 
 Archive the exact executable covered by the fixture evidence. Require all
-four package targets, a common source digest and revision, matching release
+five package targets, a common source digest and revision, matching release
 versions, correct binary formats and valid checksums before delivery.
 Retain per-job logs and source manifests independently of release files.
 See [CI and release operations](../ci-and-releases.md).
+
+## ADR-032 — Install per user and validate native Windows and Mac packages
+
+Ship a Windows x64 ZIP with the CLI and its pinned runtime DLLs. Keep the
+Win32 filesystem, process and ConPTY adapters inside `laccolith-sys`.
+Continue to ship Linux for WSL2. The Windows ARM64 ABI check gives no
+assurance of a usable ARM64 CLI. Keep state and configuration directories
+user-owned with a DACL restricted to that user and LocalSystem. On elevated
+Windows, a regular state file can have the token's default Administrators
+owner. Apply the same DACL, reparse-point and single-link checks to it.
+
+Sign the staged Mac executable ad hoc before recording its digest. Qualify
+each CPU on its native runner and keep the package bytes tied to that binary.
+Ad hoc signing establishes no publisher identity or Apple notarization.
+
+Publish shell and PowerShell installers alongside the five archives and
+checksum manifest. Install at user scope and validate the chosen archive and
+compiled version before replacing an existing managed installation. Keep
+workspaces and credentials out of the installation and package fixtures.
+
+## ADR-033 — Select providers per session and validate Responses completion
+
+Changing the active route is a local instruction. Keep the stored default
+and registry unchanged. Load the new provider's catalog separately, and
+scope replay and approval reuse to the matching disclosure boundary from
+the existing session policy. A switch during an active request waits for
+that request to finish or be cancelled.
+
+For OpenAI Responses, allow a single generic `[DONE]` marker after a validated
+`response.completed` event. A marker alone cannot establish completion. Refuse
+duplicate markers, trailing data, truncated frames and inconsistent tool
+arguments before granting any tool authority. Loopback tests qualify this
+framing behavior. Live service availability is a separate observation.
+
+## ADR-034 — Distinguish model estimates from route claims
+
+Amend ADR-020 for gateways that list model IDs without context limits.
+When neither an input ceiling nor a combined window is reported, match
+the returned ID against a bundled reference generated from models.dev.
+Include explicit gateway aliases. Never infer an arbitrary deployment from
+a substring, add models to the catalog, or rewrite the ID sent on the wire.
+Missing or invalid catalogs retain their existing unavailable behavior.
+
+Label estimates in the picker, HUD, CLI and headless metadata. Use them to
+reserve local context space. Keep the original provider record for request
+encoding, pricing and tool decisions. Lookup requires no additional network
+destination, credentials, or access to another client's configuration.
+Availability remains a separate generation check for the selected model.
+
+## ADR-035 — Ignore one text trailer on completed Chat replies
+
+Some Chat Completions gateways append a text chunk after the stop reason
+and `[DONE]`. On a text-only turn, discard one such chunk with a single
+index-zero content delta. Keep it out of the transcript and usage. Reject
+extra markers, partial frames, error events and other trailing data. A turn
+with any tool calls retains strict terminal validation. Responses framing
+continues to follow ADR-033.
+
+## ADR-036 — Gate main and stage releases from validated builds
+
+Use one required CI check on pull requests into `main`. Require a successful
+result from each group even if a dependency was cancelled or skipped. Keep
+native architecture checks and executable installer tests in the workflow.
+On Windows, wait for the process handles of observed job members and confirm
+job accounting has reached zero before reporting cleanup. An observation
+failure leaves cleanup unconfirmed.
+
+Allow artifact rehearsals on a selected ref. Reserve GitHub release delivery
+for a successful push build of that exact main commit. Rebuild under the
+release profile and verify all five archives against one source digest.
+Bind the write job to the assembly's immutable artifact ID and manifest
+digest. Verify the staged draft's uploaded bytes before publishing. Keep
+manual dispatch, explicit publication and read-only build jobs.

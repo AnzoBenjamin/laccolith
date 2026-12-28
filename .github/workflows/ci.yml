@@ -2,19 +2,22 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   workflows:
-    name: Check workflows and build scripts
+    name: Workflow and release checks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -24,11 +27,16 @@ jobs:
       - name: Lint all workflows, including the manual release path
         run: |
           url=https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          curl -fsSL --retry 3 "$url" -o "$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL --retry 3 --max-time 60 "$url" -o "$RUNNER_TEMP/actionlint.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint"
-          shellcheck scripts/ci/*.sh scripts/validate.sh test/package_smoke.sh
+          shellcheck install.sh scripts/ci/*.sh scripts/validate.sh test/package_smoke.sh
+      - name: Exercise validation, delivery policy and package rejection
+        run: |
+          python3 -B test/windows_validation_fixture.py
+          python3 -B test/release_fixture.py scripts/release.py
+          python3 -B test/delivery_fixture.py
 
   platforms:
     uses: ./.github/workflows/platforms.yml
@@ -66,7 +74,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: windows-2025, cpu: x86_64, triple: x86_64, scope: 'C ABI, packaging, OCaml core and TUI' }
+          - { runner: windows-2025, cpu: x86_64, triple: x86_64, scope: 'MSVC ABI and packaging' }
           - { runner: windows-11-arm, cpu: arm64, triple: aarch64, scope: 'C ABI and packaging' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,23 +91,31 @@ jobs:
           clang.exe "--target=$($env:TRIPLE)-pc-windows-msvc" -std=c11 -Wall -Werror -I sys test/abi_layout.c -o abi-layout.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./abi-layout.exe $env:CPU
-      - name: Check package validation on Windows
-        run: python -B test/release_fixture.py scripts/release.py
-      # The OCaml action supports native Windows x64, not Windows ARM64.
-      - if: matrix.cpu == 'x86_64'
-        uses: ocaml/setup-ocaml@ff66428f72b64472e749b22e0ad4dded4b2ddca6 # v3.9.1
-        with:
-          ocaml-compiler: '5.5.2'
-          opam-pin: false
-      - name: Build and run the portable OCaml suites on Windows
+      - name: Exercise process cleanup and console input before the full OCaml build finishes
         if: matrix.cpu == 'x86_64'
         shell: pwsh
         run: |
-          opam install -y dune.3.25.0
+          clang.exe -std=c11 -O2 -Wall -Werror -D_CRT_SECURE_NO_WARNINGS -I sys test/windows_process.c sys/windows_process.c sys/windows_terminal.c -o process-test.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          opam exec -- dune build test/core_properties.exe test/disclosure_regressions.exe test/tui_regressions.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($suite in "core_properties", "disclosure_regressions", "tui_regressions") {
-            opam exec -- "_build/default/test/$suite.exe"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
+          ./process-test.exe
+      - name: Check the offline installer in Windows PowerShell 5.1
+        if: matrix.cpu == 'x86_64'
+        shell: powershell
+        run: ./test/install_windows.ps1
+      - name: Check package validation on Windows
+        run: python -B test/release_fixture.py scripts/release.py
+
+  gate:
+    name: CI gate
+    if: always()
+    needs: [workflows, platforms, arch, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Require every validation group to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "- \(.key) — \(.value.result)"' <<<"$RESULTS" >> "$GITHUB_STEP_SUMMARY"
+          jq -e 'length == 4 and all(.[]; .result == "success")' <<<"$RESULTS"

@@ -67,6 +67,16 @@ val extract_model_ids : string -> string list
 val fetch_model_catalog : ?should_cancel:(unit -> bool) -> resolved_route -> (model_metadata list, string) result
 val fetch_models : resolved_route -> (string list, string) result
 val find_model_metadata : model_metadata list -> string -> model_metadata option
+
+(** Display and local budgeting only. When [estimated], the context and any
+    missing output or tool fields come from the bundled model reference. *)
+type model_details = {
+  context : int option;
+  output : int option;
+  tools : bool option;
+  estimated : bool;
+}
+val model_details : model_metadata -> model_details
 val model_input_budget_tokens : ?dialect:Providers.dialect -> model_metadata -> int option
 val request_input_budget_tokens : resolved_route -> model_metadata option -> int option
 

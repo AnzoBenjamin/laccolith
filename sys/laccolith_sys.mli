@@ -69,6 +69,14 @@ val create_atomic_nofollow :
   data:string ->
   (unit, sys_error) result
 
+(** Windows storage primitives. Other operating systems return Unavailable. *)
+module Windows : sig
+  val private_dir : string -> (unit, sys_error) result
+  val check_owner : string -> is_dir:bool -> (unit, sys_error) result
+  val identity : string -> (string, sys_error) result
+  val random : int -> (string, sys_error) result
+end
+
 module Proc : sig
   type outcome = {
     exit_code : int;

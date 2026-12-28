@@ -101,7 +101,7 @@ let resolve_resume_session session_opt =
           else raise (Configuration_error "unknown session")
       | None -> Laccolith_store.latest_session_id store ~workspace_root:cwd)
 
-let session_operation session_id action =
+let session_operation ?provider session_id action =
   let workspace_root = Sys.getcwd () in
   let store = Laccolith_store.open_store ~db_path:(state_db_path ~workspace_root) in
   Fun.protect ~finally:(fun () -> Laccolith_store.close_store store) (fun () ->
@@ -138,7 +138,7 @@ let session_operation session_id action =
           (match Engine.replay ~session_id entries with
            | Error msg -> raise (Configuration_error msg) | Ok _ -> ());
           if Engine.pending entries <> [] then exit 6;
-          let scope = Disclosure_policy.scope ~workspace_root (resolve_effective_model (active_route ())) in
+          let scope = Disclosure_policy.scope ~workspace_root (resolve_effective_model (active_route ?name:provider ())) in
           match Session_history.last_prompt ~scope entries with
           | Some text when text <> "-" -> Some (scope,text)
           | _ -> refuse_disclosure ~json:true "No retained prompt for the current destination and trust epoch"))

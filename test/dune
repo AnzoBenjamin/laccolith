@@ -167,5 +167,30 @@
 
 (rule
  (alias runtest)
- (deps release_fixture.py ../scripts/release.py)
+ (deps release_fixture.py ../scripts/release.py ../install.sh ../install.ps1)
  (action (run python3 -B %{dep:release_fixture.py} %{dep:../scripts/release.py})))
+
+(test
+ (name windows_state)
+ (modules windows_state)
+ (modes native)
+ (enabled_if (= %{os_type} Win32))
+ (libraries laccolith_runtime laccolith_sys laccolith_host laccolith_store eio_main unix))
+
+(rule
+ (alias runtest)
+ (enabled_if (<> %{os_type} Win32))
+ (deps provider_switch_fixture.py)
+ (action (run python3 %{dep:provider_switch_fixture.py} %{exe:../bin/laccolith.exe})))
+
+(rule
+ (alias runtest)
+ (enabled_if (<> %{os_type} Win32))
+ (deps install_fixture.py ../install.sh)
+ (action (run python3 -B %{dep:install_fixture.py} %{dep:../install.sh})))
+
+(rule
+ (alias runtest)
+ (enabled_if (<> %{os_type} Win32))
+ (deps macos_sign_fixture.py ../scripts/ci/macos-sign.sh)
+ (action (run python3 -B %{dep:macos_sign_fixture.py} %{dep:../scripts/ci/macos-sign.sh})))

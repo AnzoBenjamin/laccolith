@@ -1,15 +1,32 @@
 # Laccolith
 
-Laccolith is a local-first, BYOK coding CLI in development. Dune builds
-one native OCaml 5 executable with a Zig static library, native ABI v5
-and system SQLite and libcurl bindings.
+Laccolith is a local-first, bring-your-own-key coding CLI in development.
+It runs as a native OCaml 5 executable with SQLite and libcurl bindings.
+
+## Install
+
+On Linux or macOS, run this in your terminal.
+
+```sh
+curl -fsSL https://github.com/AnzoBenjamin/laccolith/releases/latest/download/install.sh | sh
+```
+
+On x64 Windows, run this in PowerShell.
+
+```powershell
+irm https://github.com/AnzoBenjamin/laccolith/releases/latest/download/install.ps1 | iex
+```
+
+Open a new terminal and type `laccolith` to launch the CLI. Run `laccolith init`
+to configure a provider. The [installation guide](docs/install.md) covers
+manual downloads, checksums, PATH settings, and platform requirements.
 
 [CI and releases](docs/ci-and-releases.md) describes the Linux distributions,
-macOS and Windows checks. Routine CI runs the development profile. Use
+macOS and Windows checks. Open pull requests against `main`. The required **CI gate** checks the development profile. Use
 [Actions → Release](https://github.com/AnzoBenjamin/laccolith/actions/workflows/release.yml)
-for versioned Linux and macOS archives on x86-64 and ARM64. The default
-delivery mode builds an Actions bundle. Publication is an explicit choice.
-See [installation](docs/install.md) for dependencies and Windows via WSL2.
+for versioned Linux and macOS archives on x86-64 and ARM64 and a native
+Windows x64 ZIP. The default delivery mode builds an Actions bundle.
+Drafts and publication require a successful CI run on the selected `main` commit.
 
 ## Run the development build
 
@@ -32,6 +49,16 @@ non-interactive path. There is no automatic migration of old flat
 config files; back up an old file before creating a named registry. Inspect
 `"$cli" provider show --effective` before sending prompts. `provider probe`
 requests metadata; only `--allow-billable` requests a completion.
+
+Use `/providers` in the TUI to pick a saved provider, or enter `/provider NAME`.
+To start on a particular route, run `laccolith --provider NAME`. These choices
+leave the saved default and other routes in place. After switching, use
+`/models` to select the exact model ID you expect. Check a named route with
+`laccolith provider probe NAME`. Add `--allow-billable` to test generation.
+The generation probe uses the model timeout, including any
+`LACCOLITH_MODEL_TIMEOUT_MS` override. With `auto`, the first listed model
+may be unavailable even when other models work. To test one directly, run
+`LACCOLITH_MODEL=ID laccolith provider probe NAME --allow-billable`.
 
 Launching Laccolith in a new workspace trusts its current policy by default.
 Run it only in workspaces you intend to share with the selected provider:
@@ -136,12 +163,23 @@ uses signed requests and checked binary event frames. Catalog discovery is
 unavailable for this route. Local fixtures cover text and client tool calls.
 Live AWS behavior remains unqualified.
 
-Use `"$cli" provider models` to see provider-reported limits, tool support,
-modalities and pricing. `/models` opens the picker; `/model ID` switches
+Use `laccolith provider models [NAME]` to inspect a saved route without changing
+the default. In the TUI, `/models` opens the picker and `/model ID` switches
 models. The TUI shows `ctx` for a combined window or `input` for a separate
-input limit. Unknown counts display as `?`. Headless `turn_started` JSON
-separates `context_window_tokens`, `max_input_tokens`, `max_output_tokens`
-and the estimated `input_budget_tokens`. Missing limits are `null`.
+input limit. A `~` marks an estimate and `?` means unknown.
+
+When a catalog lists IDs without context or input limits, Laccolith checks
+a bundled [models.dev](https://github.com/anomalyco/models.dev) snapshot.
+The lookup runs offline. An estimate may differ from a gateway's actual limit.
+It can guide local context budgeting. Only provider-reported output limits
+and tool support affect request parameters and tool availability. Prices and
+modalities come only from the route.
+
+Headless `turn_started` JSON separates `context_window_tokens`, `max_input_tokens`,
+`max_output_tokens` and `input_budget_tokens`. When `metadata_status` is
+`estimated`, the context and any missing output limit use reference values.
+`limits_unknown` means no usable context or input limit was found. Missing
+values are `null`. The `tool_calling` field always reflects the provider.
 
 Laccolith reserves output space only in a combined window, then keeps 10%
 headroom on the tighter known input bound. It estimates tokens from bytes,

@@ -1,6 +1,6 @@
 open Cli_common
 
-let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capabilities) =
+let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith_sys.capabilities) =
   match Laccolith_sys.Term.enter_raw () with
   | Error e ->
       Printf.eprintf "laccolith tui unavailable: %s (requires interactive TTY)\n"
@@ -49,11 +49,16 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
           let input = Input_parser.create () in
           let queued = ref [] in
           let read_input timeout_ms =
-            if timeout_ms > 0 then
-              Eio.Fiber.first
-                (fun () -> Eio_unix.await_readable Unix.stdin)
-                (fun () -> Eio_unix.sleep (float_of_int timeout_ms /. 1000.));
-            match Laccolith_sys.Term.read_input ~timeout_ms:0 with
+            let read () = Laccolith_sys.Term.read_input ~timeout_ms in
+            let result =
+              if timeout_ms = 0 then read ()
+              else if Sys.win32 then Runtime_io.blocking read
+              else (
+                Eio.Fiber.first
+                  (fun () -> Eio_unix.await_readable Unix.stdin)
+                  (fun () -> Eio_unix.sleep (float_of_int timeout_ms /. 1000.));
+                Laccolith_sys.Term.read_input ~timeout_ms:0) in
+            match result with
             | Ok input -> input
             | Error _ -> exit 6 in
           let read_events timeout_ms =
@@ -117,26 +122,34 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
                 (fun () -> Eio_unix.sleep 0.1; None) with
             | Some catalog -> catalog
             | None -> wait () in
-          let configured = active_route () in
-          let initial_screen = Tui_model.create ~cols:caps.term_cols ~rows:caps.term_rows
+          let configured = active_route ?name:provider () in
+          let initial_screen = {(Tui_model.create ~cols:caps.term_cols ~rows:caps.term_rows
               ~workspace_label:(Filename.basename !ctx_ref.workspace_root)
-              ~model_label:configured.model in
+              ~model_label:configured.model) with provider_label=configured.name} in
           let model_resolution = resolve_model ~fetch:(fetch_catalog_ui initial_screen) configured in
-          let base_route = model_resolution.route in
+          let active = ref model_resolution.route in
+          let current_route (m:Tui_model.model) = Request_builder.with_model !active m.model_label in
           let model_catalog = ref model_resolution.catalog in
           let model_limits catalog = List.filter_map (fun (m : Request_builder.model_metadata) ->
-            match m.context_window_tokens, m.max_input_tokens with
+            let details = Request_builder.model_details m in
+            match details.context, m.max_input_tokens with
+            | Some n, _ when details.estimated -> Some (m.id, Tui_model.Estimated_window n)
             | Some n, _ -> Some (m.id, Tui_model.Context_window n)
             | None, Some n -> Some (m.id, Tui_model.Input_limit n)
             | None, None -> None) catalog in
           let model_details catalog = List.map (fun (m : Request_builder.model_metadata) ->
             let tokens = Option.fold ~none:"?" ~some:Tui_model.format_tokens in
-            let detail = "ctx " ^ tokens m.context_window_tokens ^
+            let d = Request_builder.model_details m in
+            let mark missing = if d.estimated && missing then "~" else "" in
+            let detail = "ctx " ^ mark true ^ tokens d.context ^
               Option.fold ~none:"" ~some:(fun n -> " · input " ^ Tui_model.format_tokens n) m.max_input_tokens ^
-              " · out " ^ tokens m.max_output_tokens in
-            let tools = match m.tool_calling with
-              | Some true -> "tools yes" | Some false -> "tools no" | None -> "tools ?" in
-            m.id, detail ^ " · " ^ tools) catalog in
+              " · out " ^ mark (m.max_output_tokens=None) ^ tokens d.output in
+            let tools = match d.tools with
+              | Some true -> "yes" | Some false -> "no" | None -> "?" in
+            m.id, detail ^ " · tools " ^ mark (m.tool_calling=None) ^ tools) catalog in
+          let with_catalog catalog (m:Tui_model.model) =
+            {m with available_models=List.map (fun (entry:Request_builder.model_metadata) -> entry.id) catalog;
+              model_limits=model_limits catalog; model_details=model_details catalog} in
           let init_ui_msgs = Session_history.chat initial.history in
           let latest_undoable_path () =
             Laccolith_store.latest_undoable_receipt !ctx_ref.store
@@ -159,7 +172,7 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
               | Error _ -> {m with plan_local=true}
               | Ok p ->
                   let plan_local = m.plan.tasks<>[] &&
-                    let route = Request_builder.with_model base_route m.model_label in
+                    let route = current_route m in
                     let scope = Disclosure_policy.scope ~workspace_root:!ctx_ref.workspace_root route in
                     not (Planning.visible p.planning scope) in
                   {m with plan_local;checklist_after=p.planning.cleared_turn} in
@@ -171,8 +184,9 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
             let workspace = [
               "Folder",ctx.workspace_root;
               "Access",(if m.workspace_trusted then "Trusted" else "Workspace tools disabled");
-              "Provider",base_route.name;
-              "Credentials",Request_builder.credential_kind base_route;
+              "Provider",m.provider_label;
+              "Model",m.model_label;
+              "Credentials",Request_builder.credential_kind !active;
               "Config",project_status ~workspace_root:ctx.workspace_root;
               "Instructions",(if files=[] then "None loaded" else String.concat ", " files);
               "Generation",string_of_int ctx.generation;
@@ -209,12 +223,10 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
             {
               (Tui_model.create ~cols:caps.term_cols ~rows:caps.term_rows
                  ~workspace_label:(Filename.basename !ctx_ref.workspace_root)
-                 ~model_label:base_route.model)
+                 ~model_label:!active.model)
               with
               messages = init_ui_msgs;
-              available_models = List.map (fun (m : Request_builder.model_metadata) -> m.id) !model_catalog;
-              model_limits = model_limits !model_catalog;
-              model_details = model_details !model_catalog;
+              provider_label= !active.name;
               cards = Command_history.restore !ctx_ref; plan=initial.planning.plan;
               theme_mode = (if Sys.getenv_opt "NO_COLOR" <> None || Sys.getenv_opt "TERM" = Some "dumb"
                 then No_color else Obsidian);
@@ -237,7 +249,7 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
                          Some "Workspace trust not granted; tools and project instructions withheld"
                      | _ -> None));
             }
-            |> refresh_drawer
+            |> with_catalog !model_catalog |> refresh_drawer
           in
           let rec wait_input next m =
             let events = next 50 in
@@ -281,7 +293,7 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
           let run_agent_turn (m : Tui_model.model) prompt =
             if base_pending () then {m with pending_prompt=None; streaming_reply=None;
               status_flash=Some ("Unresolved publication; inspect " ^ base.ctx.session_id)} else
-            let route = Request_builder.with_model base_route m.model_label in
+            let route = current_route m in
             let metadata = Request_builder.find_model_metadata !model_catalog route.model in
             let scope = Disclosure_policy.scope ~workspace_root:!ctx_ref.workspace_root route in
             let prefix, _ = build_session_prefix ~workspace_root:!ctx_ref.workspace_root in
@@ -302,7 +314,7 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
                 streaming_reply = None;
                 status_flash =
                   Some
-                    "Route unconfigured (run `laccolith init --provider NAME` or check the saved reference)";
+                    "Route unconfigured · use /providers or run laccolith init";
               }
             else (match Disclosure_policy.mentions !ctx_ref prompt with
               | Error reason -> {m with pending_prompt=None; streaming_reply=None; status_flash=Some reason}
@@ -370,7 +382,7 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
                         | _ -> None in
                       let used_tokens = match Tui_model.selected_limit !live with
                         | Some (Input_limit _) -> input
-                        | Some (Context_window _) | None ->
+                        | Some (Context_window _ | Estimated_window _) | None ->
                             Option.bind input (fun i -> Option.map ((+) i) u.output_tokens) in
                       live := { !live with used_tokens; cache_hit_pct=pct }
                   | Uncertain_disconnect message -> interruption := Disclosure_policy.text message
@@ -436,6 +448,56 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
               cache_hit_pct=None; status_flash=Some status}
           in
           let checkout : Terminal_worktree.t = {base;active_worktree;switch_session;wait_for_approval} in
+          let provider_action (m:Tui_model.model) requested =
+            let m = {(Tui_model.close_picker m) with pending_action=None} in
+            let status message = {m with status_flash=Some message} in
+            let failed message =
+              (* Keep typeahead as a draft. A submit intended for the requested
+                 provider must not go to the previous destination on failure. *)
+              queued := List.filter ((<>) Input_parser.Key_enter) !queued;
+              status message in
+            let unchanged reason = failed ("Provider unchanged · " ^ reason) in
+            try
+              match requested with
+              | None ->
+                  let routes = saved_routes () in
+                  if routes=[] then unchanged "No saved providers. Run laccolith init" else
+                  let entries = List.mapi (fun i (r:Config_trust.user_route) ->
+                    r.name, (if i=0 then "default · " else "") ^ r.model) routes in
+                  let index = List.find_index (fun (id,_) -> id=m.provider_label) entries in
+                  {m with picker=Some (Providers entries);
+                    picker_selected=Option.value ~default:0 index;
+                    status_flash=Some "Type to filter · Switch for this session only"}
+              | Some query ->
+                  let candidate = active_route ~name:query () in
+                  let name = candidate.name in
+                  if not (Request_builder.route_is_ready candidate) then
+                    unchanged ("Credentials unavailable for " ^ name)
+                  else if candidate=Request_builder.with_model !active candidate.model &&
+                          m.model_label<>"auto" then
+                    status ("Already using " ^ name ^ " · " ^ m.model_label)
+                  else
+                    let resolution = resolve_model ~fetch:(fetch_catalog_ui m) candidate in
+                    match resolution.selection_error, resolution.catalog_warning with
+                    | Some "cancelled", _ | _, Some "cancelled" -> failed "Provider switch cancelled"
+                    | Some ("http_401" | "http_403"), _ | _, Some ("http_401" | "http_403") ->
+                        unchanged ("Access denied for " ^ name)
+                    | Some reason, _ -> unchanged ("Model discovery failed · " ^ reason)
+                    | _ when resolution.route.model="auto" -> unchanged "No concrete model available"
+                    | None, warning ->
+                        let route = resolution.route in
+                        let message = "Switched provider to " ^ name ^ " · " ^ route.model ^
+                          (if warning=None then "" else " · metadata unavailable") in
+                        let next = {(with_catalog resolution.catalog m) with provider_label=name;
+                          model_label=route.model; used_tokens=None; cache_hit_pct=None; cost_usd=None;
+                          status_flash=Some message} in
+                        (* Until discovery succeeds, the previous route, catalog and
+                           approvals remain intact even if both routes share a model ID. *)
+                        Approval_rules.clear rules;
+                        active := route;
+                        model_catalog := resolution.catalog;
+                        refresh_drawer next
+            with Configuration_error reason -> unchanged reason in
           let handle_pending_action (m : Tui_model.model) action =
             let projection = Session_view.load view !ctx_ref in
             let paused = match projection with
@@ -486,7 +548,7 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
                 status_flash=Some "Session not settled; inspect before making changes"}
             | Tui_model.Action_plan (revision,change) ->
                 let prior = (Result.get_ok projection).planning in
-                let route = Request_builder.with_model base_route m.model_label in
+                let route = current_route m in
                 let scope = Disclosure_policy.scope ~workspace_root:!ctx_ref.workspace_root route in
                 let panel = Tui_model.switch {m with pending_action=None; status_flash=None} (Some Plan) in
                 (match Planning.change prior ~revision ~scope change with
@@ -514,31 +576,27 @@ let run_tui ~domain_mgr ~timeouts ?resume_session_id (caps : Laccolith_sys.capab
             | (Action_shell_escape _ | Action_undo | Action_publish | Action_discard | Action_worktree)
                when m.plan.review ->
                 {m with pending_action=None;status_flash=Some "Execution paused · Ctrl+T to review plan"}
+            | Tui_model.Action_open_providers -> provider_action m None
+            | Tui_model.Action_switch_provider name -> provider_action m (Some name)
             | Tui_model.Action_open_models -> (
-                match fetch_catalog_ui m base_route with
+                match fetch_catalog_ui m (current_route m) with
                 | Ok catalog ->
                     model_catalog := catalog;
-                    let models = List.map (fun (m : Request_builder.model_metadata) -> m.id) catalog in
                     {
-                      m with
+                      (with_catalog catalog m) with
                       pending_action = None;
-                      available_models = models;
-                      model_limits = model_limits catalog;
-                      model_details = model_details catalog;
-                      used_tokens = None;
-                      cache_hit_pct = None;
-                      models_picker_open = true;
-                      models_selected = 0;
-                      status_flash = Some (Printf.sprintf "Loaded %d model records with provider metadata" (List.length catalog));
+                      picker = Some Models;
+                      picker_selected = 0;
+                      status_flash = Some (Printf.sprintf "%d models · ~ estimated · ? unknown" (List.length catalog));
                     }
                 | Error "cancelled" ->
-                    {m with pending_action=None; models_picker_open=false;
+                    {m with pending_action=None; picker=None;
                       status_flash=Some "Model refresh cancelled"}
                 | Error msg ->
                     {
                       m with
                       pending_action = None;
-                      models_picker_open = false;
+                      picker = None;
                       status_flash = Some ("Model fetch failed: " ^ msg);
                     })
             | Tui_model.Action_undo -> (

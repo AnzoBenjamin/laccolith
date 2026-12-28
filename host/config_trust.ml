@@ -147,16 +147,16 @@ let parse_project_config text =
                 }))
 
 let default_user_config_path () =
-  let absolute var =
-    Option.bind (Sys.getenv_opt var)
-      (fun dir -> if Filename.is_relative dir then None else Some dir)
-  in
-  let root =
-    match absolute "XDG_CONFIG_HOME" with
-    | Some dir -> Some dir
-    | None -> Option.map (fun home -> Filename.concat home ".config") (absolute "HOME")
-  in
-  Option.map (fun dir -> Filename.concat dir "laccolith/config.toml") root
+  if Sys.win32 then
+    Workspace_state.windows_user_dir ~xdg:"XDG_CONFIG_HOME" ~subdir:"config"
+    |> Option.map (fun dir -> Filename.concat dir "config.toml")
+  else
+    let root =
+      match Workspace_state.absolute "XDG_CONFIG_HOME" with
+      | Some dir -> Some dir
+      | None -> Option.map (fun home -> Filename.concat home ".config") (Workspace_state.absolute "HOME")
+    in
+    Option.map (fun dir -> Filename.concat dir "laccolith/config.toml") root
 
 let config_path = function
   | Some _ as path -> path
@@ -239,7 +239,24 @@ let with_config_dir path f =
       Fun.protect ~finally:(fun () -> ignore (Laccolith_sys.close_workspace dir))
         (fun () -> f dir)
 
+let windows_result = function
+  | Ok () -> Ok ()
+  | Error err -> Error (Parse_error ("provider registry unavailable (" ^
+                                     Laccolith_sys.error_to_string err ^ ")"))
+
+let prepare_windows_dir ~create dir =
+  try
+    Workspace_state.check_windows_location ~workspace_root:(Sys.getcwd ()) dir;
+    if create then windows_result (Laccolith_sys.Windows.private_dir dir)
+    else windows_result (Laccolith_sys.Windows.check_owner dir ~is_dir:true)
+  with Workspace_state.Unsafe_state message -> Error (Parse_error message)
+
 let snapshot dir path =
+  let* () =
+    if not Sys.win32 then Ok ()
+    else match Laccolith_sys.Windows.check_owner path ~is_dir:false with
+      | Error Not_found -> Ok ()
+      | result -> windows_result result in
   match Laccolith_sys.read_file_nofollow dir ~rel_path:(Filename.basename path)
           ~max_bytes:registry_limit with
   | Error Not_found -> Ok None
@@ -252,7 +269,11 @@ let load_routes ?path () =
   match config_path path with
   | None -> Ok []
   | Some p when not (Sys.file_exists (Filename.dirname p)) -> Ok []
-  | Some p -> with_config_dir p (fun dir ->
+  | Some p ->
+      let* () =
+        if Sys.win32 then prepare_windows_dir ~create:false (Filename.dirname p)
+        else Ok () in
+      with_config_dir p (fun dir ->
       let* text = snapshot dir p in
       routes_of_snapshot text)
 
@@ -293,7 +314,8 @@ let update_registry ?path transform =
   | None -> Error (Parse_error "no absolute user config directory")
   | Some path ->
       let dir = Filename.dirname path in
-      mkdir_p dir;
+      let* () = if Sys.win32 then prepare_windows_dir ~create:true dir
+        else (mkdir_p dir; Ok ()) in
       try with_registry_lock path (fun handle ->
         let* prior = snapshot handle path in
         let* routes = routes_of_snapshot prior in
@@ -304,14 +326,23 @@ let update_registry ?path transform =
         match next with
         | [] ->
             let* () = unchanged () in
-            Unix.unlink path;
+            let* () = if Sys.win32 then
+                windows_result (Laccolith_sys.unlink_nofollow handle ~rel_path:(Filename.basename path))
+              else (Unix.unlink path; Ok ()) in
             Ok path
         | _ ->
             let text = render_routes next in
             if String.length text > registry_limit then Error (Parse_error "config too large")
             else
               let* parsed = parse_registry text in
-              if parsed <> next then Error (Parse_error "route fields did not round trip") else
+              if parsed <> next then Error (Parse_error "route fields did not round trip")
+              else if Sys.win32 then (
+                let* () = unchanged () in
+                let install = if Option.is_none prior then Laccolith_sys.create_atomic_nofollow
+                  else Laccolith_sys.write_atomic_nofollow in
+                let* () = windows_result (install handle ~rel_path:(Filename.basename path) ~data:text) in
+                Ok path)
+              else
               let tmp, oc = Filename.open_temp_file ~temp_dir:dir ~perms:0o600
                   ".laccolith-" ".tmp" in
               Fun.protect

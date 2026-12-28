@@ -12,7 +12,7 @@ let switch m panel =
     else m in
   let m = if m.task_filter=None && not m.searching && m.history_query="" then m
     else {m with task_filter=None;searching=false;history_query="";selected_card=None;output_offset=0} in
-  {m with panel; reader=None; reader_offset=0; task_input=None; plan_notice=None; hitboxes=[]; palette_open=false; models_picker_open=false}
+  {m with panel; reader=None; reader_offset=0; task_input=None; plan_notice=None; hitboxes=[]; palette_open=false; picker=None}
 
 let toggle m panel = switch m (if m.panel=Some panel then None else Some panel)
 
@@ -36,36 +36,46 @@ let select_card m index =
   { m with selected_card=Some index;
      output_offset=(if changed then 0 else m.output_offset) }
 
+let close_picker m =
+  {m with picker=None; picker_query=""; picker_selected=0; hitboxes=[]; status_flash=None}
+
+let select_provider m name =
+  {(close_picker m) with pending_action=Some (Action_switch_provider name)}
+
 let select_model m id =
   let limit = match List.assoc_opt id m.model_limits with
     | Some (Context_window n) -> "context " ^ format_tokens n
+    | Some (Estimated_window n) -> "estimated context " ^ format_tokens n
     | Some (Input_limit n) -> "input limit " ^ format_tokens n
     | None -> "context unknown" in
   let changed = m.model_label <> id in
-  {m with model_label=id;
+  {(close_picker m) with model_label=id;
           used_tokens=(if changed then None else m.used_tokens);
           cache_hit_pct=(if changed then None else m.cache_hit_pct);
           cost_usd=(if changed then None else m.cost_usd);
-          models_picker_open=false; models_query=""; models_selected=0;
           status_flash=Some ("Switched model to " ^ id ^ " · " ^ limit)}
 
 let execute_slash_command m cmd =
-  let m = {m with palette_open=false; palette_query=""} in
+  let m = {m with palette_open=false; palette_query=""; hitboxes=[]} in
   if String.starts_with ~prefix:"/model " cmd then
     select_model m (String.sub cmd 7 (String.length cmd - 7) |> String.trim)
+  else if String.starts_with ~prefix:"/provider " cmd then
+    select_provider m (String.sub cmd 10 (String.length cmd - 10) |> String.trim)
+  else if cmd="/provider" then {m with pending_action=Some Action_open_providers}
   else if cmd="/plan review" then plan_action m Tasks.Review
   else if cmd="/plan clear" then plan_action m Tasks.Clear
   else if String.starts_with ~prefix:"/plan add " cmd then
     plan_action m (Tasks.Add (String.trim (String.sub cmd 10 (String.length cmd-10))))
   else match List.assoc_opt cmd commands with
   | Some (Action_open_models, _) ->
-      {m with models_picker_open=true; models_query=""; models_selected=0;
+      {m with picker=Some Models; picker_query=""; picker_selected=0;
         pending_action=(if m.available_models=[] then Some Action_open_models else None);
         status_flash=Some "Select a model (type to filter, Enter to switch)"}
   | Some (action, _) -> {m with pending_action=Some action; status_flash=Some ("Running " ^ cmd ^ "...")}
   | None -> {m with status_flash=Some (cmd ^ " is not available in this build")}
 
 let before_action m = function
+  | Action_open_providers | Action_switch_provider _
   | Action_show _ | Action_plan _ | Action_open_models | Action_trust | Action_untrust | Action_revoke -> m
   | Action_undo | Action_verify | Action_rewind | Action_fork | Action_worktree
   | Action_publish | Action_discard | Action_shell_escape _ -> {m with evidence=None}
@@ -127,6 +137,7 @@ let apply_hitbox_action m = function
       | Some e -> { m with evidence = Some { e with expanded = not e.expanded } }
       | None -> m)
   | Click_model id -> select_model m id
+  | Click_provider name -> select_provider m name
   | Click_approval act -> (
       match (m.approval, act) with
       | None, _ -> m
@@ -263,16 +274,10 @@ let handle_event m (ev : Input_parser.event) =
         palette_query = "";
         palette_selected = None;
         hitboxes = [];
-        models_picker_open = false;
+        picker = None;
       }
   | Key_esc ->
-      if m.models_picker_open then
-        {
-          m with
-          models_picker_open = false;
-          models_query = "";
-          models_selected = 0;
-        }
+      if m.picker<>None then close_picker m
       else if m.palette_open then
         { m with palette_open = false; palette_query = "" }
       else
@@ -280,33 +285,29 @@ let handle_event m (ev : Input_parser.event) =
         | Some a when a.denying_with_feedback ->
             { m with approval = Some { a with denying_with_feedback = false } }
         | _ -> { m with status_flash = Some "Cancelled / idle" })
-  | Key_up when m.models_picker_open ->
-      { m with models_selected = max 0 (m.models_selected - 1) }
-  | Key_down when m.models_picker_open ->
-      let matches = filter_models m.models_query m.available_models in
+  | (Key_up | Mouse {kind=Press;button=Wheel_up;_}) when m.picker<>None ->
+      { m with picker_selected = max 0 (m.picker_selected - 1) }
+  | (Key_down | Mouse {kind=Press;button=Wheel_down;_}) when m.picker<>None ->
+      let matches = picker_matches m in
       let max_idx = max 0 (List.length matches - 1) in
-      { m with models_selected = min max_idx (m.models_selected + 1) }
+      { m with picker_selected = min max_idx (m.picker_selected + 1) }
   | Mouse {kind=Press;button=Left;col;row} -> click m col row
   | (Key_up | Mouse {kind=Press;button=Wheel_up;_}) when m.palette_open -> move_palette m (-1)
   | (Key_down | Mouse {kind=Press;button=Wheel_down;_}) when m.palette_open -> move_palette m 1
-  | (Key_page_up | Key_page_down | Mouse _) when m.approval<>None || m.models_picker_open || m.palette_open -> m
+  | (Key_page_up | Key_page_down | Mouse _) when m.approval<>None || m.picker<>None || m.palette_open -> m
   | Key_page_up -> {m with scroll_offset=max 0 (m.scroll_offset - max 1 (m.rows-9)); auto_scroll=false}
   | Key_page_down -> {m with scroll_offset=m.scroll_offset + max 1 (m.rows-9)}
   | Mouse {kind=Press;button=Wheel_up;_} ->
       {m with scroll_offset=max 0 (m.scroll_offset-2); auto_scroll=false}
   | Mouse {kind=Press;button=Wheel_down;_} -> {m with scroll_offset=m.scroll_offset+2}
-  | Paste {text; _} when not (m.palette_open || m.models_picker_open) ->
+  | Paste {text; _} when not (m.palette_open || m.picker<>None) ->
       {m with composer=m.composer ^ text; pasted=true}
-  | Key_shift_enter when m.approval=None && not (m.palette_open || m.models_picker_open) ->
+  | Key_shift_enter when m.approval=None && not (m.palette_open || m.picker<>None) ->
       {m with composer=m.composer ^ "\n"; pasted=true}
   | Key_backspace when Option.exists (fun a -> not a.denying_with_feedback) m.approval -> m
   | Key_backspace ->
-      if m.models_picker_open then
-        let len = String.length m.models_query in
-        let q =
-          if len > 0 then String.sub m.models_query 0 (len - 1) else ""
-        in
-        { m with models_query = q; models_selected = 0 }
+      if m.picker<>None then
+        {m with picker_query=Cell_width.drop_last m.picker_query; picker_selected=0; hitboxes=[]}
       else if m.palette_open then
         let len = String.length m.palette_query in
         let q =
@@ -328,11 +329,12 @@ let handle_event m (ev : Input_parser.event) =
             in
             { m with composer = comp; pasted=m.pasted && comp <> "" })
   | Key_enter ->
-      if m.models_picker_open then
-        let matches = filter_models m.models_query m.available_models in
-        match List.nth_opt matches m.models_selected with
-        | Some chosen -> select_model m chosen
-        | None -> { m with models_picker_open = false }
+      if m.picker<>None then
+        let matches = picker_matches m in
+        match m.picker, List.nth_opt matches m.picker_selected with
+        | Some Models, Some chosen -> select_model m chosen
+        | Some (Providers _), Some chosen -> select_provider m chosen
+        | _ -> m
       else if m.palette_open then
         let query = match m.palette_selected with
           | None -> String.trim m.palette_query
@@ -340,7 +342,7 @@ let handle_event m (ev : Input_parser.event) =
               | Some (name,_) -> name | None -> "") in
         let cmd = if String.starts_with ~prefix:"/" query then query else "/" ^ query in
         if String.starts_with ~prefix:"/" query || List.mem_assoc cmd commands ||
-           String.starts_with ~prefix:"/model " cmd then
+           String.starts_with ~prefix:"/model " cmd || String.starts_with ~prefix:"/provider " cmd then
           execute_slash_command m cmd
         else (match filter_commands query with
           | [one, _] -> execute_slash_command m one
@@ -383,11 +385,12 @@ let handle_event m (ev : Input_parser.event) =
                 status_flash = Some "Waiting for model (Esc to cancel)";
               })
   | Key_char c ->
-      if m.models_picker_open then
+      if m.picker<>None then
         {
           m with
-          models_query = m.models_query ^ String.make 1 c;
-          models_selected = 0;
+          picker_query = m.picker_query ^ String.make 1 c;
+          hitboxes = [];
+          picker_selected = 0;
         }
       else if m.palette_open then
         { m with palette_query = m.palette_query ^ String.make 1 c; palette_selected=None; hitboxes=[] }

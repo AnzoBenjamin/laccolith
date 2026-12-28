@@ -56,7 +56,7 @@ native_fixtures=(
 expected_fixtures=(
   native_abi capability_types source_manifest validation_helper release_helper
   "${native_fixtures[@]}"
-  cli_smoke verification_evidence session_pty provider_loopback
+  cli_smoke verification_evidence session_pty provider_loopback provider_switch installer macos_signing
 )
 
 # Write one structured result even when a profile exits before all fixtures run.
@@ -186,6 +186,9 @@ C
   flags=(--profile "$profile" --build-dir "$build" --cache=disabled --no-config)
   run dune build "${flags[@]}" @all
   cli="$build/default/bin/laccolith.exe"
+  if [[ $platform == Darwin ]]; then
+    run bash scripts/ci/macos-sign.sh "$cli" "$target" adhoc
+  fi
   binary="$root/evidence/$profile.binary.json"
   log "+ Check the binary format, architecture, version and native ABI"
   python3 scripts/release.py inspect --target "$target" --cli "$cli" --version "$version" \
@@ -239,6 +242,9 @@ C
   fixture verification_evidence 120 python3 test/evidence_fixture.py "$cli"
   fixture session_pty 180 python3 test/session_fixture.py "$cli"
   fixture provider_loopback 180 python3 test/provider_fixture.py "$cli"
+  fixture provider_switch 120 python3 test/provider_switch_fixture.py "$cli"
+  fixture installer 90 python3 -B test/install_fixture.py install.sh
+  fixture macos_signing 90 python3 -B test/macos_sign_fixture.py scripts/ci/macos-sign.sh
 
   python3 scripts/release.py inspect --target "$target" --cli "$cli" --version "$version" \
     | cmp "$binary" -

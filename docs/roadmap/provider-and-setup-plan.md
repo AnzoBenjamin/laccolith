@@ -59,6 +59,41 @@ have deterministic loopback fixtures and explicit unavailable behavior for
 missing credentials, malformed streams or unavailable executables. Live
 service qualification remains separate.
 
+In the CLI, `/providers` opens the saved-provider picker and `/provider NAME`
+switches the current session. `laccolith --provider NAME` starts on a named
+route. Auto selection uses the first model returned by the selected provider.
+If a compatible client uses a different model, select that exact ID with
+`/model ID` before comparing requests. The active route's discovery probe
+checks the catalog. A generation probe requires `--allow-billable`.
+The probe prints the selected model and uses the normal model timeout,
+including `LACCOLITH_MODEL_TIMEOUT_MS`. An HTTP rejection ends the request.
+Only known error codes produce fixed diagnostic text. A 429 does not
+trigger a retry, model switch or change of endpoint.
+
+`laccolith provider models [NAME]` lists the selected route's catalog.
+If a row has neither a combined window nor an input ceiling, look up its
+exact ID in the bundled reference. Mark estimates with `~` in text and
+`metadata_status: "estimated"` in headless JSON. An unmatched ID without
+limits has status `limits_unknown`. Preserve provider order and explicit
+limits, including separate input limits. Do not send reference output
+limits in generation requests. Tool hints in the picker have no authority.
+
+To refresh the offline data, obtain a local copy of the public
+[models.dev catalog](https://models.dev/api.json), then run
+`python3 scripts/model_reference.py api.json > provider/model_reference.ml`
+and review the generated changes. The source digest is recorded in the
+generated file. See `provider/MODELS-DEV-LICENSE` for attribution.
+
+The Responses decoder accepts one optional `[DONE]` marker after a validated
+`response.completed` event. It rejects a marker in place of completion, an
+extra terminal or trailing data. The probe reports HTTP errors, transport
+timeouts and invalid streams separately. The loopback gate checks the
+decoder without sending a real prompt or using a provider credential.
+
+For Chat Completions, a text-only reply ending in `stop` and `[DONE]` can
+have one additional text-only chunk. Discard that chunk. Any trailing
+chunk on a tool turn invalidates the entire batch.
+
 For every native tool route, capture the outgoing continuation in a local
 fixture server. Feed the first response in chunks split inside UTF-8,
 framing delimiters and escaped arguments. Interleave independent requests.

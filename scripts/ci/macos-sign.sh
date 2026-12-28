@@ -132,14 +132,14 @@ else
     fail "Missing Developer ID, secure timestamp, expected team or hardened runtime"
   fi
   # Retire the signing identity before waiting for the notary service.
-  security delete-keychain "$keychain"
+  security delete-keychain "$keychain" || fail "Could not delete temporary signing keychain"
   keychain=
   # Apple's ticket is associated with the signed code. A bare executable
   # cannot be stapled. Submit a ZIP, then package the identical signed bytes.
   ditto -c -k --keepParent "$cli" "$scratch/laccolith.zip"
   xcrun notarytool submit "$scratch/laccolith.zip" --key "$scratch/notary.p8" \
     --key-id "$key_id" --issuer "$issuer" --wait --timeout 20m --output-format json \
-    > "$scratch/notary.json"
+    > "$scratch/notary.json" || fail "Apple notarization request failed"
   submission=$(python3 - "$scratch/notary.json" <<'PY'
 import json
 import sys

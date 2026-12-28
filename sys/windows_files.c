@@ -371,12 +371,18 @@ typedef union {
     BYTE storage[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
 } user_info;
 
-static int current_user(user_info *user) {
+typedef union {
+    TOKEN_OWNER owner;
+    BYTE storage[sizeof(TOKEN_OWNER) + SECURITY_MAX_SID_SIZE];
+} owner_info;
+
+static int current_user(user_info *user, owner_info *default_owner) {
     HANDLE token;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
         return win_error(GetLastError());
     DWORD bytes;
-    int rc = GetTokenInformation(token, TokenUser, user, sizeof *user, &bytes) ?
+    int rc = GetTokenInformation(token, TokenUser, user, sizeof *user, &bytes) &&
+        GetTokenInformation(token, TokenOwner, default_owner, sizeof *default_owner, &bytes) ?
         LACCOLITH_OK : win_error(GetLastError());
     CloseHandle(token);
     return rc;
@@ -384,7 +390,8 @@ static int current_user(user_info *user) {
 
 static int private_object(const char *path, int directory, int create) {
     user_info user;
-    int rc = current_user(&user);
+    owner_info default_owner;
+    int rc = current_user(&user, &default_owner);
     if (rc) return rc;
     PSID me = user.user.User.Sid;
     PSECURITY_DESCRIPTOR initial = NULL;
@@ -410,7 +417,15 @@ static int private_object(const char *path, int directory, int create) {
         &owner, NULL, &acl, NULL, &sd);
     CloseHandle(h);
     if (error) return win_error(error);
-    if (!owner || !EqualSid(me, owner) || !acl || !acl->AceCount)
+    /* Elevated tokens can assign BUILTIN\Administrators as the default owner
+       of files created without an explicit descriptor, including SQLite
+       sidecars. Accept it only for files under this token and still require
+       the same user/System-only DACL. Private directories use an explicit
+       user owner and inherit no grants from the surrounding profile. */
+    int valid_owner = owner && (EqualSid(me, owner) ||
+        (!directory && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) &&
+         EqualSid(owner, default_owner.owner.Owner)));
+    if (!valid_owner || !acl || !acl->AceCount)
         rc = LACCOLITH_ERR_PERMISSION;
     /* Refuse unknown ACE types and grants outside the user and LocalSystem, including
        inherit-only grants that could expose a future database or journal. */

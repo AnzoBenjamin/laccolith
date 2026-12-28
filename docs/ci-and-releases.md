@@ -15,25 +15,30 @@ It uses the release profile and a version compiled into the executable.
 | Debian 13 and Fedora 44 | x86-64 and ARM64 | Linux package with each distribution's runtime libraries |
 | macOS 15 | Intel x86-64 | Native build, full suite, package and unpacked CLI |
 | macOS 26 | Apple Silicon ARM64 | Native build, full suite, package and unpacked CLI with deployment target 15.0 |
-| Windows Server 2025 | x86-64 | Native C ABI and package validation, OCaml core, disclosure and TUI tests |
+| Windows Server 2025 | x86-64 | Native CLI, filesystem and process fixtures, provider loopback, ConPTY, ZIP and both PowerShell installers |
 | Windows 11 | ARM64 | Native C ABI and package validation |
 | Windows Server 2025 with WSL2 | x86-64 | Linux package inside Ubuntu 24.04, including a WSL2 kernel check |
 
 The [shared platform workflow](../.github/workflows/platforms.yml) exercises
-the four native package targets, Linux distribution tests and WSL2 in both
-workflows. The extra Arch source build, native Windows tests and workflow
-lint run in ordinary CI. A failed job remains visible while other targets finish.
+five native package targets, Linux distribution tests and WSL2 in both
+workflows. The extra Arch source build, Windows C ABI and package-validation
+matrix, and workflow lint run in ordinary CI. A failed job remains visible
+while the other targets finish.
 
 The macOS deployment target is 15.0. The matrix runs the Intel and Apple
 Silicon binaries on the OS releases shown above. A deployment target is a
 build setting and cannot establish runtime coverage of earlier OS releases.
+The workflow [signs the staged Mac executable ad hoc](macos-signing.md) before
+recording the digest and packaging it. Published builds have no Developer ID
+signature or notarization ticket.
 
 The Linux jobs build once per CPU on Ubuntu 24.04. Each distribution job
 uses that exact archive. This tests compatibility with different userlands
 and shared libraries. Docker containers share the runner's Linux kernel.
-The Windows WSL2 job uses a Windows host and a separate Linux kernel. A
-successful native Windows header or OCaml suite does not establish Win32
-filesystem, child-process or terminal support. There is no Windows EXE package.
+The Windows WSL2 job uses a Windows host and a separate Linux kernel. The
+native x64 Windows job runs the unpacked EXE with the bundled DLLs and tests
+installation in Windows PowerShell 5.1 and PowerShell 7. The Windows ARM64
+job checks the C ABI and package validator. It produces no ARM64 EXE.
 
 The runtime jobs verify SHA-256, unpack into a temporary directory, check
 the compiled version and run the CLI and loopback provider fixtures. They
@@ -75,11 +80,12 @@ gh run download "$run_id" --name laccolith-1.2.3-rc.1 --dir dist
 ```
 
 On macOS use `shasum -a 256 -c SHA256SUMS`. See [installation and runtime
-requirements](install.md). The bundle contains four `.tar.gz` archives
-and `SHA256SUMS`. Each archive contains an executable named `laccolith`,
-`README.md` and `BUILD.json`. The metadata binds the version, target, ABI,
-Git commit, validated source digest and executable digest. GitHub delivery
-uses tag `v<version>`. A conflicting tag or existing release is never replaced.
+requirements](install.md). The bundle contains four Unix archives, one Windows
+ZIP, both installers and `SHA256SUMS`. The Unix archives contain `laccolith`,
+`README.md` and `BUILD.json`. The ZIP includes `laccolith.exe`, runtime DLLs and
+their notices. The metadata binds the version, target, ABI, Git commit,
+validated source digest and executable digest. GitHub delivery uses the tag
+`v<version>`. A conflicting tag or existing release is never replaced.
 To publish an existing draft, review and publish it through GitHub.
 
 Only the optional GitHub Release job has permission to write repository

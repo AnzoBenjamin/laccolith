@@ -78,7 +78,7 @@ Load command 11
         if [[ $ERROR == ambiguous ]]; then
           echo '  4) 4444444444444444444444444444444444444444 "Developer ID Application: Another (ABCDEF1234)"'
         fi ;;
-      delete-keychain) [[ $ERROR != cleanup ]]; rm "$chain" ;;
+      delete-keychain) [[ $ERROR != cleanup ]] || exit 1; rm "$chain" ;;
       *) exit 1 ;;
     esac ;;
   codesign)
@@ -115,7 +115,7 @@ Load command 11
   xcrun)
     [[ $1 == notarytool && $2 == submit && -f $3 && $4 == --key && $(< "$5") == *sample-key* ]]
     [[ $* == *'--key-id KEY1234567 --issuer 00000000-1111-2222-3333-444444444444 --wait --timeout 20m --output-format json' ]]
-    [[ $ERROR != offline ]]
+    [[ $ERROR != offline ]] || exit 1
     printf '{"id":"%s","status":"%s"}\n' "$SUBMISSION" "${STATUS-Accepted}" ;;
   *) exit 1 ;;
 esac

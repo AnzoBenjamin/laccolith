@@ -153,6 +153,21 @@ static void private_state(void) {
     CHECK(DeleteFileW(L"state\\private\\duplicate"));
     CHECK(DeleteFileW(L"state\\private\\journal.db"));
 
+    int fd;
+    OK(laccolith_sys_open_workspace("state/private", &fd));
+    OK(laccolith_sys_create_atomic_nofollow(fd, "registry.toml", original, sizeof original));
+    OK(laccolith_win_check_owner("state/private/registry.toml", 0));
+    OK(laccolith_sys_write_atomic_nofollow(fd, "registry.toml", changed, sizeof changed));
+    OK(laccolith_win_check_owner("state/private/registry.toml", 0));
+    PSECURITY_DESCRIPTOR exposed;
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:P(A;;FA;;;WD)", SDDL_REVISION_1, &exposed, NULL));
+    CHECK(SetFileSecurityW(L"state\\private\\registry.toml", DACL_SECURITY_INFORMATION, exposed));
+    LocalFree(exposed);
+    CHECK(laccolith_win_check_owner("state/private/registry.toml", 0) == LACCOLITH_ERR_PERMISSION);
+    CHECK(DeleteFileW(L"state\\private\\registry.toml"));
+    OK(laccolith_sys_close_workspace(fd));
+
     PSECURITY_DESCRIPTOR sd;
     CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
         L"D:P(A;OICI;FA;;;WD)", SDDL_REVISION_1, &sd, NULL));

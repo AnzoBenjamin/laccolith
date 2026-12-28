@@ -66,7 +66,7 @@ type protocol =
   | Gemini
   | Lmstudio of { response_id : string option; started : bool }
 
-type terminal = Pending | Complete | Invalid
+type terminal = Pending | Complete | Complete_with_done | Invalid
 
 type sse_decoder = {
   dialect : dialect;
@@ -102,6 +102,13 @@ let validate_item (r : response_item) item =
 
 let decode_one dec (ev : Sse_parser.sse_event) =
   if dec.terminal = Invalid then dec, [] else
+  let done_marker = String.trim ev.data = "[DONE]" in
+  (* Some Responses gateways append the generic SSE sentinel after the
+     structured completion. It cannot complete a response by itself. *)
+  if dec.dialect = Openai_responses && dec.terminal = Complete && done_marker
+     && List.mem ev.event_type [None; Some "message"] then
+    {dec with terminal=Complete_with_done}, []
+  else
   let state = ref dec in
   try
     require (dec.terminal = Pending);
@@ -119,7 +126,6 @@ let decode_one dec (ev : Sse_parser.sse_event) =
       state := {!state with terminal=Complete};
       Option.iter (fun u -> emit (Usage u)) !state.usage;
       emit (Completed {stop_reason}) in
-    let done_marker = String.trim ev.data = "[DONE]" in
     let j = if done_marker then `Assoc [] else parse ev.data in
     require (field "error" j = `Null);
     let kind = match ev.event_type, str "type" j with

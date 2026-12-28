@@ -104,7 +104,9 @@ main() {
     force=no
     while [ "$#" -gt 0 ]; do
         case "$1" in
-            --version) [ "$#" -ge 2 ] && [ -n "$2" ] || die "Missing version"; version=$2; shift ;;
+            --version)
+                if [ "$#" -lt 2 ] || [ -z "$2" ]; then die "Missing version"; fi
+                version=$2; shift ;;
             --no-modify-path) modify_path=no ;;
             --force) force=yes ;;
             --help|-h) printf '%s\n' 'Usage: sh install.sh [--version vX.Y.Z] [--no-modify-path] [--force]'; return ;;
@@ -161,7 +163,9 @@ main() {
     if [ -z "$version" ]; then
         version=${asset#laccolith-}
         version=${version%"-$target.tar.gz"}
-        valid_version "$version" && [ "${version%%-*}" = "$version" ] || die 'Invalid latest stable release.'
+        if ! valid_version "$version" || [ "${version%%-*}" != "$version" ]; then
+            die 'Invalid latest stable release.'
+        fi
     fi
     prefix=laccolith-$version-$target
     [ "$asset" = "$prefix.tar.gz" ] || die "Expected a checksum for $prefix.tar.gz."
@@ -181,7 +185,7 @@ main() {
     cli=$work/laccolith
     (ulimit -f 262144 && tar -xOzf "$work/package" "$prefix/laccolith") > "$cli" ||
         die 'Cannot extract the executable.'
-    [ -s "$cli" ] && [ "$(wc -c < "$cli")" -le 134217728 ] || die 'Invalid executable size.'
+    if [ ! -s "$cli" ] || [ "$(wc -c < "$cli")" -gt 134217728 ]; then die 'Invalid executable size.'; fi
     chmod 755 "$cli"
     reported=$("$cli" --version) || die 'Cannot run Laccolith. Check OS and runtime library requirements.'
     [ "$reported" = "laccolith $version (sys-abi 5)" ] || die "Unexpected CLI version. Expected $version."

@@ -8,6 +8,10 @@ module Win = Laccolith_sys.Windows
 let ( / ) = Filename.concat
 let check label condition = if not condition then failwith label
 let saved = function Ok value -> value | Error error -> failwith (Config.error_to_string error)
+let private_path label ~is_dir path =
+  match Win.check_owner path ~is_dir with
+  | Ok () -> ()
+  | Error error -> failwith (label ^ " (" ^ Laccolith_sys.error_to_string error ^ ")")
 
 let unsafe label f =
   match f () with
@@ -30,7 +34,7 @@ let routes root workspace_root =
     check "unexpected config path" (Config.default_user_config_path () = Some path);
     check "registry not empty" (saved (Config.load_routes ()) = []);
     check "route stored in wrong directory" (saved (Config.add_route route) = path);
-    check "unprotected registry" (Win.check_owner path ~is_dir:false = Ok ());
+    private_path "unprotected registry" ~is_dir:false path;
     ignore (saved (Config.rotate_reference route ~credential_ref:"env:FIXTURE_KEY"));
     check "registry reopen" (saved (Config.load_routes ()) =
       [{route with credential_ref="env:FIXTURE_KEY"}]);
@@ -78,7 +82,7 @@ let sessions workspace_root =
      | exception Session_owner.Busy _ -> ()
      | fd -> Unix.close fd; failwith "same session acquired twice");
     Store.append_event store ~session_id ~kind:"fixture" ~payload:"preserved";
-    check "unprotected database" (Win.check_owner db_path ~is_dir:false = Ok ());
+    private_path "unprotected database" ~is_dir:false db_path;
     let reader = Store.open_store ~db_path:(State.db_path ~workspace_root) in
     Fun.protect ~finally:(fun () -> Store.close_store reader) (fun () ->
       check "concurrent reader" (Store.session_exists reader ~workspace_root ~session_id)));
@@ -116,7 +120,7 @@ let () =
   Unix.putenv "XDG_STATE_HOME" (root / "xdg-state");
   let state = State.directory ~workspace_root in
   check "explicit state path" (Filename.dirname state = root / "xdg-state" / "laccolith");
-  check "state ACL" (Win.check_owner state ~is_dir:true = Ok ());
+  private_path "state ACL" ~is_dir:true state;
   routes root workspace_root;
   trust workspace_root;
   Eio_main.run @@ fun env ->

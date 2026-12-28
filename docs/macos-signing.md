@@ -45,15 +45,16 @@ the published `SHA256SUMS`. A checksum by itself cannot authenticate a signer.
 
 ## Optional Developer ID and notarization
 
-Use this option only for a reviewed, trusted release revision. It requires
+The helper's local `developer-id` mode is for a reviewed release revision. It requires
 Apple Developer Program access, a valid **Developer ID Application**
 certificate with its private key, and an App Store Connect team API key
-authorized to submit to Apple's notary service. Configure all six Actions
-secrets before enabling `developer_id` in a manual [Release](ci-and-releases.md)
-run. Keep the private files and their base64 encodings out of the repository,
-workflow logs and artifacts. Base64 provides no confidentiality.
+authorized to submit to Apple's notary service. Supply the six settings below
+in the signing process's environment and invoke the helper with
+`developer-id` as the third argument. The GitHub release workflow uses ad hoc
+signing. Keep private files and their base64 encodings out of the repository,
+logs and artifacts. Base64 provides no confidentiality.
 
-| Actions secret | Value |
+| Environment variable | Value |
 |---|---|
 | `LACCOLITH_APPLE_CERT_P12_BASE64` | Single-line base64 of the exported PKCS#12 identity, including its private key |
 | `LACCOLITH_APPLE_CERT_PASSWORD` | Nonempty password for that export |
@@ -62,8 +63,7 @@ workflow logs and artifacts. Base64 provides no confidentiality.
 | `LACCOLITH_APPLE_NOTARY_KEY_ID` | Ten-character ID of that API key |
 | `LACCOLITH_APPLE_NOTARY_ISSUER_ID` | Issuer UUID of the App Store Connect team key |
 
-Enabling this option **sends each signed macOS executable to Apple**, even
-when delivery is set to `artifacts`. The signing step uses a temporary
+This mode **sends each signed macOS executable to Apple**. The helper uses a temporary
 keychain and selects exactly one matching identity. It requires a strict
 signature check, the expected team, a secure timestamp and hardened runtime.
 The helper deletes the keychain before submitting a ZIP with

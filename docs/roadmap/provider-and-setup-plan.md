@@ -59,6 +59,19 @@ have deterministic loopback fixtures and explicit unavailable behavior for
 missing credentials, malformed streams or unavailable executables. Live
 service qualification remains separate.
 
+In the CLI, `/providers` opens the saved-provider picker and `/provider NAME`
+switches the current session. `laccolith --provider NAME` starts on a named
+route. Auto selection uses the first model returned by the selected provider.
+If a compatible client uses a different model, select that exact ID with
+`/model ID` before comparing requests. The active route's discovery probe
+checks the catalog. A generation probe requires `--allow-billable`.
+
+The Responses decoder accepts one optional `[DONE]` marker after a validated
+`response.completed` event. It rejects a marker in place of completion, an
+extra terminal or trailing data. The probe reports HTTP errors, transport
+timeouts and invalid streams separately. The loopback gate checks the
+decoder without sending a real prompt or using a provider credential.
+
 For every native tool route, capture the outgoing continuation in a local
 fixture server. Feed the first response in chunks split inside UTF-8,
 framing delimiters and escaped arguments. Interleave independent requests.

@@ -1,15 +1,32 @@
 # Laccolith
 
-Laccolith is a local-first, BYOK coding CLI in development. Dune builds
-one native OCaml 5 executable with a Zig static library, native ABI v5
-and system SQLite and libcurl bindings.
+Laccolith is a local-first, bring-your-own-key coding CLI in development.
+It runs as a native OCaml 5 executable with SQLite and libcurl bindings.
+
+## Install
+
+On Linux or macOS, run this in your terminal.
+
+```sh
+curl -fsSL https://github.com/AnzoBenjamin/laccolith/releases/latest/download/install.sh | sh
+```
+
+On x64 Windows, run this in PowerShell.
+
+```powershell
+irm https://github.com/AnzoBenjamin/laccolith/releases/latest/download/install.ps1 | iex
+```
+
+Open a new terminal and type `laccolith` to launch the CLI. Run `laccolith init`
+to configure a provider. The [installation guide](docs/install.md) covers
+manual downloads, checksums, PATH settings, and platform requirements.
 
 [CI and releases](docs/ci-and-releases.md) describes the Linux distributions,
 macOS and Windows checks. Routine CI runs the development profile. Use
 [Actions → Release](https://github.com/AnzoBenjamin/laccolith/actions/workflows/release.yml)
-for versioned Linux and macOS archives on x86-64 and ARM64. The default
-delivery mode builds an Actions bundle. Publication is an explicit choice.
-See [installation](docs/install.md) for dependencies and Windows via WSL2.
+for versioned Linux and macOS archives on x86-64 and ARM64 and a native
+Windows x64 ZIP. The default delivery mode builds an Actions bundle.
+Publication is an explicit choice.
 
 ## Run the development build
 
@@ -32,6 +49,12 @@ non-interactive path. There is no automatic migration of old flat
 config files; back up an old file before creating a named registry. Inspect
 `"$cli" provider show --effective` before sending prompts. `provider probe`
 requests metadata; only `--allow-billable` requests a completion.
+
+Use `/providers` in the TUI to pick a saved provider, or enter `/provider NAME`.
+To start on a particular route, run `laccolith --provider NAME`. These choices
+leave the saved default and other routes in place. After switching, use
+`/models` to select the exact model ID you expect. Check a named route with
+`laccolith provider probe NAME`. Add `--allow-billable` to test generation.
 
 Launching Laccolith in a new workspace trusts its current policy by default.
 Run it only in workspaces you intend to share with the selected provider:

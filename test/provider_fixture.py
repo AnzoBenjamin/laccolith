@@ -225,6 +225,12 @@ def stream(dialect, calls=(), text="", fault=None):
         return s + terminal + 'data: {"partial":'
     if fault == "error":
         return s + frame({"error": {"message": "fixture-private-error"}})
+    if fault == "early_done":
+        return s + DONE
+    if fault == "duplicate_done":
+        return s + terminal + DONE + DONE
+    if fault == "data_after_done":
+        return s + terminal + DONE + frame({"delta": "unexpected"}, "response.output_text.delta")
     return s + terminal * (2 if fault == "duplicate" else 1)
 
 
@@ -616,7 +622,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     denial = ("denied", "delete_file", {"path": "../outside"})
     faults = {ANTHROPIC: ["missing_block_stop", "wrong_index", "duplicate_block_stop", "invalid_args",
                           "missing_tool_input", "incomplete"],
-              RESPONSES: ["missing_item_stop", "missing_final_call", "mismatch", "changed_args", "incomplete"],
+              RESPONSES: ["missing_item_stop", "missing_final_call", "mismatch", "changed_args", "incomplete",
+                          "early_done", "duplicate_done", "data_after_done"],
               GEMINI: ["blocked", "bad_part"], CHAT: ["missing_finish", "premature_finish", "incomplete"]}
     counts = {ANTHROPIC: (20, 7, 12, 3), RESPONSES: (20, None, 0, None),
               GEMINI: (20, 7, None, None), CHAT: (20, None, None, None)}
@@ -752,6 +759,13 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         assert not requests
         assert "Provider discovery available" in run("doctor", "provider", dialect)
         assert not requests
+        if dialect == RESPONSES:
+            # A gateway may append one untyped marker after the validated
+            # Responses terminal, with or without a final blank line.
+            for marker in (DONE, DONE.rstrip()):
+                expect(stream(dialect, text="OK") + marker)
+                run("provider", "probe", dialect, "--allow-billable")
+                assert len(requests) == 1
         for response, code in [(answer, 1), (stream(dialect, first, text="OK"), 1),
                                (stream(dialect, text="OK"), 0)]:
             expect(response)

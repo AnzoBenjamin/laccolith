@@ -164,3 +164,8 @@
  (alias runtest)
  (deps source_manifest_fixture.py ../scripts/source_manifest.py)
  (action (run python3 %{dep:source_manifest_fixture.py} %{dep:../scripts/source_manifest.py})))
+
+(rule
+ (alias runtest)
+ (deps release_fixture.py ../scripts/release.py)
+ (action (run python3 -B %{dep:release_fixture.py} %{dep:../scripts/release.py})))

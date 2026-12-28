@@ -1,15 +1,13 @@
 # Implementation audit through Phase 6
 
-**2026-12-27 · Ubuntu 24.04 and macOS 15 · dev and release matrix passed at `ceb5f17`**
-
-[Native validation run 52067814460](https://github.com/AnzoBenjamin/laccolith/actions/runs/52067814460)
-completed all 16 fixtures in every job. Fresh local Linux builds matched the
-CI source digest in both profiles. Those historical artifacts cover revision `ceb5f17` and ABI v3. The current
-working tree uses ABI v5 and needs its own platform evidence. The release
-profile is a Dune build configuration. The executable still reports `0.1.0-dev`.
-There is no stable on-disk upgrade contract. The
-[workplan](production-workplan.md) defines six gates through Phase 6. Phase 4
-is unassigned.
+See [CI and releases](../ci-and-releases.md) for the current matrix,
+per-target evidence, manual packaging and publication controls. The
+[prior native validation run](https://github.com/AnzoBenjamin/laccolith/actions/runs/52173174286)
+at `395a7fb` passed 24 fixtures per profile on Ubuntu 24.04 x86-64 and
+macOS 15 ARM64 with ABI v5. That evidence predates the expanded matrix.
+The older ABI v3 results below remain tied to their original commit.
+Development builds report `0.1.0-dev`. A manually requested release embeds
+its selected version. There is no stable on-disk upgrade contract.
 
 ## Language review follow-up
 
@@ -34,7 +32,7 @@ line. Provider latency and peak resident memory require separate measurements.
 
 | Gate | Evidence and current implementation | Still unqualified |
 |---|---|---|
-| M1.0 · Native foundation | Both profiles built and ran on Ubuntu and macOS, linked curl and SQLite, and completed the full fixture list. Both platforms rejected an incompatible ABI. Linux rejected a missing curl symbol. Both macOS archives reported a 15.0 minimum. | WSL2, user provisioning and the full OS-specific fault matrix remain open. |
+| M1.0 · Native foundation | Both profiles built and ran on Ubuntu and macOS, linked curl and SQLite, and completed the full fixture list. Both platforms rejected an incompatible ABI. Linux rejected a missing curl symbol. Both macOS archives reported a 15.0 minimum. | Native Windows CLI support, user provisioning and the full OS-specific fault matrix remain open. |
 | M1.1 · Pure core | 8,010 property checks: evidence decisions, invalid transitions, replay/codec truncation, shell eligibility, patch equivalence and typed tool-registry decoding including transaction arrays. | Exhaustive correlation for every future attempt, claim and receipt; cryptographic authenticity of local journal data. Some host and persistence boundary fields remain strings. |
 | M1.2 · Host and store | Mutation and runtime fixtures cover no-clobber, ambiguous create, mode preservation, stale bases, lock contention, interrupted edits, rollback, process admissions/results, transaction kill boundaries and restart recovery. One-use approvals cover ordered basis and result manifests. Mode or content drift before admission prevents all writes. Recovery images stay private. | Full-disk, storage corruption and every native syscall failure combination; secure erasure of old DB pages/backups; exhaustive descendant and platform cleanup behavior. Mixed publication/transaction images remain pending for inspection. |
 | M1.3 · Agent and UI | Both CI platforms passed headless and PTY journal parity, reviewed resumed turns, narrow and wide terminal runs, the 128 KiB backpressure case and the large paste. The renderer has deterministic Unicode display-cell tests for CJK, combining marks, emoji clusters, wrapping and composer tails. Fixture cache hits appear in the HUD and usage journal; the explicit cache probe uses an identical bounded synthetic prefix and provider-reported cached-token usage. Replay sends no requests. | Live-provider cache hits, full daily-use parity, accessibility and wider terminal coverage. |
@@ -99,11 +97,10 @@ readiness. The following gaps remain before broader claims or Phase 7 scope.
 
 ### P1 · Before broader platform or evidence claims
 
-1. **Finish native platform qualification.** The hosted matrix passed.
-   WSL2, clean-machine user setup and the wider platform fault matrix remain
-   untested. GitHub reported that checkout, artifact upload and Zig setup
-   actions targeting Node 20 ran under Node 24. Check action compatibility
-   during the next workflow update.
+1. **Finish native platform qualification.** Examine the current platform
+   and package results for the exact revision. WSL2 exercises the Linux
+   binary. Native Windows execution, clean-machine upgrades and the wider
+   platform fault matrix still need separate qualification.
 2. **Bound the verification claim to captured inputs.** The built-in Linux
    Dune path has read-only source and scratch output checks. Arbitrary commands
    stay at observation level. Dynamic dependency closure, all environmental
@@ -217,8 +214,9 @@ export PATH="$HOME/.cache/laccolith-tools/usr/bin:$PATH"
 export OPAMROOT="$HOME/.cache/laccolith-tools/opam"
 eval "$(opam env --switch=laccolith)"
 
-scripts/validate.sh "$(mktemp -d)" dev
-scripts/validate.sh "$(mktemp -d)" release
+scripts/validate.sh
+# Run both profiles explicitly when needed
+scripts/validate.sh "$(mktemp -d)" both
 git diff --check
 ```
 

@@ -866,3 +866,33 @@ It records its own version, compiler version, physical line ranges and source
 digest. A parse failure or unsupported language selects a labelled partial
 heuristic. These are syntax observations. Type resolution, indexing whole
 repositories and the durable generations of ADR-026 remain separate work.
+
+## ADR-031 — Separate continuous validation from versioned releases
+
+**Decision**
+
+Pushes and pull requests run development checks. A manual dispatch chooses
+the source ref, release version and delivery mode. Both workflows reuse the
+same native build and package checks. Only a requested draft or publication
+enables the repository write job. An artifacts-only run creates no tag.
+
+Build natively on x86-64 and ARM64 Linux and macOS. Use baseline Zig CPU
+features. Check the executable header, actual host and compiled version
+before and after validation. Keep Ubuntu 24.04 as the Linux package build
+baseline. Newer rolling systems can require a newer glibc than other targets
+provide. Build independently on Arch in CI and exercise the Ubuntu archives
+on Arch, Debian and Fedora, using each distribution's system libraries.
+The macOS compiler omits its optional Homebrew zstd dependency.
+
+Exercise the x86-64 Linux archive on a Windows runner inside WSL2. On native
+Windows, check the C ABI and package verifier on both CPUs and the portable
+OCaml core and TUI suites on x86-64. Keep the separate Win32 qualification
+gate from ADR-001. Do not infer CLI support from these component tests.
+
+**Evidence**
+
+Archive the exact executable covered by the fixture evidence. Require all
+four package targets, a common source digest and revision, matching release
+versions, correct binary formats and valid checksums before delivery.
+Retain per-job logs and source manifests independently of release files.
+See [CI and release operations](../ci-and-releases.md).

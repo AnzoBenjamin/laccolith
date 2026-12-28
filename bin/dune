@@ -1,7 +1,15 @@
+(rule
+ (target build_version.ml)
+ (action
+  (with-stdout-to %{target}
+   (run sh -ec
+    "case $1 in ''|*[!0-9A-Za-z.+-]*) echo 'Invalid build version' >&2; exit 1;; esac; printf 'let value = \"%s\"\\n' \"$1\""
+    build-version %{env:LACCOLITH_BUILD_VERSION=0.1.0-dev}))))
+
 (library
  (name laccolith_runtime)
  (wrapped false)
- (modules (:standard \ laccolith cli_common cache_probe provider_cli session_cli
+ (modules (:standard \ laccolith build_version cli_common cache_probe provider_cli session_cli
                        verify_cli headless terminal_session terminal_worktree))
  (modes native)
  (libraries laccolith_core laccolith_host laccolith_store laccolith_sys
@@ -9,7 +17,7 @@
 
 (executable
  (name laccolith)
- (modules laccolith cli_common cache_probe provider_cli session_cli
+ (modules laccolith build_version cli_common cache_probe provider_cli session_cli
           verify_cli headless terminal_session terminal_worktree)
  (public_name laccolith)
  (modes native)

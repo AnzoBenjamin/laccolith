@@ -308,8 +308,12 @@ through the same host execution path. Laccolith records engine identity and
 observed inputs and never treats a version probe or caller-supplied success
 boolean as a verification result.
 
-Platform support is qualified independently per OS:
-- **Tier 1:** Linux and macOS (native `laccolith-sys`, Eio, full test suites).
-- **Tier 2:** Windows (WSL2 supported immediately; native Windows ConPTY, Job
-  Objects, and Win32 handles promoted to Tier 1 only after passing the
-  independent Windows qualification gate).
+[CI and release operations](../ci-and-releases.md) distinguishes native
+builds, distribution compatibility tests and Windows coverage.
+
+- **Tier 1 Linux and macOS** use native `laccolith-sys` and Eio builds on
+  x86-64 and ARM64. Each package is tested on its own CPU architecture.
+- **Tier 2 Windows** uses the Linux CLI inside WSL2. Separate native Windows
+  component checks cover the C ABI and packaging on both CPUs plus the pure
+  x86-64 OCaml suites. Native CLI support still requires independent
+  qualification of ConPTY, Job Objects and Win32 handles.

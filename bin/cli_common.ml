@@ -2,7 +2,7 @@ module Workspace_state = Laccolith_host.Workspace_state
 exception Exit_status of int
 let exit status = raise (Exit_status status)
 
-let version = "0.1.0-dev"
+let version = Build_version.value
 
 exception Configuration_error of string
 

@@ -2,7 +2,14 @@
 
 Laccolith is a local-first, BYOK coding CLI in development. Dune builds
 one native OCaml 5 executable with a Zig static library, native ABI v5
-and system SQLite and libcurl bindings. This is a development build.
+and system SQLite and libcurl bindings.
+
+[CI and releases](docs/ci-and-releases.md) describes the Linux distributions,
+macOS and Windows checks. Routine CI runs the development profile. Use
+[Actions → Release](https://github.com/AnzoBenjamin/laccolith/actions/workflows/release.yml)
+for versioned Linux and macOS archives on x86-64 and ARM64. The default
+delivery mode builds an Actions bundle. Publication is an explicit choice.
+See [installation](docs/install.md) for dependencies and Windows via WSL2.
 
 ## Run the development build
 
@@ -267,7 +274,7 @@ Changed checkers or undeclared inputs can make a comparison inconclusive.
   `outline` reports its producer and compiler version. Unsupported languages
   and failed parses use a labelled partial fallback.
 - `sys/` contains the Zig and C native boundary.
-- `scripts/validate.sh` runs the development and release checks locally.
+- `scripts/validate.sh` runs development checks locally. Pass a directory and `release` or `both` for other profiles.
 - `bin/` contains the TUI, headless and setup command entry points.
 - `docs/product-vision.md` describes the product, multi-step loop, and UX.
 - `docs/architecture/` describes the OCaml 5 + Zig host, pure state machine,

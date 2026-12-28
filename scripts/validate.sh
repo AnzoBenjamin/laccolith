@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # Run in an active opam environment. No dependency installation or live providers.
-# Usage: scripts/validate.sh [absolute-output-directory [dev|release]]
-# By default use a fresh temporary directory and run both profiles.
+# Usage: scripts/validate.sh [absolute-output-directory [dev|release|both]]
+# Default to the same development gate used on pushes and pull requests.
 set -euo pipefail
 unset COMMANDCODE_API_KEY PYTHONOPTIMIZE
 
 usage() {
-  printf 'Usage: %s [absolute-output-directory [dev|release]]\n' "$0" >&2
+  printf 'Usage: %s [absolute-output-directory [dev|release|both]]\n' "$0" >&2
   exit 2
 }
 
 [[ $# -le 2 ]] || usage
-case ${2-both} in
-  dev|release) profiles=("$2") ;;
+case ${2-dev} in
+  dev|release) profiles=("${2-dev}") ;;
   both) profiles=(dev release) ;;
   *) usage ;;
 esac
@@ -34,6 +34,18 @@ esac
 mkdir -p "$root/evidence"
 printf 'Validation directory: %s\n' "$root"
 platform=$(uname -s)
+case "$platform:$(uname -m)" in
+  Linux:x86_64) target=linux-x86_64 ;;
+  Linux:aarch64) target=linux-arm64 ;;
+  Darwin:x86_64) target=macos-x86_64 ;;
+  Darwin:arm64) target=macos-arm64 ;;
+  *) echo "Unsupported host $platform $(uname -m)" >&2; exit 2 ;;
+esac
+if [[ ${LACCOLITH_TARGET:-$target} != "$target" ]]; then
+  echo "Expected $LACCOLITH_TARGET, running on $target" >&2
+  exit 2
+fi
+version=${LACCOLITH_BUILD_VERSION:-0.1.0-dev}
 
 native_fixtures=(
   test_laccolith core_properties outline_regressions tui_regressions disclosure_regressions
@@ -42,7 +54,7 @@ native_fixtures=(
   sqlite_regressions streaming_regressions bedrock_regressions runtime_io_regressions
 )
 expected_fixtures=(
-  native_abi capability_types source_manifest validation_helper
+  native_abi capability_types source_manifest validation_helper release_helper
   "${native_fixtures[@]}"
   cli_smoke verification_evidence session_pty provider_loopback
 )
@@ -117,6 +129,7 @@ for profile in "${profiles[@]}"; do
   (set -C; : > "$report"; : > "$links"; : > "$outcome"; : > "$manifest"; : > "$after_manifest"; : > "$comparison")
   trap on_exit EXIT
   log "Profile: $profile"
+  log "Native target: $target ($version)"
   mkdir "$build"
   run date -u
   run uname -srm
@@ -167,10 +180,16 @@ int main(void) {
 }
 C
   run "$root/native-$profile"
+  run cc -std=c11 -Wall -Werror -I sys test/abi_layout.c -o "$root/layout-$profile"
+  run "$root/layout-$profile" "${target#*-}"
 
   flags=(--profile "$profile" --build-dir "$build" --cache=disabled --no-config)
   run dune build "${flags[@]}" @all
   cli="$build/default/bin/laccolith.exe"
+  binary="$root/evidence/$profile.binary.json"
+  log "+ Check the binary format, architecture, version and native ABI"
+  python3 scripts/release.py inspect --target "$target" --cli "$cli" --version "$version" \
+    | tee "$binary" | tee -a "$report"
   run ocamlobjinfo "$build/default/sys/laccolith_sys.cmxa"
   # Require both *direct* dynamic dependencies on the actual executable.
   case $platform in
@@ -198,7 +217,9 @@ C
 void laccolith_deliberately_missing(void) {}
 C
     set +e
-    LD_LIBRARY_PATH="$root/missing-lib-$profile${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    # Resolve libcurl even with a distribution linker that defaults to lazy
+    # binding. --version deliberately performs no network request.
+    LD_BIND_NOW=1 LD_LIBRARY_PATH="$root/missing-lib-$profile${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
       "$cli" --version >"$root/evidence/$profile.missing-lib.log" 2>&1
     missing_status=$?
     set -e
@@ -210,6 +231,7 @@ C
   fixture capability_types 30 sh test/capability_types.sh "$build/default"
   fixture source_manifest 30 python3 test/source_manifest_fixture.py "$manifest_tool"
   fixture validation_helper 30 python3 test/validation_fixture.py "$validation_tool"
+  fixture release_helper 60 python3 -B test/release_fixture.py "$cwd/scripts/release.py"
   for name in "${native_fixtures[@]}"; do
     fixture "$name" 300 "$build/default/test/$name.exe"
   done
@@ -218,6 +240,8 @@ C
   fixture session_pty 180 python3 test/session_fixture.py "$cli"
   fixture provider_loopback 180 python3 test/provider_fixture.py "$cli"
 
+  python3 scripts/release.py inspect --target "$target" --cli "$cli" --version "$version" \
+    | cmp "$binary" -
   capture_source "$after_manifest"
   log "+ python3 $manifest_tool --compare $manifest $after_manifest"
   python3 "$manifest_tool" --compare "$manifest" "$after_manifest" \

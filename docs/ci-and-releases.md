@@ -1,0 +1,114 @@
+# Continuous integration and releases
+
+[CI](../.github/workflows/ci.yml) runs the development profile on branch
+pushes and pull requests. New commits cancel superseded runs for the same
+branch or pull request. Tags alone do not trigger a release.
+[Release](../.github/workflows/release.yml) runs only from a manual dispatch.
+It uses the release profile and a version compiled into the executable.
+
+## Platform checks
+
+| Environment | CPUs | Checks |
+|---|---|---|
+| Ubuntu 24.04 | x86-64 and ARM64 | Native OCaml and Zig build, full suite, package and unpacked CLI |
+| Arch Linux rolling | x86-64 | Native development build and full suite in the Arch build image, plus the Linux package in the Arch base image |
+| Debian 13 and Fedora 44 | x86-64 and ARM64 | Linux package with each distribution's runtime libraries |
+| macOS 15 | Intel and Apple Silicon | Native build, full suite, package and unpacked CLI on separate runners |
+| Windows Server 2025 | x86-64 | Native C ABI and package validation, OCaml core, disclosure and TUI tests |
+| Windows 11 | ARM64 | Native C ABI and package validation |
+| Windows Server 2025 with WSL2 | x86-64 | Linux package inside Ubuntu 24.04, including a WSL2 kernel check |
+
+The [shared platform workflow](../.github/workflows/platforms.yml) exercises
+the four native package targets, Linux distribution tests and WSL2 in both
+workflows. The extra Arch source build, native Windows tests and workflow
+lint run in ordinary CI. A failed job remains visible while other targets finish.
+
+The Linux jobs build once per CPU on Ubuntu 24.04. Each distribution job
+uses that exact archive. This tests compatibility with different userlands
+and shared libraries. Docker containers share the runner's Linux kernel.
+The Windows WSL2 job uses a Windows host and a separate Linux kernel. A
+successful native Windows header or OCaml suite does not establish Win32
+filesystem, child-process or terminal support. There is no Windows EXE package.
+
+The runtime jobs verify SHA-256, unpack into a temporary directory, check
+the compiled version and run the CLI and loopback provider fixtures. They
+use no real provider credentials. Sandboxing can be unavailable inside a
+container. The CLI must then refuse a request that requires it. Fedora
+builds of libcurl can produce a loader warning about absent symbol-version
+metadata. The loopback tests exercise actual HTTP requests in that environment.
+
+## Build a release
+
+1. Open [Actions → Release](https://github.com/AnzoBenjamin/laccolith/actions/workflows/release.yml)
+   and select **Run workflow**. Select the branch or tag containing the
+   commit to build.
+2. Enter a version such as `1.2.3` or `1.2.3-rc.1`. Omit the `v` prefix and
+   build metadata. A prerelease suffix marks a GitHub release as a prerelease.
+3. Choose the delivery mode and run the workflow. Review the selected commit
+   and the checksums in the summary.
+
+| Mode | Result |
+|---|---|
+| `artifacts` (default) | Downloadable Actions bundle. No tag or GitHub Release is created. |
+| `draft` | The same files attached to a new draft GitHub Release for review. |
+| `publish` | A new published GitHub Release for the selected commit, with generated release notes. |
+
+The CLI equivalent for an artifacts-only build on the selected branch is
+
+```sh
+gh workflow run release.yml --ref "$(git branch --show-current)" \
+  -f version=1.2.3-rc.1 -f delivery=artifacts
+gh run list --workflow release.yml --limit 5
+```
+
+To download the assembled files after a successful run, set `run_id` to
+the numeric ID printed by GitHub and use the same version.
+
+```sh
+gh run download "$run_id" --name laccolith-1.2.3-rc.1 --dir dist
+(cd dist && sha256sum -c SHA256SUMS)
+```
+
+On macOS use `shasum -a 256 -c SHA256SUMS`. See [installation and runtime
+requirements](install.md). The bundle contains four `.tar.gz` archives
+and `SHA256SUMS`. Each archive contains an executable named `laccolith`,
+`README.md` and `BUILD.json`. The metadata binds the version, target, ABI,
+Git commit, validated source digest and executable digest. GitHub delivery
+uses tag `v<version>`. A conflicting tag or existing release is never replaced.
+To publish an existing draft, review and publish it through GitHub.
+
+Only the optional GitHub Release job has permission to write repository
+contents. It downloads the assembled files and verifies their checksums
+without running a binary or checking out repository code. Build jobs have
+read-only repository permissions. Development jobs can reuse an opam
+toolchain cache separated by platform, CPU and dependency inputs. Release
+jobs resolve a fresh switch. The native action verifies the Zig download
+against a per-architecture SHA-256. The opam resolution is recorded in the
+job artifacts. Repackaging fixed inputs uses fixed archive metadata. This
+does not guarantee bit-identical recompilation, signing or notarization.
+
+## Local checks
+
+With the [pinned tools](roadmap/implementation-audit.md#reproduce) active,
+`scripts/validate.sh` uses the development profile by default. A fresh
+directory outside the checkout keeps validation output out of the source
+manifest. The optional `both` profile runs both local gates explicitly.
+
+```sh
+scripts/validate.sh
+export LACCOLITH_BUILD_VERSION=1.2.3-rc.1
+root=$(mktemp -d)
+scripts/validate.sh "$root" release
+python3 scripts/release.py package --root "$root" --profile release \
+  --target linux-x86_64 --version "$LACCOLITH_BUILD_VERSION" \
+  --revision "$(git rev-parse HEAD)" --output "$root/package"
+bash test/package_smoke.sh "$root/package" linux-x86_64
+unset LACCOLITH_BUILD_VERSION
+```
+
+Replace `linux-x86_64` with the actual host target. Inspect
+`evidence/<profile>.binary.json` and `evidence/<profile>.evidence.json`
+in the validation directory. Validation checks CPU and format against
+the running host, compares binary hashes before and after all fixtures,
+and checks the source tree for changes. Packaging rejects a mismatched
+commit, stale executable, failed fixture or incomplete evidence.

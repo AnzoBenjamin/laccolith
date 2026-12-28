@@ -22,6 +22,8 @@
   (run sh -ec
    "system=$1; shift; if [ \"$system\" = macosx ]; then set -- -target native-macos.15.0 \"$@\"; fi; exec zig build-lib \"$@\""
    build-sys %{system}
+   ; Distributed builds must not require optional runner CPU features.
+   -mcpu=baseline
    -OReleaseSafe
    -fPIC
    -fcompiler-rt

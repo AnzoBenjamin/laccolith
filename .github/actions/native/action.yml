@@ -1,0 +1,91 @@
+name: Validate a native target
+description: Resolve the pinned toolchain, run the full suite, then test a package from the validated binary.
+inputs:
+  platform:
+    description: Build environment label used for evidence and toolchain isolation
+    required: true
+  target:
+    description: Expected OS and CPU, checked against both host and executable
+    required: true
+  version:
+    description: Manual release version or empty for ordinary development CI
+    required: false
+    default: ''
+  package:
+    description: Build the distributable package for this target
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Install Ubuntu build dependencies
+      if: inputs.platform == 'ubuntu-24.04'
+      shell: bash
+      run: |
+        sudo apt-get update -o Acquire::Retries=3
+        sudo apt-get install -y build-essential binutils git python3 opam pkg-config \
+          rsync unzip m4 libzstd-dev libcurl4-openssl-dev libsqlite3-dev bubblewrap
+
+    - name: Use macOS SDK curl and SQLite
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install opam pkgconf
+        xcrun --sdk macosx --show-sdk-path
+        echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+
+    - name: Reuse only the development opam toolchain
+      if: inputs.version == ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/opam
+        key: opam-v1-${{ inputs.platform }}-${{ inputs.target }}-${{ hashFiles('laccolith.opam', 'scripts/ci/toolchain.sh') }}
+
+    - name: Set up OCaml, Dune and Zig
+      shell: bash
+      env:
+        OPAMROOT: ${{ runner.temp }}/opam
+      run: scripts/ci/toolchain.sh
+
+    - name: Build, verify CPU and native linkage, and run all fixtures
+      id: validate
+      shell: bash
+      env:
+        OPAMROOT: ${{ runner.temp }}/opam
+        LACCOLITH_TARGET: ${{ inputs.target }}
+        LACCOLITH_BUILD_VERSION: ${{ inputs.version || '0.1.0-dev' }}
+        PROFILE: ${{ inputs.version && 'release' || 'dev' }}
+      run: |
+        opam exec --switch=validation -- scripts/validate.sh "$RUNNER_TEMP/laccolith-ci" "$PROFILE"
+
+    - name: Preserve evidence on success or failure
+      if: always() && steps.validate.outcome != 'skipped'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: evidence-${{ inputs.platform }}-${{ inputs.target }}-${{ inputs.version && 'release' || 'dev' }}
+        path: ${{ runner.temp }}/laccolith-ci/evidence/
+        if-no-files-found: error
+
+    - name: Package the tested binary and smoke-test the unpacked archive
+      if: inputs.package == 'true'
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        VERSION: ${{ inputs.version || '0.1.0-dev' }}
+        PROFILE: ${{ inputs.version && 'release' || 'dev' }}
+      run: |
+        python3 scripts/release.py package --root "$RUNNER_TEMP/laccolith-ci" \
+          --revision "$GITHUB_SHA" --version "$VERSION" --target "$TARGET" --profile "$PROFILE" \
+          --output "$RUNNER_TEMP/package"
+        bash test/package_smoke.sh "$RUNNER_TEMP/package" "$TARGET"
+
+    - name: Share the tested package with the runtime checks
+      if: inputs.package == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: package-${{ inputs.target }}
+        path: ${{ runner.temp }}/package/
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 7

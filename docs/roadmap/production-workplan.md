@@ -124,7 +124,12 @@ WSL2). Every core safety, recovery, and BYOK economic invariant is proven here.
 **Gate M1.0:** Clean checkout builds a single binary on Linux and macOS; all
 five `laccolith-sys` probes pass with cancellation and fault cases.
 
-**Current status (2026-12-27)**. Ubuntu 24.04 and macOS 15 passed all 16
+**CI coverage.** [The current matrix](../ci-and-releases.md) runs native
+checks by CPU, tests Linux package compatibility in separate distributions
+and exercises Windows components and WSL2. Versioned release builds require
+manual dispatch. See ADR-031 for evidence and delivery rules.
+
+**Historical baseline (2026-12-27)**. Ubuntu 24.04 and macOS 15 passed all 16
 fixtures in dev and release at `ceb5f17` in
 [run 52067814460](https://github.com/AnzoBenjamin/laccolith/actions/runs/52067814460).
 Both platforms rejected an incompatible ABI. Both macOS jobs confirmed

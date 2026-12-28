@@ -98,6 +98,10 @@ jobs:
           clang.exe -std=c11 -O2 -Wall -Werror -D_CRT_SECURE_NO_WARNINGS -I sys test/windows_process.c sys/windows_process.c sys/windows_terminal.c -o process-test.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./process-test.exe
+      - name: Check the offline installer in Windows PowerShell 5.1
+        if: matrix.cpu == 'x86_64'
+        shell: powershell
+        run: ./test/install_windows.ps1
       - name: Check package validation on Windows
         run: python -B test/release_fixture.py scripts/release.py
 

@@ -131,7 +131,9 @@ class WindowsValidation(unittest.TestCase):
     def test_package_and_installers(self):
         self.start_build()
         gate = self.gate
-        gate.after()
+        with patch.dict(os.environ, PSModulePath="pwsh-only"):
+            gate.after()
+            self.assertEqual(os.environ["PSModulePath"], "pwsh-only")
         source = release.validate_report(self.report(), self.head, "release")
         self.assertEqual(source, self.expected["tree_sha256"])
         archive, = gate.package.glob("*.zip")
@@ -146,6 +148,7 @@ class WindowsValidation(unittest.TestCase):
         for shell in ("pwsh.exe", "powershell.exe"):
             args, options = next(c for c in self.commands if c[0][0] == shell)
             self.assertEqual(args[-1], "test/install_windows.ps1")
+            self.assertNotIn("PSMODULEPATH", {key.upper() for key in options["env"]})
             self.assertEqual(options["env"]["LACCOLITH_TEST_PACKAGE_DIR"], str(gate.package))
         smoke, = [c for c in self.commands if c[0][-1] == "--version" and "env" in c[1]]
         self.assertEqual(smoke[1]["env"]["PATH"], "C:/Windows/System32")

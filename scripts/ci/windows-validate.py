@@ -212,7 +212,10 @@ class Gate:
             expected = dict(binary, revision=self.revision, source_sha256=build_report["before_digest"],
                             profile=self.profile)
             self.fixture("package_smoke", self.smoke, expected)
-            env = dict(os.environ, LACCOLITH_TEST_PACKAGE_DIR=str(self.package))
+            # The runner starts Python from pwsh. Let each child shell build
+            # its own module path so 5.1 can find its inbox Utility module.
+            env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+            env["LACCOLITH_TEST_PACKAGE_DIR"] = str(self.package)
             for shell in ("pwsh", "powershell"):
                 self.fixture("install_" + shell, self.run, shell + ".exe", "-NoProfile", "-NonInteractive",
                              "-ExecutionPolicy", "Bypass", "-File", "test/install_windows.ps1", env=env)

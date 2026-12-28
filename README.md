@@ -55,6 +55,10 @@ To start on a particular route, run `laccolith --provider NAME`. These choices
 leave the saved default and other routes in place. After switching, use
 `/models` to select the exact model ID you expect. Check a named route with
 `laccolith provider probe NAME`. Add `--allow-billable` to test generation.
+The generation probe uses the model timeout, including any
+`LACCOLITH_MODEL_TIMEOUT_MS` override. With `auto`, the first listed model
+may be unavailable even when other models work. To test one directly, run
+`LACCOLITH_MODEL=ID laccolith provider probe NAME --allow-billable`.
 
 Launching Laccolith in a new workspace trusts its current policy by default.
 Run it only in workspaces you intend to share with the selected provider:
@@ -159,12 +163,23 @@ uses signed requests and checked binary event frames. Catalog discovery is
 unavailable for this route. Local fixtures cover text and client tool calls.
 Live AWS behavior remains unqualified.
 
-Use `"$cli" provider models` to see provider-reported limits, tool support,
-modalities and pricing. `/models` opens the picker; `/model ID` switches
+Use `laccolith provider models [NAME]` to inspect a saved route without changing
+the default. In the TUI, `/models` opens the picker and `/model ID` switches
 models. The TUI shows `ctx` for a combined window or `input` for a separate
-input limit. Unknown counts display as `?`. Headless `turn_started` JSON
-separates `context_window_tokens`, `max_input_tokens`, `max_output_tokens`
-and the estimated `input_budget_tokens`. Missing limits are `null`.
+input limit. A `~` marks an estimate and `?` means unknown.
+
+When a catalog lists IDs without context or input limits, Laccolith checks
+a bundled [models.dev](https://github.com/anomalyco/models.dev) snapshot.
+The lookup runs offline. An estimate may differ from a gateway's actual limit.
+It can guide local context budgeting. Only provider-reported output limits
+and tool support affect request parameters and tool availability. Prices and
+modalities come only from the route.
+
+Headless `turn_started` JSON separates `context_window_tokens`, `max_input_tokens`,
+`max_output_tokens` and `input_budget_tokens`. When `metadata_status` is
+`estimated`, the context and any missing output limit use reference values.
+`limits_unknown` means no usable context or input limit was found. Missing
+values are `null`. The `tool_calling` field always reflects the provider.
 
 Laccolith reserves output space only in a combined window, then keeps 10%
 headroom on the tighter known input bound. It estimates tokens from bytes,

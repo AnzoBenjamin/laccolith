@@ -131,18 +131,22 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
           let current_route (m:Tui_model.model) = Request_builder.with_model !active m.model_label in
           let model_catalog = ref model_resolution.catalog in
           let model_limits catalog = List.filter_map (fun (m : Request_builder.model_metadata) ->
-            match m.context_window_tokens, m.max_input_tokens with
+            let details = Request_builder.model_details m in
+            match details.context, m.max_input_tokens with
+            | Some n, _ when details.estimated -> Some (m.id, Tui_model.Estimated_window n)
             | Some n, _ -> Some (m.id, Tui_model.Context_window n)
             | None, Some n -> Some (m.id, Tui_model.Input_limit n)
             | None, None -> None) catalog in
           let model_details catalog = List.map (fun (m : Request_builder.model_metadata) ->
             let tokens = Option.fold ~none:"?" ~some:Tui_model.format_tokens in
-            let detail = "ctx " ^ tokens m.context_window_tokens ^
+            let d = Request_builder.model_details m in
+            let mark missing = if d.estimated && missing then "~" else "" in
+            let detail = "ctx " ^ mark true ^ tokens d.context ^
               Option.fold ~none:"" ~some:(fun n -> " · input " ^ Tui_model.format_tokens n) m.max_input_tokens ^
-              " · out " ^ tokens m.max_output_tokens in
-            let tools = match m.tool_calling with
-              | Some true -> "tools yes" | Some false -> "tools no" | None -> "tools ?" in
-            m.id, detail ^ " · " ^ tools) catalog in
+              " · out " ^ mark (m.max_output_tokens=None) ^ tokens d.output in
+            let tools = match d.tools with
+              | Some true -> "yes" | Some false -> "no" | None -> "?" in
+            m.id, detail ^ " · tools " ^ mark (m.tool_calling=None) ^ tools) catalog in
           let with_catalog catalog (m:Tui_model.model) =
             {m with available_models=List.map (fun (entry:Request_builder.model_metadata) -> entry.id) catalog;
               model_limits=model_limits catalog; model_details=model_details catalog} in
@@ -378,7 +382,7 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
                         | _ -> None in
                       let used_tokens = match Tui_model.selected_limit !live with
                         | Some (Input_limit _) -> input
-                        | Some (Context_window _) | None ->
+                        | Some (Context_window _ | Estimated_window _) | None ->
                             Option.bind input (fun i -> Option.map ((+) i) u.output_tokens) in
                       live := { !live with used_tokens; cache_hit_pct=pct }
                   | Uncertain_disconnect message -> interruption := Disclosure_policy.text message
@@ -583,7 +587,7 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
                       pending_action = None;
                       picker = Some Models;
                       picker_selected = 0;
-                      status_flash = Some (Printf.sprintf "Loaded %d model records with provider metadata" (List.length catalog));
+                      status_flash = Some (Printf.sprintf "%d models · ~ estimated · ? unknown" (List.length catalog));
                     }
                 | Error "cancelled" ->
                     {m with pending_action=None; picker=None;

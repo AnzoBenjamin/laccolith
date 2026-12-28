@@ -42,6 +42,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.wfile.write(json.dumps({"data": [
             {"id": "shared", "context_length": self.server.limit},
             {"id": self.server.name + "-only"},
+            {"id": "gpt-6.1-sol"},
         ]}).encode())
 
     def do_POST(self):
@@ -174,7 +175,10 @@ with tempfile.TemporaryDirectory() as home, \
         send("q")
         wait("ctx ?/64k")
         command("/models", "CodexFree-only")
-        send("\x1b")
+        wait("gpt-6.1-sol · ctx ~1050k · out ~128k · tools ~yes")
+        send("6.1-sol\r")
+        wait("ctx ?/~1050k")
+        command("/model shared", "Switched model to shared")
         wait("ctx ?/64k")
         prompt("private-b", "CodexFree", "private-a")
         command("ask-for-command-private-b", "[a] Always")

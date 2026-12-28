@@ -45,6 +45,7 @@ let select_provider m name =
 let select_model m id =
   let limit = match List.assoc_opt id m.model_limits with
     | Some (Context_window n) -> "context " ^ format_tokens n
+    | Some (Estimated_window n) -> "estimated context " ^ format_tokens n
     | Some (Input_limit n) -> "input limit " ^ format_tokens n
     | None -> "context unknown" in
   let changed = m.model_label <> id in

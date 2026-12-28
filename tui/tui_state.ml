@@ -123,7 +123,7 @@ type approval_decision =
   | Decision_cancel
   | Decision_deny of string
 
-type token_limit = Context_window of int | Input_limit of int
+type token_limit = Context_window of int | Estimated_window of int | Input_limit of int
 
 let format_tokens n =
   if n >= 1000 && n mod 1000 = 0 then Printf.sprintf "%dk" (n / 1000)

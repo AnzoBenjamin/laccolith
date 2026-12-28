@@ -1042,6 +1042,34 @@ let test_request_builders_and_verify () =
     (List.map model_input_budget_tokens input_limits = [Some 7372; Some 7372; Some 2700; Some 5529; None]);
   check "malformed metadata catalogs are rejected"
     (extract_model_catalog {|{"data":[{"id":"x","context_length":1,"context_length":2}]}|}=[]);
+  let profiles = extract_model_catalog {|{"data":[
+    {"id":"gpt-6.1-sol","object":"model","owned_by":"gateway"},
+    {"id":"claude-xr-claude-opus-4-6","supports_tools":false,"max_output_tokens":5000},
+    {"id":"gpt-6-astra","contextWindow":"65536","maxTokens":4096},
+    {"id":"gpt-6-luna","inputTokenLimit":8192},
+    {"id":"private/gpt-6-luna","context_length":"1e6"},
+    {"id":"custom","limit":{"context":32000,"input":28000,"output":"4000"},"tool_call":false},
+    {"id":"local","max_model_len":16384,"output_token_limit":2048}
+  ]}|} in
+  (match profiles with
+   | [gpt; alias; explicit; input; unknown; nested; local] ->
+       check "ID-only discovery uses labeled offline limits without changing provider claims"
+         (model_details gpt = {context=Some 1050000;output=Some 128000;tools=Some true;estimated=true}
+          && gpt.context_window_tokens=None && gpt.max_output_tokens=None && gpt.tool_calling=None
+          && model_input_budget_tokens gpt=Some 829800);
+       check "gateway alias keeps its exact ID and explicit tool and output limits"
+         (alias.id="claude-xr-claude-opus-4-6" &&
+          model_details alias = {context=Some 1000000;output=Some 5000;tools=Some false;estimated=true});
+       check "explicit windows and independent input limits override the reference"
+         ((model_details explicit).context=Some 65536 && not (model_details explicit).estimated &&
+          explicit.max_output_tokens=Some 4096 && (model_details input).context=None &&
+          model_input_budget_tokens input=Some 7372);
+       check "unrecognized namespaces and malformed string limits stay unknown"
+         (model_input_budget_tokens unknown=None && not (model_details unknown).estimated);
+       check "nested and local model limits"
+         (model_input_budget_tokens nested=Some 25200 && nested.tool_calling=Some false &&
+          local.context_window_tokens=Some 16384 && local.max_output_tokens=Some 2048)
+   | _ -> check "model reference profiles" false);
 
   (* Laccolith_verify: positive, planted negative failure, planted timeout *)
   let cwd = Filename.temp_dir "laccolith-verify-" "" in

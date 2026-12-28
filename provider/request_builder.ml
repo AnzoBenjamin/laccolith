@@ -264,6 +264,11 @@ let first_int fields =
   let rec find = function
     | [] -> None
     | `Int n :: _ when n > 0 && n <= 10_000_000 -> Some n
+    | `String s :: rest when String.length s <= 8 &&
+        String.for_all (function '0'..'9' -> true | _ -> false) s ->
+        (match int_of_string_opt s with
+         | Some n when n > 0 && n <= 10_000_000 -> Some n
+         | _ -> find rest)
     | _ :: rest -> find rest in
   find fields
 
@@ -300,11 +305,12 @@ let metadata_of_model ~gemini_names obj =
   | None -> None
   | Some id ->
       let top = model_field "top_provider" obj in
+      let limit = model_field "limit" obj in
       let pricing = model_field "pricing" obj in
       let architecture = model_field "architecture" obj in
       let supported = optional_strings ["supported_parameters"] obj in
-      let tool_calling = match model_field "supports_tools" obj with
-        | `Bool value -> Some value
+      let tool_calling = match model_field "supports_tools" obj, model_field "tool_call" obj with
+        | `Bool value, _ | _, `Bool value -> Some value
         | _ when Option.fold ~none:false ~some:(List.exists (fun s ->
             s = "tools" || s = "tool_choice" || s = "function_calling")) supported -> Some true
         | _ -> None in
@@ -312,13 +318,19 @@ let metadata_of_model ~gemini_names obj =
         id;
         context_window_tokens = first_int [
           model_field "context_length" obj; model_field "context_window" obj;
+          model_field "context_window_tokens" obj; model_field "contextWindow" obj;
+          model_field "max_context_length" obj; model_field "max_model_len" obj;
+          model_field "context" limit;
           model_field "context_length" top];
         max_input_tokens = first_int [
           model_field "max_input_tokens" obj; model_field "input_token_limit" obj;
-          model_field "inputTokenLimit" obj];
+          model_field "inputTokenLimit" obj; model_field "maxInputTokens" obj;
+          model_field "input" limit];
         max_output_tokens = first_int [
           model_field "max_output_tokens" obj; model_field "max_completion_tokens" obj;
-          model_field "outputTokenLimit" obj; model_field "max_completion_tokens" top];
+          model_field "outputTokenLimit" obj; model_field "output_token_limit" obj;
+          model_field "maxOutputTokens" obj; model_field "maxTokens" obj;
+          model_field "output" limit; model_field "max_completion_tokens" top];
         input_price = optional_string ["prompt"] pricing;
         output_price = optional_string ["completion"] pricing;
         input_modalities = optional_strings ["input_modalities"] architecture;
@@ -341,6 +353,29 @@ let extract_model_catalog ?dialect json =
 
 let extract_model_ids json = List.map (fun m -> m.id) (extract_model_catalog json)
 
+type model_details = {
+  context : int option;
+  output : int option;
+  tools : bool option;
+  estimated : bool;
+}
+
+(* Keep guesses out of request encoding and tool admission. An independent
+   input ceiling already defines the budget, even without a shared window. *)
+let model_details m =
+  let reported = {context=m.context_window_tokens; output=m.max_output_tokens;
+                  tools=m.tool_calling; estimated=false} in
+  match m.context_window_tokens, m.max_input_tokens with
+  | None, None ->
+      (match Model_reference.find m.id with
+       | None -> reported
+       | Some r ->
+           {context=Some r.context;
+            output=Some (Option.value ~default:r.output m.max_output_tokens);
+            tools=Some (Option.value ~default:r.tools m.tool_calling);
+            estimated=true})
+  | _ -> reported
+
 let anthropic_default_output = 4096
 
 (* Anthropic requires an explicit max_tokens. Use the same allowance when
@@ -357,6 +392,9 @@ let output_allowance ?dialect metadata =
   | _ -> output
 
 let model_input_budget_tokens ?dialect metadata =
+  let details = model_details metadata in
+  let metadata = {metadata with context_window_tokens=details.context;
+                                max_output_tokens=details.output} in
   let remaining = Option.map (fun window ->
     window - Option.value ~default:0 (output_allowance ?dialect metadata))
     metadata.context_window_tokens in

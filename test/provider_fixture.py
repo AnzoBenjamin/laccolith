@@ -421,6 +421,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                      supported_parameters=["tools"])
         self.wfile.write(json.dumps({envelope: [model, {"id": "chat-only", "supports_tools": False},
             {"id": "id-only"}, {"id": "models/fixture", "context_length": 32768},
+            {"id": "gpt-6.1-sol", "object": "model", "owned_by": "gateway"},
             {"id": "large-output", "max_output_tokens": 8192},
             {"id": "small-window", "context_length": 4096},
             {"id": "too-small", "input_token_limit": 1}]}).encode())
@@ -641,6 +642,26 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         assert "Provider discovery available" in run("doctor", "provider", dialect)
         assert not requests, "doctor must not send a generation request"
         answer = stream(dialect, text="done")
+        if dialect in (CHAT, RESPONSES):
+            named = run("provider", "models", dialect)
+            assert "gpt-6.1-sol · context=~1050000" in named
+            assert "id-only · context=unknown" in named and not requests
+            env["LACCOLITH_MODEL"] = "gpt-6.1-sol"
+            expect(answer)
+            start = rows("-p", "sparse catalog")[0]
+            assert start["metadata_status"] == "estimated" and start["input_budget_tokens"] == 829800
+            assert start["context_window_tokens"] == 1050000 and start["max_output_tokens"] == 128000
+            assert start["tool_calling"] is None
+            assert len(requests) == 1 and requests[0]["model"] == "gpt-6.1-sol"
+            assert not {"max_tokens", "max_completion_tokens", "max_output_tokens"} & requests[0].keys()
+            env.pop("LACCOLITH_MODEL")
+            expect(json.dumps({"error": {"code": "upstream_error", "message": "fixture-private-error"}}), status=429)
+            failure = rows("-p", "limited", code=1)
+            assert len(requests) == 1 and "HTTP 429 · upstream error" in failure[-1]["status"]
+            assert not any(e["event"] == "tool_executed" for e in failure)
+            expect(frame({"error": {"code": "upstream_error", "message": "fixture-private-error"}}) + DONE)
+            failure = rows("-p", "gateway error inside SSE", code=1)
+            assert len(requests) == 1 and "upstream error" in failure[-1]["status"]
         expect(stream(dialect, first), stream(dialect, following), answer)
         events = rows("-p", "read")
         assert len(requests) == 3 and all("tools" in r for r in requests)
@@ -766,6 +787,19 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
                 expect(stream(dialect, text="OK") + marker)
                 run("provider", "probe", dialect, "--allow-billable")
                 assert len(requests) == 1
+        if dialect == CHAT:
+            trailer = frame({"object": "chat.completion.chunk", "id": "gateway", "created": 1,
+                             "model": "fixture", "choices": [{"index": 0, "finish_reason": None,
+                             "delta": {"content": "fixture-private-error"}}]})
+            expect(stream(CHAT, text="OK") + trailer)
+            run("provider", "probe", dialect, "--allow-billable")
+            assert len(requests) == 1
+            for bad in (answer + trailer * 2, answer + chat({"tool_calls": []}),
+                        stream(CHAT, first) + trailer, answer + frame({"error": {}})):
+                expect(bad)
+                rejected = rows("-p", "reject invalid trailer", code=1)
+                assert len(requests) == 1
+                assert not any(e["event"] in ("approval_required", "tool_executed") for e in rejected)
         for response, code in [(answer, 1), (stream(dialect, first, text="OK"), 1),
                                (stream(dialect, text="OK"), 0)]:
             expect(response)
@@ -1085,6 +1119,7 @@ print(json.dumps({\"type\":\"completed\",\"stop_reason\":\"stop\"}))
             expect(answer)
             events = rows("-p", "explicit model with no context metadata")
             assert events[0]["context_window_tokens"] is None
+            assert events[0]["metadata_status"] == "limits_unknown"
             assert events[0]["input_budget_tokens"] is None
             assert len(requests) == 1 and requests[0]["model"] == model
             assert ("tools" in requests[0]) == tools

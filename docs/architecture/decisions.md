@@ -924,3 +924,27 @@ For OpenAI Responses, allow a single generic `[DONE]` marker after a validated
 duplicate markers, trailing data, truncated frames and inconsistent tool
 arguments before granting any tool authority. Loopback tests qualify this
 framing behavior. Live service availability is a separate observation.
+
+## ADR-034 — Distinguish model estimates from route claims
+
+Amend ADR-020 for gateways that list model IDs without context limits.
+When neither an input ceiling nor a combined window is reported, match
+the returned ID against a bundled reference generated from models.dev.
+Include explicit gateway aliases. Never infer an arbitrary deployment from
+a substring, add models to the catalog, or rewrite the ID sent on the wire.
+Missing or invalid catalogs retain their existing unavailable behavior.
+
+Label estimates in the picker, HUD, CLI and headless metadata. Use them to
+reserve local context space. Keep the original provider record for request
+encoding, pricing and tool decisions. Lookup requires no additional network
+destination, credentials, or access to another client's configuration.
+Availability remains a separate generation check for the selected model.
+
+## ADR-035 — Ignore one text trailer on completed Chat replies
+
+Some Chat Completions gateways append a text chunk after the stop reason
+and `[DONE]`. On a text-only turn, discard one such chunk with a single
+index-zero content delta. Keep it out of the transcript and usage. Reject
+extra markers, partial frames, error events and other trailing data. A turn
+with any tool calls retains strict terminal validation. Responses framing
+continues to follow ADR-033.

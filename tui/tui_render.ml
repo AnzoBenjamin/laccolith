@@ -291,6 +291,7 @@ let render_stream m =
   let footer_lines = if m.approval <> None then [] else
     let label, limit = match selected_limit m with
       | Some (Context_window n) -> "ctx", format_tokens n
+      | Some (Estimated_window n) -> "ctx", "~" ^ format_tokens n
       | Some (Input_limit n) -> "input", format_tokens n
       | None -> "ctx", "?" in
     let flash =

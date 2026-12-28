@@ -66,7 +66,7 @@ type protocol =
   | Gemini
   | Lmstudio of { response_id : string option; started : bool }
 
-type terminal = Pending | Complete | Complete_with_done | Invalid
+type terminal = Pending | Complete | Complete_with_done | Complete_with_trailer | Invalid
 
 type sse_decoder = {
   dialect : dialect;
@@ -100,6 +100,42 @@ let validate_item (r : response_item) item =
     require (string "call_id" item = r.call_id && string "name" item = r.name);
     require (r.final_arguments = Some (string "arguments" item)))
 
+(* Never display arbitrary error text, which may echo credentials or prompts. *)
+let error_reason obj =
+  let code = try str "code" obj with Malformed -> "" in
+  match code with
+  | "upstream_error" -> Some "upstream error"
+  | "insufficient_quota" -> Some "insufficient quota"
+  | "model_not_found" -> Some "model not found"
+  | "invalid_request" | "invalid_request_error" -> Some "invalid request"
+  | "rate_limit_exceeded" -> Some "rate limited"
+  | _ -> None
+
+exception Stream_error of string
+
+(* A gateway can append one text-only chunk after the Chat [DONE] marker.
+   Discard it outside the transcript. Never relax framing on a tool turn. *)
+let chat_text_trailer dec (ev : Sse_parser.sse_event) =
+  let only keys = function
+    | `Assoc fields -> List.for_all (fun (key, _) -> List.mem key keys) fields
+    | _ -> false in
+  match dec.protocol with
+  | Chat ([], Some "stop") when List.mem ev.event_type [None; Some "message"] ->
+      (try
+         let j = parse ev.data in
+         only ["id"; "model"; "object"; "created"; "choices"] j &&
+         string "object" j = "chat.completion.chunk" &&
+         match items "choices" j with
+         | [choice] ->
+             only ["index"; "finish_reason"; "delta"] choice &&
+             index choice = 0 && field "finish_reason" choice = `Null &&
+             (match field "delta" choice with
+              | `Assoc ["content", `String _] -> true
+              | _ -> false)
+         | _ -> false
+       with Malformed -> false)
+  | _ -> false
+
 let decode_one dec (ev : Sse_parser.sse_event) =
   if dec.terminal = Invalid then dec, [] else
   let done_marker = String.trim ev.data = "[DONE]" in
@@ -108,6 +144,8 @@ let decode_one dec (ev : Sse_parser.sse_event) =
   if dec.dialect = Openai_responses && dec.terminal = Complete && done_marker
      && List.mem ev.event_type [None; Some "message"] then
     {dec with terminal=Complete_with_done}, []
+  else if dec.terminal = Complete && not done_marker && chat_text_trailer dec ev then
+    {dec with terminal=Complete_with_trailer}, []
   else
   let state = ref dec in
   try
@@ -127,7 +165,9 @@ let decode_one dec (ev : Sse_parser.sse_event) =
       Option.iter (fun u -> emit (Usage u)) !state.usage;
       emit (Completed {stop_reason}) in
     let j = if done_marker then `Assoc [] else parse ev.data in
-    require (field "error" j = `Null);
+    let error = field "error" j in
+    if error <> `Null then
+      raise (Stream_error (Option.value ~default:"provider reported an error" (error_reason error)));
     let kind = match ev.event_type, str "type" j with
       | (None | Some "message"), t -> t
       | Some k, t -> require (t = "" || k = t); k in
@@ -340,7 +380,9 @@ let decode_one dec (ev : Sse_parser.sse_event) =
             | "" -> () | "STOP" -> complete "STOP" | _ -> raise Malformed)
         | _ -> raise Malformed));
     !state, List.rev !events
-  with Malformed -> {dec with terminal=Invalid; usage= !state.usage}, [Provider_error "invalid stream"]
+  with
+  | Malformed -> {dec with terminal=Invalid; usage= !state.usage}, [Provider_error "invalid stream"]
+  | Stream_error reason -> {dec with terminal=Invalid; usage= !state.usage}, [Provider_error reason]
 
 let decode dec raw =
   let state, rev = List.fold_left (fun (d, acc) event ->
@@ -459,6 +501,17 @@ let transport_interruption ~timeout_ms = function
       Uncertain_disconnect (Printf.sprintf "model request timed out after %d ms (curl=28)" timeout_ms)
   | code -> Uncertain_disconnect (Printf.sprintf "transport interrupted (curl=%d)" code)
 
+let http_failure status body =
+  let reason =
+    try error_reason (field "error" (parse body))
+    with Malformed -> None in
+  let reason = match reason with
+    | Some message -> " · " ^ message
+    | None when status = 429 -> " · rate limited"
+    | None -> "" in
+  let hint = if status = 429 then ". Retry later or choose another model" else "" in
+  Printf.sprintf "HTTP %d%s%s" status reason hint
+
 let stream_live_cancellable ~should_cancel ~dialect ~url ~headers ~body ~timeout_ms ~on_event =
   if dialect = Supervised_cli then stream_bridge ~should_cancel ~url ~body ~timeout_ms ~on_event
   else
@@ -471,10 +524,11 @@ let stream_live_cancellable ~should_cancel ~dialect ~url ~headers ~body ~timeout
     | Usage _ -> true
     | (Completed _ | Provider_error _ | Uncertain_disconnect _) as ev -> terminal := Some ev; true
     | event -> on_event event in
-  let bytes = ref 0 in
+  let bytes = ref 0 and error_body = Buffer.create 256 in
   let res = Laccolith_sys.Http.post_stream_cancellable ~should_cancel ~url ~headers ~body ~timeout_ms
     ~on_chunk:(fun chunk ->
       bytes := !bytes + String.length chunk;
+      if !bytes <= 8192 then Buffer.add_string error_body chunk;
       if !bytes > 8 * 1024 * 1024 then false else
       let dec', events = feed_chunk !dec chunk in
       dec := dec';
@@ -486,7 +540,8 @@ let stream_live_cancellable ~should_cancel ~dialect ~url ~headers ~body ~timeout
   else if res.curl_code <> 0 then
     ignore (on_event (transport_interruption ~timeout_ms res.curl_code))
   else if res.http_status < 200 || res.http_status >= 300 then
-    ignore (on_event (Provider_error (Printf.sprintf "HTTP %d" res.http_status)))
+    let body = if !bytes <= 8192 then Buffer.contents error_body else "" in
+    ignore (on_event (Provider_error (http_failure res.http_status body)))
   else Option.iter (fun event -> ignore (on_event event)) !terminal;
   res
 

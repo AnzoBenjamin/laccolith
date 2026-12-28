@@ -54,6 +54,7 @@ let main domain_mgr () =
       print_endline "  laccolith init                  Configure a provider";
       print_endline "  laccolith --provider NAME       Use a saved provider for this session";
       print_endline "  laccolith provider list         List saved providers";
+      print_endline "  laccolith provider models [NAME]  Show models and token limits";
       print_endline "  laccolith doctor                Inspect runtime capabilities";
       print_endline "  laccolith -p PROMPT --json      Run a headless turn";
       print_endline "  laccolith sessions              List recorded sessions";
@@ -85,6 +86,7 @@ let main domain_mgr () =
        | Error reason -> Printf.printf "Local config ready; metadata discovery unavailable (%s).\n" (plain reason));
   | [ "provider"; "presets" ] -> run_provider_presets ()
   | [ "provider"; "models" ] -> run_provider_models ()
+  | [ "provider"; "models"; name ] -> run_provider_models ~name ()
   | [ "provider"; "cache-probe"; name; "--model"; model; "--allow-billable"; "--json" ] ->
       Cache_probe.run name model
   | [ "provider"; "probe" ] -> run_provider_probe ~allow_billable:false ()
@@ -168,7 +170,7 @@ let main domain_mgr () =
   | _ ->
       prerr_endline "agent options for tui, -p, resume and reexecute: [--provider NAME] [--model-timeout-ms N] [--command-timeout-ms N]";
       prerr_endline
-        "usage: laccolith [tui | init --provider P [--model M] [--output F] | trust [inspect|grant DIGEST|revoke] | inspect ID | recover ID --confirm --json | resolve ID OP --acknowledge-unknown --json | reexecute ID --confirm --json | resume [id [-p PROMPT --json [--review]]] | sessions | replay [id] [--json] | doctor | provider <list|set-default|show|capabilities|presets|models|cache-probe ROUTE --model MODEL --allow-billable --json|probe [route] [--allow-billable]|add|rotate|remove> | verify [compare BASE CAND [--implementation PATH]...] [--sandbox] [--json] [cmd...] | -p <prompt|-> [--json [--review]] | --version | --capabilities [--json]]";
+        "usage: laccolith [tui | init --provider P [--model M] [--output F] | trust [inspect|grant DIGEST|revoke] | inspect ID | recover ID --confirm --json | resolve ID OP --acknowledge-unknown --json | reexecute ID --confirm --json | resume [id [-p PROMPT --json [--review]]] | sessions | replay [id] [--json] | doctor | provider <list|set-default|show|capabilities|presets|models [route]|cache-probe ROUTE --model MODEL --allow-billable --json|probe [route] [--allow-billable]|add|rotate|remove> | verify [compare BASE CAND [--implementation PATH]...] [--sandbox] [--json] [cmd...] | -p <prompt|-> [--json [--review]] | --version | --capabilities [--json]]";
       exit 2
 
 let () =

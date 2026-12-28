@@ -10,7 +10,7 @@ entry in the release's `SHA256SUMS` before extracting it.
 | `linux-x86_64` | 64-bit Intel or AMD Linux, or x86-64 WSL2 | glibc, libcurl.so.4, libsqlite3.so.0, libzstd.so.1 |
 | `linux-arm64` | 64-bit Arm Linux | Same libraries built for AArch64 |
 | `macos-x86_64` | Intel Mac, macOS 15 or later | System curl and SQLite libraries |
-| `macos-arm64` | Apple Silicon, macOS 15 or later | System curl and SQLite libraries |
+| `macos-arm64` | Apple Silicon, deployment target macOS 15, CI runner macOS 26 | System curl and SQLite libraries |
 
 Linux builds use Ubuntu 24.04. Use a compatible glibc distribution. Alpine
 with musl and native Win32 execution are outside these package targets.

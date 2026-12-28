@@ -27,11 +27,26 @@ runs:
         sudo apt-get install -y build-essential binutils git python3 opam pkg-config \
           rsync unzip m4 libzstd-dev libcurl4-openssl-dev libsqlite3-dev bubblewrap
 
-    - name: Use macOS SDK curl and SQLite
+    - name: Install pinned opam and use the macOS SDK
       if: runner.os == 'macOS'
       shell: bash
       run: |
-        brew install opam pkgconf
+        set -euo pipefail
+        # Homebrew can rebuild the full dependency chain on Intel runners.
+        # The upstream standalone opam binaries do not require those builds.
+        case "$(uname -m)" in
+          x86_64) sha=c5bb19c813ae9a4317b5ff2845ba52a51c96648c08faa0ecc14900fb61b198c7 ;;
+          arm64) sha=3e7f67bda3ba0bf72f597917b17dc337ed5a1bd48224df8b747bb35ce05c569e ;;
+          *) echo "Unsupported macOS CPU" >&2; exit 1 ;;
+        esac
+        mkdir -p "$RUNNER_TEMP/opam-bin"
+        cd "$RUNNER_TEMP/opam-bin"
+        curl -fsSL --retry 4 --max-time 120 --proto '=https' \
+          "https://github.com/ocaml/opam/releases/download/2.6.1/opam-2.6.1-$(uname -m)-macos" -o opam
+        echo "$sha  opam" | shasum -a 256 -c -
+        chmod +x opam
+        ./opam --version
+        echo "$PWD" >> "$GITHUB_PATH"
         xcrun --sdk macosx --show-sdk-path
         echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
 

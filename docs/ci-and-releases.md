@@ -13,7 +13,8 @@ It uses the release profile and a version compiled into the executable.
 | Ubuntu 24.04 | x86-64 and ARM64 | Native OCaml and Zig build, full suite, package and unpacked CLI |
 | Arch Linux rolling | x86-64 | Native development build and full suite in the Arch build image, plus the Linux package in the Arch base image |
 | Debian 13 and Fedora 44 | x86-64 and ARM64 | Linux package with each distribution's runtime libraries |
-| macOS 15 | Intel and Apple Silicon | Native build, full suite, package and unpacked CLI on separate runners |
+| macOS 15 | Intel x86-64 | Native build, full suite, package and unpacked CLI |
+| macOS 26 | Apple Silicon ARM64 | Native build, full suite, package and unpacked CLI with deployment target 15.0 |
 | Windows Server 2025 | x86-64 | Native C ABI and package validation, OCaml core, disclosure and TUI tests |
 | Windows 11 | ARM64 | Native C ABI and package validation |
 | Windows Server 2025 with WSL2 | x86-64 | Linux package inside Ubuntu 24.04, including a WSL2 kernel check |
@@ -22,6 +23,10 @@ The [shared platform workflow](../.github/workflows/platforms.yml) exercises
 the four native package targets, Linux distribution tests and WSL2 in both
 workflows. The extra Arch source build, native Windows tests and workflow
 lint run in ordinary CI. A failed job remains visible while other targets finish.
+
+The macOS deployment target is 15.0. The matrix runs the Intel and Apple
+Silicon binaries on the OS releases shown above. A deployment target is a
+build setting and cannot establish runtime coverage of earlier OS releases.
 
 The Linux jobs build once per CPU on Ubuntu 24.04. Each distribution job
 uses that exact archive. This tests compatibility with different userlands
@@ -82,8 +87,8 @@ contents. It downloads the assembled files and verifies their checksums
 without running a binary or checking out repository code. Build jobs have
 read-only repository permissions. Development jobs can reuse an opam
 toolchain cache separated by platform, CPU and dependency inputs. Release
-jobs resolve a fresh switch. The native action verifies the Zig download
-against a per-architecture SHA-256. The opam resolution is recorded in the
+jobs resolve a fresh switch. The native action verifies Zig and the standalone
+macOS opam binaries against per-architecture SHA-256 digests. The opam resolution is recorded in the
 job artifacts. Repackaging fixed inputs uses fixed archive metadata. This
 does not guarantee bit-identical recompilation, signing or notarization.
 

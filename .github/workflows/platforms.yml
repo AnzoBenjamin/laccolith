@@ -34,7 +34,7 @@ jobs:
           version: ${{ inputs.version }}
 
   macos:
-    name: macOS 15 / ${{ matrix.cpu }} / ${{ inputs.version && 'release' || 'dev' }}
+    name: ${{ matrix.runner }} / ${{ matrix.cpu }} / ${{ inputs.version && 'release' || 'dev' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -42,14 +42,14 @@ jobs:
       matrix:
         include:
           - { runner: macos-15-intel, cpu: x86_64 }
-          - { runner: macos-15, cpu: arm64 }
+          - { runner: macos-26, cpu: arm64 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/native
         with:
-          platform: macos-15
+          platform: ${{ matrix.runner }}
           target: macos-${{ matrix.cpu }}
           version: ${{ inputs.version }}
 

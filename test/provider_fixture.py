@@ -666,10 +666,12 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     # A stopped listener, a missing local key and an upstream quota refusal
     # require different fixes. No automatic retry or change of model.
     dialect = RESPONSES
-    with socket.socket() as offline:
-        offline.bind(("127.0.0.1", 0))
-        add("stopped", RESPONSES, f"http://127.0.0.1:{offline.getsockname()[1]}/v1")
-        assert "service is running" in run("doctor", "provider", "stopped")
+    # Probing a bind-only socket can time out on macOS instead of getting ECONNREFUSED.
+    # A connected client's local port stays reserved without a listener.
+    with socket.create_connection(server.server_address, timeout=5) as client:
+        add("stopped", RESPONSES, f"http://127.0.0.1:{client.getsockname()[1]}/v1")
+        diagnostic = run("doctor", "provider", "stopped")
+        assert "transport_error(curl=7)" in diagnostic and "service is running" in diagnostic, diagnostic
         run("provider", "remove", "stopped")
     run("provider", "add", "gateway", "--dialect", RESPONSES,
         "--base-url", url.replace("/v1", "/proxy/v1"), "--model", "gateway/fixture",

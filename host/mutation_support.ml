@@ -126,43 +126,56 @@ let durability_pending ?(entries=[]) ctx ~id ~action path =
   if not (List.exists (fun (e : Store.journal_entry) -> e.kind = kind && e.payload = payload) entries)
   then append ctx kind payload
 
+(* The owner retains ctx, leases and the advisory lock. A worker borrows the
+   pinned handle for one joined operation, including its final basis check. *)
+let workspace_io ctx label f =
+  let handle = ctx.ws_handle in
+  Native_worker.run ~label (fun () -> f handle)
+
 let sync_parent ctx path =
-  Native.sync_parent ctx.ws_handle ~rel_path:(Rel_path.to_string path) = Ok ()
+  workspace_io ctx "sync parent" (fun ws ->
+    Native.sync_parent ws ~rel_path:(Rel_path.to_string path) = Ok ())
 
 let max_bytes = 16 * 1024 * 1024
 let check_size data =
   if String.length data > max_bytes then Error (Sys_error Native.Too_large) else Ok ()
 
 let read ctx path =
-  Native.read_file_with_mode_nofollow ctx.ws_handle ~rel_path:(Rel_path.to_string path) ~max_bytes
+  workspace_io ctx "read basis" (fun ws ->
+    Native.read_file_with_mode_nofollow ws ~rel_path:(Rel_path.to_string path) ~max_bytes)
 
 let require_absent ctx path =
-  match Native.read_file_nofollow ctx.ws_handle ~rel_path:(Rel_path.to_string path) ~max_bytes:0 with
+  match workspace_io ctx "check absence" (fun ws ->
+      Native.read_file_nofollow ws ~rel_path:(Rel_path.to_string path) ~max_bytes:0) with
   | Error Native.Not_found -> Ok ()
   | Ok _ | Error Too_large -> Error External_modification_conflict
   | Error e -> Error (Sys_error e)
 
 let ensure_parent_dirs ctx path =
   let rel_path = Filename.dirname (Rel_path.to_string path) in
-  if rel_path = "." then Ok () else native (Native.mkdirs_nofollow ctx.ws_handle ~rel_path)
+  if rel_path = "." then Ok () else
+  native (workspace_io ctx "create parents" (fun ws -> Native.mkdirs_nofollow ws ~rel_path))
 
 let matches ?mode result digest = match result with
   | Ok (bytes, bits) -> Option.fold ~none:true ~some:((=) bits) mode
       && Content_digest.equal (Content_digest.of_string bytes) digest
   | Error _ -> false
 
-let check_current ctx path expected =
-  let* actual = native (read ctx path) in
-  if expected = actual then Ok () else Error External_modification_conflict
+let install_if_current ctx path expected install =
+  let rel_path = Rel_path.to_string path in
+  workspace_io ctx "recheck and install" (fun ws ->
+    let* actual = native (Native.read_file_with_mode_nofollow ws ~rel_path ~max_bytes) in
+    if expected = actual then native (install ws rel_path) else Error External_modification_conflict)
 
 let replace ctx path ~expected ~data =
-  let* () = check_current ctx path expected in
-  native (Native.write_atomic_nofollow ctx.ws_handle ~rel_path:(Rel_path.to_string path) ~data)
+  install_if_current ctx path expected (fun ws rel_path -> Native.write_atomic_nofollow ws ~rel_path ~data)
+
+let unlink ctx path ~expected =
+  install_if_current ctx path expected (fun ws rel_path -> Native.unlink_nofollow ws ~rel_path)
 
 let move ctx src dst ~expected =
-  let* () = check_current ctx src expected in
-  native (Native.move_nofollow ctx.ws_handle ~src_rel:(Rel_path.to_string src)
-    ~dst_rel:(Rel_path.to_string dst))
+  install_if_current ctx src expected (fun ws src_rel ->
+    Native.move_nofollow ws ~src_rel ~dst_rel:(Rel_path.to_string dst))
 
 let admit ctx ~events images =
   try
@@ -171,14 +184,13 @@ let admit ctx ~events images =
   with
   | Store.Preimage_error path -> Error (Rel_path.to_string path, Sys_error Native.Io_error)
   (* BEGIN, journal or COMMIT failure applies to the entire batch. *)
-  | Failure _ -> Error ("", Sys_error Native.Io_error)
+  | Store.Storage_error -> Error ("", Sys_error Native.Io_error)
 
 let preimage ctx id path digest =
   Store.load_preimage ctx.store ~session_id:ctx.session_id ~id ~path ~digest ~workspace:ctx.ws_handle
 
 let restore ctx path ~expected image =
-  let* () = check_current ctx path expected in
-  native (Store.install_preimage image `Replace)
+  install_if_current ctx path expected (fun _ _ -> Store.install_preimage image `Replace)
 
 type prepared = {
   path : Rel_path.t;
@@ -195,7 +207,8 @@ let prepare ctx { lease; patch } =
   | Live ->
     let* path = mutation_path (Rel_path.to_string (Capability.lease_path lease)) in
     let* original, mode = native (read ctx path) in
-    if not (Content_digest.equal (Content_digest.of_string original) (Capability.lease_basis lease))
+    if not (current_basis ctx lease.basis) ||
+       not (Content_digest.equal (Content_digest.of_string original) (Capability.lease_basis lease))
     then Error Stale_basis
     else
       let* resolved = Result.map_error (fun e -> Edit_error e) (Edit_patch.apply ~snapshot:original ~patch) in

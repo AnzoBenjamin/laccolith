@@ -32,6 +32,14 @@ against `input`. `?` denotes a missing limit or usage count; changing models
 clears prior usage, cache and cost indicators. `/untrust` disables workspace
 tools across launches; `/trust` opens the workspace and policy digest review.
 
+**Planned for P0.** [`/model config`](../roadmap/provider-and-setup-plan.md#manual-model-limits)
+opens the active route and exact model's settings. Show Context window,
+Max output, Working context, Auto-compaction and Reasoning effort. Offer
+Apply to session, Save and Reset to defaults. Preview the effective prompt
+budget and compaction threshold. Label configured limits in the picker and
+HUD. A configured window can replace the denominator in `? / ?` while
+usage stays unknown until reported.
+
 The header and the journal's Workspace tab show the active provider and
 model. Switching affects this session only. Use `laccolith provider set-default NAME`
 to change the default for future launches. A switch resolves the destination's
@@ -46,6 +54,11 @@ and workspace trust stay in place. Each request includes only the latest
 continuous history with the same provider, endpoint, model, credentials and
 trust scope. Returning to a provider after chatting with another starts a new
 context. Trusted project instructions still apply at the new destination.
+
+The [planned handoff](decisions.md#adr-047--review-context-handoffs) adds
+an explicit sharing step. Show the destination, preview the selected summary
+or eligible turns and let the user cancel or start clean. Mark the boundary
+between local history and the context available to the new model.
 
 A slow initial lookup, provider switch or `/models` refresh shows a cancellable status.
 The terminal still handles resize. Press `Esc` or `Ctrl+C` to cancel a lookup,

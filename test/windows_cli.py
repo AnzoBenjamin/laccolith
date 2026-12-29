@@ -121,8 +121,8 @@ def exercise(cli, version, root, server):
 
     assert "Open the interactive terminal" in run("--help")
     caps = json.loads(run("--capabilities", "--json"))
-    assert caps["sys_abi_version"] == 5 and not caps["has_openat_nofollow"] and not caps["is_tty"]
-    assert run("--version").strip() == f"laccolith {caps['version']} (sys-abi 5)"
+    assert caps["sys_abi_version"] == 6 and not caps["has_openat_nofollow"] and not caps["is_tty"]
+    assert run("--version").strip() == f"laccolith {caps['version']} (sys-abi 6)"
     if version:
         assert caps["version"] == version, caps
     assert "workspace trust: not granted" in run("doctor")

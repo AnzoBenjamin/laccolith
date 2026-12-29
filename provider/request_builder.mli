@@ -64,6 +64,11 @@ val credential_kind : resolved_route -> string
 val redacted_summary : resolved_route -> string
 val extract_model_catalog : ?dialect:Providers.dialect -> string -> model_metadata list
 val extract_model_ids : string -> string list
+type catalog_observation =
+  | Catalog of {models:model_metadata list; media_type:string; version:string option}
+  | Bridge_ready
+  | Discovery_unavailable of string
+val discover : ?should_cancel:(unit -> bool) -> resolved_route -> catalog_observation
 val fetch_model_catalog : ?should_cancel:(unit -> bool) -> resolved_route -> (model_metadata list, string) result
 val fetch_models : resolved_route -> (string list, string) result
 val find_model_metadata : model_metadata list -> string -> model_metadata option
@@ -79,6 +84,11 @@ type model_details = {
 val model_details : model_metadata -> model_details
 val model_input_budget_tokens : ?dialect:Providers.dialect -> model_metadata -> int option
 val request_input_budget_tokens : resolved_route -> model_metadata option -> int option
+
+val effective_tools : resolved_route -> model_metadata option -> bool option
+val compile_request : resolved_route -> metadata:model_metadata option -> include_tools:bool ->
+  prefix:session_prefix -> suffix:volatile_suffix -> transcript:transcript_item list ->
+  token_budget:int option -> (compiled_prompt * string, string) result
 
 val build_openai_responses_body :
   model:string ->

@@ -1,6 +1,7 @@
 open Laccolith_core.Types
 
 exception Initialization_error of string
+exception Storage_error
 
 type journal_entry = {
   seq : int;
@@ -23,7 +24,6 @@ type session_summary = {
   session_id : string;
   workspace_root : string;
   created_at : string;
-  status : string;
 }
 
 let redact_secrets = Laccolith_core.Disclosure.redact
@@ -120,8 +120,21 @@ let init_schema db =
       "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)"
     ~params:[| "1"; now_iso () |]
 
+(* Reuse only contiguous statements within this transaction. Never reorder
+   journal rows or retain a prepared statement across owner requests. *)
 let execute db statements =
-  List.iter (fun (sql, params) -> Sql.exec db ~sql ~params) statements
+  let rec group sql acc = function
+    | (next, params) :: rest when next = sql -> group sql (params :: acc) rest
+    | rest ->
+        let rows = List.rev_map (Array.map (fun s -> Sql.Text s)) acc |> Array.of_list in
+        Sql.exec_many db ~sql ~rows;
+        run rest
+  and run = function
+    | [] -> ()
+    | (sql,params) :: rest -> group sql [params] rest in
+  run statements
+
+let length_value data = Sql.Integer (Int64.of_int (String.length data))
 
 let transaction db f =
   let exec sql = Sql.exec db ~sql ~params:[||] in
@@ -142,8 +155,10 @@ let close_store store =
 
 let with_runtime mgr f =
   Eio.Switch.run (fun sw ->
+    (* Close with an ordered Shutdown after all accepted work, including
+       settlements from a cancelled owner's final native operation. *)
     let spawn worker = Eio.Fiber.fork_promise ~sw (fun () ->
-      Eio.Domain_manager.run mgr worker) in
+      Eio.Cancel.protect (fun () -> Eio.Domain_manager.run mgr worker)) in
     let rt = {spawn; stores = []} in
     Eio.Fiber.with_binding runtime rt (fun () ->
       Fun.protect ~finally:(fun () -> List.iter close_store rt.stores) f))
@@ -200,7 +215,7 @@ let open_store ~db_path =
       if not (Promise.is_resolved ready) then Promise.resolve_error signal exn
       else raise exn)
   in
-  (try Promise.await_exn ready with
+  (try Eio.Cancel.protect (fun () -> Promise.await_exn ready) with
    | Failure message -> raise (Initialization_error message)
    | Unix.Unix_error (err,op,_) ->
        raise (Initialization_error (op ^ " " ^ Unix.error_message err)));
@@ -209,17 +224,20 @@ let open_store ~db_path =
   store
 
 let submit store f =
-  if store.closed then failwith "store closed";
+  if store.closed then raise Storage_error;
+  (* Once offered to the writer, the caller must learn the result before
+     giving up a workspace lock. No background commit after cancellation. *)
+  Eio.Cancel.protect @@ fun () ->
   let result, reply = Promise.create () in
   Eio.Stream.add store.queue (Job (fun db ->
     match f db with
     | value -> Promise.resolve_ok reply value
+    (* SQLite diagnostics can contain arbitrary trigger text. Keep driver
+       failures separate from host exceptions and out of public output. *)
+    | exception Failure _ -> Promise.resolve_error reply Storage_error
     | exception exn -> Promise.resolve_error reply exn));
   Promise.await_exn result
 
-let send_batch store statements =
-  submit store (fun db -> transaction db (fun () -> execute db statements))
-let send_exec store ~sql ~params = send_batch store [sql, params]
 let send_query store ~sql ~params = submit store (fun db -> Sql.query db ~sql ~params)
 
 (* GetFinalPathNameByHandle, used by Unix.realpath on Windows, resolves case
@@ -231,28 +249,36 @@ let session_root path =
     if String.starts_with ~prefix:"\\\\?\\" full then String.sub full 4 (String.length full - 4)
     else full
 
+let ensure_session db ~resume ~session_id ~root =
+  let lookup () = Sql.query_typed db ~sql:"SELECT workspace_root FROM sessions WHERE id=?"
+      ~params:[|Sql.Text session_id|] in
+  match lookup () with
+  | [[|Sql.Text existing|]] when resume && existing=root -> ()
+  | [] ->
+      Sql.exec db ~sql:"INSERT INTO sessions (id,workspace_root,created_at,status) VALUES (?,?,?,?)"
+        ~params:[|session_id;root;now_iso ();"recorded"|];
+      if lookup () <> [[|Sql.Text root|]] then raise Storage_error
+  | _ -> raise Storage_error
+
 let create_session store ~session_id ~workspace_root =
-  send_exec store
-    ~sql:
-      "INSERT OR IGNORE INTO sessions (id, workspace_root, created_at, status) VALUES (?, ?, ?, ?)"
-    ~params:[| session_id; session_root workspace_root; now_iso (); "active" |]
+  let root = session_root workspace_root in
+  submit store (fun db -> transaction db (fun () -> ensure_session db ~resume:true ~session_id ~root))
 
 let list_sessions store =
   let rows =
     send_query store
       ~sql:
-        "SELECT id, workspace_root, created_at, status FROM sessions ORDER BY rowid DESC LIMIT 30"
+        "SELECT id, workspace_root, created_at FROM sessions ORDER BY rowid DESC LIMIT 30"
       ~params:[||]
   in
   List.filter_map
     (fun r ->
-      if Array.length r >= 4 then
+      if Array.length r >= 3 then
         Some
           {
             session_id = r.(0);
             workspace_root = r.(1);
             created_at = r.(2);
-            status = r.(3);
           }
       else None)
     rows
@@ -273,11 +299,38 @@ let journal_row ?(projected=false) session_id (kind, payload) =
   ("INSERT INTO journal_events (session_id, kind, payload, created_at) VALUES (?, ?, ?, ?)",
    [| session_id; kind; redact_secrets payload; now_iso () |])
 
+(* A successful sqlite3_step can correspond to an ignored insert. Check
+   the exact suffix in the same writer transaction, before the host dispatches
+   or releases any recovery material. *)
+let journal_tail db session_id =
+  match Sql.query_typed db ~sql:{|SELECT coalesce((SELECT max(seq) FROM journal_events WHERE session_id=s.id),0)
+                                 FROM sessions AS s WHERE s.id=?|}
+          ~params:[|Sql.Text session_id|] with
+  | [[|Sql.Integer seq|]] -> seq
+  | _ -> failwith "unavailable journal tail"
+
+let checked_append ?(projected=false) ?(exact=true) db ~session_id ~after events =
+  let rows = List.map (journal_row ~projected session_id) events in
+  execute db rows;
+  let actual = Sql.query_typed db ~sql:
+      "SELECT kind,payload FROM journal_events JOIN sessions ON sessions.id=session_id WHERE session_id=? AND seq>? ORDER BY seq"
+      ~params:Sql.[|Text session_id; Integer after|] in
+  let expected = List.map2 (fun (kind,payload) (_,params) ->
+    [|Sql.Text kind;Sql.Text (if exact then payload else params.(2))|]) events rows in
+  if expected<>actual then failwith "journal write not confirmed"
+
 let append_events store ~session_id events =
-  send_batch store (List.map (journal_row session_id) events)
+  submit store (fun db -> transaction db (fun () ->
+    checked_append ~exact:false db ~session_id ~after:(journal_tail db session_id) events))
 
 let append_event store ~session_id ~kind ~payload =
   append_events store ~session_id [kind, payload]
+
+let append_if_current store ~session_id ~seq event =
+  submit store (fun db -> transaction db (fun () ->
+    let after = journal_tail db session_id in
+    if after<>Int64.of_int seq then failwith "session changed during admission";
+    checked_append db ~session_id ~after [event]))
 
 let session_exists store ~workspace_root ~session_id =
   send_query store ~sql:"SELECT 1 FROM sessions WHERE id=? AND workspace_root=?"
@@ -325,11 +378,12 @@ let fork_session store ~from_session_id ~new_session_id ~workspace_root
   let entries = read_journal store ~session_id:from_session_id in
   let kept = List.filter (fun e -> match max_seq with
     | None -> true | Some limit -> e.seq <= limit) entries in
-  send_batch store
-    (("INSERT INTO sessions (id,workspace_root,created_at,status) VALUES (?,?,?,?)",
-      [|new_session_id; session_root workspace_root; now_iso (); "active"|]) ::
-     (* Forks copy history only, not receipts, undo rights or private bytes. *)
-     List.map (fun e -> journal_row ~projected:true new_session_id (e.kind, e.payload)) kept);
+  let root = session_root workspace_root in
+  submit store (fun db -> transaction db (fun () ->
+    ensure_session db ~resume:false ~session_id:new_session_id ~root;
+    (* A fork can copy history, never undo rights or private bytes. *)
+    checked_append ~projected:true db ~session_id:new_session_id ~after:0L
+      (List.map (fun e -> e.kind,e.payload) kept)));
   List.length kept
 
 let edit_rows store ~sql ~params =
@@ -368,39 +422,52 @@ let fresh_id store ~prefix =
   | [ [| id |] ] -> prefix ^ "-" ^ id
   | _ -> failwith "cannot allocate operation ID"
 
-let put_cas store ~content =
+let artifact content =
   let safe = redact_secrets content in
   let digest = Content_digest.of_string safe in
   let hex = Content_digest.to_hex digest in
-  send_exec store
-    ~sql:
-      "INSERT OR IGNORE INTO cas_artifacts (digest, content, byte_len, created_at) VALUES (?, ?, ?, ?)"
-    ~params:[| hex; safe; string_of_int (String.length safe); now_iso () |];
-  digest
+  digest, Sql.[| Text hex; Text safe; length_value safe; Text (now_iso ()) |]
 
-let get_cas store ~digest =
-  let hex = Content_digest.to_hex digest in
-  let rows =
-    send_query store
-      ~sql:"SELECT content FROM cas_artifacts WHERE digest = ? LIMIT 1"
-      ~params:[| hex |]
-  in
-  match rows with
-  | [ [| content |] ] when Content_digest.equal digest (Content_digest.of_string content) ->
-      Some content
+let insert_artifacts db values =
+  Sql.exec_many db ~rows:(Array.of_list values)
+    ~sql:"INSERT OR IGNORE INTO cas_artifacts (digest, content, byte_len, created_at) VALUES (?, ?, ?, ?)"
+
+let read_artifact db digest =
+  match Sql.query_typed db ~sql:"SELECT content,byte_len FROM cas_artifacts WHERE digest=?"
+    ~params:[|Sql.Text (Content_digest.to_hex digest)|] with
+  | [[|Sql.Text bytes;len|]] when len=length_value bytes &&
+      Content_digest.equal digest (Content_digest.of_string bytes) -> Some bytes
   | _ -> None
 
+let append_with_artifacts store ~session_id ~contents events =
+  let refs, inserts = List.split (List.map artifact contents) in
+  let rows = events refs in
+  submit store (fun db -> transaction db (fun () ->
+    insert_artifacts db inserts;
+    List.iter (fun digest ->
+      if Option.is_none (read_artifact db digest) then failwith "verification artifact unavailable") refs;
+    checked_append db ~session_id ~after:(journal_tail db session_id) rows))
+
+let put_cas store ~content =
+  let digest, statement = artifact content in
+  submit store (fun db -> transaction db (fun () ->
+    insert_artifacts db [statement];
+    if Option.is_none (read_artifact db digest) then failwith "artifact unavailable"));
+  digest
+
+let get_cas store ~digest = submit store (fun db -> read_artifact db digest)
+
 (* Each receipt owns a separate pin, even for identical bytes. The native
-   bridge binds explicit lengths; CAST keeps arbitrary bytes (including NULs)
-   as a BLOB. Never recover from the redacted artifact table. *)
+   bridge binds the exact byte length as a BLOB, including empty preimages.
+   Never recover from the redacted artifact table. *)
 let preimage_bytes db ~session_id ~id ~path ~digest =
-  match Sql.query db
+  match Sql.query_typed db
     ~sql:{|SELECT content FROM recovery_preimages
            WHERE session_id=? AND receipt_id=? AND rel_path=? AND digest=?
              AND typeof(content)='blob' AND byte_len=length(content)
              AND byte_len BETWEEN 0 AND 16777216|}
-    ~params:[|session_id; id; Rel_path.to_string path; Content_digest.to_hex digest|] with
-  | [[|data|]] when Content_digest.equal (Content_digest.of_string data) digest -> Some data
+    ~params:Sql.[|Text session_id; Text id; Text (Rel_path.to_string path); Text (Content_digest.to_hex digest)|] with
+  | [[|Sql.Blob data|]] when Content_digest.equal (Content_digest.of_string data) digest -> Some data
   | _ -> None
 
 let valid_receipt_id id =
@@ -411,20 +478,19 @@ exception Preimage_error of Rel_path.t
 
 let admit_edits store ~session_id ~events images =
   if images = [] || events = [] then invalid_arg "empty edit admission";
-  let rows = List.map (journal_row session_id) events in
   submit store (fun db -> transaction db (fun () ->
     let pinned = List.map (fun (id, path, data) ->
       if not (valid_receipt_id id) then raise (Preimage_error path);
       let digest = Content_digest.of_string data in
-      (try Sql.exec db
+      (try Sql.exec_typed db
         ~sql:{|INSERT INTO recovery_preimages
                (session_id,receipt_id,rel_path,digest,byte_len,content)
-               VALUES (?,?,?,?,?,CAST(? AS BLOB))|}
-        ~params:[|session_id; id; Rel_path.to_string path; Content_digest.to_hex digest;
-                  string_of_int (String.length data); data|]
+               VALUES (?,?,?,?,?,?)|}
+        ~params:Sql.[|Text session_id; Text id; Text (Rel_path.to_string path);
+                     Text (Content_digest.to_hex digest); length_value data; Blob data|]
        with Failure _ -> raise (Preimage_error path));
       id, path, digest) images in
-    execute db rows;
+    checked_append db ~session_id ~after:(journal_tail db session_id) events;
     List.iter (fun (id, path, digest) ->
       if Option.is_none (preimage_bytes db ~session_id ~id ~path ~digest) then
         raise (Preimage_error path)) pinned))
@@ -450,6 +516,10 @@ let install_preimage (image : preimage) = image
 let release session_id id =
   "DELETE FROM recovery_preimages WHERE session_id=? AND receipt_id=?", [|session_id; id|]
 
+let confirm_release db session_id id =
+  if Sql.query db ~sql:"SELECT 1 FROM recovery_preimages WHERE session_id=? AND receipt_id=?"
+       ~params:[|session_id;id|] <> [] then raise Storage_error
+
 let settle_unapplied store ~session_id ~event ids =
   (match fst event with
    | "edit_not_applied.v1" | "tx_not_applied.v1" | "tx_recovered_rollback.v1" | "tx_rolled_back.v1" -> ()
@@ -457,21 +527,28 @@ let settle_unapplied store ~session_id ~event ids =
   let drop id =
     ("DELETE FROM recovery_preimages WHERE session_id=? AND receipt_id=? \
       AND NOT EXISTS (SELECT 1 FROM edit_receipts WHERE id=?)", [|session_id; id; id|]) in
-  send_batch store (journal_row session_id event :: List.map drop ids)
+  submit store (fun db -> transaction db (fun () ->
+    checked_append db ~session_id ~after:(journal_tail db session_id) [event];
+    execute db (List.map drop ids);
+    List.iter (confirm_release db session_id) ids))
 
 let settle_undo store ~session_id ~id =
   (* Receipt IDs are host-generated tokens. Never let JSON escaping or
      redaction change the identity between the event and its projection. *)
   if not (valid_receipt_id id) then invalid_arg "invalid undo receipt id";
   let event = "edit_undone.v1", Printf.sprintf {|{"id":"%s"}|} id in
-  send_batch store [
-    journal_row ~projected:true session_id event;
+  submit store (fun db -> transaction db (fun () ->
+    checked_append ~projected:true db ~session_id ~after:(journal_tail db session_id) [event];
     (* The NOT NULL and primary key constraints reject a missing, foreign or
        already consumed receipt and roll back the journal append as well. *)
-    ({|INSERT INTO undo_settlements (receipt_id,seq)
-       VALUES ((SELECT id FROM edit_receipts WHERE session_id=? AND id=?),last_insert_rowid())|},
-     [|session_id; id|]);
-    release session_id id]
+    let seq = journal_tail db session_id in
+    let params = Sql.[|Text session_id;Text id;Integer seq|] in
+    Sql.exec_typed db ~sql:{|INSERT INTO undo_settlements (receipt_id,seq)
+       VALUES ((SELECT id FROM edit_receipts WHERE session_id=? AND id=?),?)|} ~params;
+    if Sql.query_typed db ~sql:"SELECT receipt_id FROM undo_settlements WHERE seq=?"
+         ~params:[|Sql.Integer seq|] <> [[|Sql.Text id|]] then failwith "undo projection not confirmed";
+    execute db [release session_id id];
+    confirm_release db session_id id))
 
 (* Undo eligibility is independent of the number of rows shown in the UI. *)
 let latest_eligible store ~session_id path =
@@ -496,7 +573,14 @@ let settle_edits store ~session_id ~event edits =
   in
   (* Recovery checks the journal first. A duplicate receipt here is a
      conflict, never a reason to record an unearned settlement. *)
-  send_batch store (List.map receipt edits @ [journal_row session_id event])
+  submit store (fun db -> transaction db (fun () ->
+    execute db (List.map receipt edits);
+    List.iter (fun (id,path,pre,post) ->
+      let stored = Sql.query_typed db ~sql:{|SELECT rel_path,preimage_digest,postimage_digest
+          FROM edit_receipts WHERE session_id=? AND id=?|} ~params:Sql.[|Text session_id;Text id|] in
+      if stored<>[Sql.[|Text (Rel_path.to_string path);Text (Content_digest.to_hex pre);
+                        Text (Content_digest.to_hex post)|]] then failwith "edit projection not confirmed") edits;
+    checked_append db ~session_id ~after:(journal_tail db session_id) [event]))
 
 (* This is an evictable CAS namespace. Evidence artifacts and undo images
    have independent lifetimes. Forks share a pin by immutable observation ID. *)
@@ -522,14 +606,17 @@ let prune_inspections store limits =
 
 let append_inspection store ~session_id ~events ~id ~metadata ~content ~limits =
   let digest = Content_digest.(to_hex (of_string content)) in
-  let row = journal_row session_id ("observation.v1", metadata) in
   submit store (fun db -> transaction db (fun () ->
-    execute db (List.map (journal_row session_id) events);
-    execute db [row];
+    checked_append ~exact:false db ~session_id ~after:(journal_tail db session_id)
+      (events @ ["observation.v1",metadata]);
     if limits.max_entries>0 && String.length content<=limits.max_bytes then (
-      Sql.exec db ~sql:"INSERT OR IGNORE INTO inspection_cas(digest,content,byte_len) VALUES (?,?,?)"
-        ~params:[|digest; content; string_of_int (String.length content)|];
-      Sql.exec db ~sql:"INSERT INTO inspection_pins(id,digest) VALUES (?,?)" ~params:[|id;digest|]);
+      Sql.exec_typed db ~sql:"INSERT OR IGNORE INTO inspection_cas(digest,content,byte_len) VALUES (?,?,?)"
+        ~params:Sql.[|Text digest; Text content; length_value content|];
+      Sql.exec db ~sql:"INSERT INTO inspection_pins(id,digest) VALUES (?,?)" ~params:[|id;digest|];
+      let stored = Sql.query_typed db ~sql:{|SELECT c.content,c.byte_len FROM inspection_pins p
+                    JOIN inspection_cas c ON c.digest=p.digest WHERE p.id=? AND p.digest=?|}
+          ~params:Sql.[|Text id; Text digest|] in
+      if stored <> [Sql.[|Text content;length_value content|]] then raise Storage_error);
     trim_inspections db limits))
 
 let inspection_contents store =

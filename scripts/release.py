@@ -30,7 +30,7 @@ MAX_FILE = 128 * 1024 * 1024
 NUMBER = r"(?:0|[1-9][0-9]*)"
 IDENTIFIER = rf"(?:{NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
 VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-{IDENTIFIER}(?:\.{IDENTIFIER})*)?")
-ABI = 5
+ABI = 6
 
 
 def require(condition: bool, message: str) -> None:

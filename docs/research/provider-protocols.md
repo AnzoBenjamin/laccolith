@@ -138,10 +138,21 @@ returns a stronger upstream receipt.
 
 ### LM Studio
 
-LM Studio offers a native `/api/v1` API alongside OpenAI and Anthropic
-compatibility endpoints. The native API includes model management and stateful
-chat features that do not map to every compatibility endpoint. Laccolith probes
-and selects the native route when the user requests those capabilities.
+The native [catalog](https://lmstudio.ai/docs/developer/rest/list) uses
+`GET /api/v1/models`. Laccolith selects `type=llm` entries by `key` and
+uses available loaded-instance context limits. It sends one text `input`,
+`system_prompt`, `stream=true` and `store=false` to the
+[chat endpoint](https://lmstudio.ai/docs/developer/rest/chat). That setting
+expresses a retention request. It cannot prove deletion on the server.
+
+The [stream decoder](../../provider/lmstudio_stream.ml) checks the
+[named events](https://lmstudio.ai/docs/developer/rest/streaming-events)
+from `chat.start` to `chat.end`, consumes load and prompt progress, suppresses
+reasoning and compares message deltas with the final result and usage.
+Unexpected tool events cannot issue client proposals. Native conversation
+history, server integrations and custom client tools are unavailable.
+An explicitly selected compatibility route needs its own qualification.
+See [A12 and A13](../roadmap/phase-6-remediation.md#high-priority-findings).
 
 ### vLLM, Ollama, and other OpenAI-compatible servers
 
@@ -219,10 +230,15 @@ connection that ends after dispatch is an uncertain attempt. Retry requires an
 idempotency or reconciliation policy and must not duplicate an external side
 effect or tool call.
 
-The provider layer implements route-specific backoff, `retry-after`, timeout
-budgets, cancellation, concurrency limits, circuit breaking, safe failover,
-token and cost accounting, retention policy, and redacted diagnostics. All raw
-request and response payload retention is opt-in and bounded.
+The target provider layer supplies route-specific backoff, `retry-after`,
+timeout, cancellation, circuit-breaking and safe-failover rules plus usage
+observations. The host owns dispatch and shared concurrency/budget admission
+under the [orchestration contract](../architecture/orchestration.md). Child
+allowances are parent suballocations; local execution permits and unresolved
+remote liability have different lifetimes. Missing usage stays unknown.
+Retention policy and redacted diagnostics remain explicit; all raw request
+and response payload retention is opt-in and bounded. These reliability
+targets require their own fixtures before being described as implemented.
 
 ## Sources
 

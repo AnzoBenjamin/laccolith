@@ -13,6 +13,12 @@ type change =
   | Clear
 
 let empty = {revision=0; next_id=1; tasks=[]; review=false}
+(* Review is orthogonal to trust and approval. No existing grant overrides it. *)
+type operation = Inspect | Mutate | Execute | Verify | Reexecute
+let permits p = function
+  | Inspect -> true
+  | Mutate | Execute | Verify | Reexecute -> not p.review
+
 let statuses = [Pending,"pending"; Active,"in_progress"; Completed,"completed";
                 Blocked,"blocked"; Skipped,"skipped"]
 let name s = List.assoc s statuses

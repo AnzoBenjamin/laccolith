@@ -231,7 +231,7 @@ let corrupt dir =
   check "block a second publication in an unresolved session" (Result.is_error
     (Publication.publish ctx next ~approved_patch) && before (base dir) && List.length (entries ctx) = 2)
 
-let storage_failure kind dir =
+let storage_failure kind fault dir =
   let db_path = Workspace_state.db_path ~workspace_root:(base dir) in
   let sql query =
     let db = Native.Sqlite.open_db db_path in
@@ -240,7 +240,7 @@ let storage_failure kind dir =
   session dir (fun ctx ->
     let lease = create dir in
     let approved_patch = edit lease in
-    sql (Printf.sprintf "CREATE TRIGGER refuse BEFORE INSERT ON journal_events WHEN NEW.kind='%s' BEGIN SELECT RAISE(ABORT,'refused'); END" kind);
+    sql (Printf.sprintf "CREATE TRIGGER refuse BEFORE INSERT ON journal_events WHEN NEW.kind='%s' BEGIN SELECT RAISE(%s); END" kind fault);
     check "journal failure is not success" (Result.is_error (Publication.publish ctx lease ~approved_patch));
     if kind = "publication_admitted.v1" then
       check "failed admission writes nothing" (entries ctx=[] && before (base dir))
@@ -265,12 +265,14 @@ let run () =
     (fun d -> let marker = tree d / ".git" in Unix.rename marker (d / "old"); write marker (read (d / "old")))];
   fixture (ambiguous "before" (fun d -> write (base d / "b") "not the preimage"));
   fixture corrupt;
-  List.iter (fun kind -> fixture (storage_failure kind)) ["publication_admitted.v1"; "publication_settled.v1"];
+  List.iter (fun kind -> List.iter (fun fault -> fixture (storage_failure kind fault))
+    ["ABORT,'refused'"; "IGNORE"]) ["publication_admitted.v1"; "publication_settled.v1"];
   Printf.printf "Publication regressions: %d checks passed\n" !checks
 
 let () =
   ignore (Unix.umask 0o022);
-  Eio_main.run @@ fun env -> Store.with_runtime env#domain_mgr @@ fun () ->
+  Eio_main.run @@ fun env ->
+  Laccolith_host.Native_worker.with_pool ~capacity:4 @@ fun () -> Store.with_runtime env#domain_mgr @@ fun () ->
   match Sys.argv with
   | [|_; "--interrupt"; dir; boundary|] -> interrupt dir boundary
   | _ -> run ()

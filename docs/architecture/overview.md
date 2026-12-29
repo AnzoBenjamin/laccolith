@@ -5,11 +5,14 @@
 The diagram and library inventory describe the target architecture. See the
 [implementation audit](../roadmap/implementation-audit.md) for tested scope.
 The current build uses system libcurl and SQLite through C bindings.
-The shared engine orders effects. Eio owns verification domains, blocking
-provider and command workers and a dedicated writer per open store. OCaml
+The shared engine orders effects. Eio owns a lazy verification executor,
+bounded blocking workers and a dedicated writer per open store. OCaml
 computes terminal layouts and row changes. C writes synchronized frames.
 Zig supplies the size-only query, filesystem primitives and process supervision.
-See ADR-027 through ADR-030 for the implemented boundaries.
+See ADR-027 through ADR-030 and the [ABI v6 amendment](decisions.md#adr-039--version-the-native-observations-as-abi-v6).
+The [orchestration contract](orchestration.md) defines the additional target
+for child tasks, conflict scheduling, shared resources and native worker
+lifetime. Its status table distinguishes those requirements from current code.
 
 ```text
                          ┌──────────────────────────┐
@@ -41,16 +44,18 @@ See ADR-027 through ADR-030 for the implemented boundaries.
 
 ## Library and executable layout
 
-The project is a small set of OCaml 5 libraries plus one small Zig native
-boundary library (`laccolith-sys`), compiled and linked into **one native
-executable**.
+The project is a small set of OCaml 5 libraries plus a native boundary
+(`laccolith-sys`, using Zig and C), compiled and linked into **one native
+executable**. Responsibility boundaries determine language placement; there is
+no target percentage of OCaml, Zig or C.
 
 - `laccolith-core` (OCaml, pure): IDs, opaque path/digest/capability types,
-  versioned command and event ADTs, explicit run state-machine types,
-  structured edit/patch resolution, shell-permission AST rules, result
+  versioned command and event ADTs, explicit run state-machine types and target
+  task/supervisor/scheduler reducers, structured edit/patch resolution,
+  shell-permission AST rules, result
   classifications, and the **pure canonical evidence reducer**. Small internal
   GADTs may couple helper requests to results and are erased before persistence.
-- `laccolith-sys` uses ABI v5 for pinned workspace handles,
+- `laccolith-sys` uses ABI v6 for pinned workspace handles,
   descriptor-relative I/O, atomic installation, directory synchronization,
   process groups, PTYs and terminal dimensions. C bridges the OCaml runtime,
   raw terminal I/O, system SQLite and libcurl. Policy and evidence stay in
@@ -58,9 +63,12 @@ executable**.
 - `laccolith-host` (OCaml + Eio): workspace identity, trust separation, policy
   enforcement, capability leases, mutation transactions, typed process and
   publication journals, network admission, and the Eio command interpreter.
+  The target resource governor arbitrates bounded execution across sessions;
+  each session owner serializes its parent and child transitions.
 - `laccolith-store` (OCaml): SQLite schema migrations, append-only event
-  journal, separate session/effect, repository-index, codemap/retrieval, and
-  governed-memory namespaces, content-addressed artifact store (CAS),
+  journal, planned global session directory and independent index and memory
+  databases under [ADR-046](decisions.md#adr-046--session-discovery-and-independent-databases),
+  content-addressed artifact store (CAS),
   projections, retention, and recovery running on a **dedicated single-writer
   Eio domain** so blocking C SQLite I/O never stalls the main fiber scheduler.
 - `laccolith-provider` selects a first-class OCaml adapter per dialect.
@@ -73,8 +81,9 @@ executable**.
 - `laccolith-verify` (OCaml): candidate staging, toolchain adapters,
   baseline/candidate comparisons, bounded investigations, and witness replay.
   Consumes the pure evidence reducer from `laccolith-core`.
-- `laccolith-agents` (OCaml): pure multi-step agent state machine, built-in
-  roles, prefix-stable context compiler, compaction, and user agent loading.
+- `laccolith-agents` (OCaml): role definitions and agent policies over the core
+  state machine, prefix-stable context compiler, compaction and user agent
+  loading. Roles share the host's scheduler, admission and recovery contracts.
 - `laccolith-tui` (OCaml): pure terminal layout, diff/evidence/timeline views,
   input parsing and row comparison with a full-frame fallback.
 - `bin/laccolith` (OCaml): the only user-facing executable (TUI + headless JSON
@@ -101,8 +110,9 @@ workspace + revision
 
 `laccolith-index` owns the pure index model, generation builder, producer
 contracts, graph resolution, codemap projection, and retrieval queries.
-`laccolith-store` persists the index records and retrieval cache through its
-single writer, while `laccolith-host` owns workspace identity, trust, file
+`laccolith-store` persists the index records and retrieval cache in the
+workspace's rebuildable `index.db` through its single writer. Tool calls and
+results stay in the session journal. `laccolith-host` owns workspace identity, trust, file
 reads, watcher lifecycle, and mutation invalidation. `laccolith-sys` provides
 only the OS and parser bridge; it does not own domain, policy, graph, or
 freshness logic.
@@ -141,6 +151,8 @@ facts and generations, but stale, injected, contradicted, expired, or forgotten
 records cannot satisfy current verification obligations.
 
 
+## Run and task ownership
+
 Runs follow an explicit hierarchy:
 
 `Session -> Turn (user request to terminal response) -> Step (one model call + 0..N tool calls) -> Command / Attempt`
@@ -148,12 +160,24 @@ Runs follow an explicit hierarchy:
 The pure run core exposes `step : run_state -> event -> run_state * command list`.
 Live execution and replay use `checked_step` to report transition errors.
 Each session caches only settled checkpoints with completed operation IDs.
+The target adds a task tree within a turn, with small child reducers composed
+by a supervisor. Task ownership determines cancellation and budget allocation;
+acyclic dependencies determine readiness. UI checklist entries cannot create
+executable tasks. Child reports, cleanup, settlement and parent joins are
+separate events. See [task lifecycle](orchestration.md#task-lifecycle-and-durable-handoff).
 
 The host admits each emitted command through policy, executes it with Eio (and
 `laccolith-sys` where OS/network/storage I/O is needed), and feeds back a
 versioned result event. Resumable agent workflows do **not** rely on
 process-local OCaml effect continuations (ADR-010); Eio uses OCaml 5 effects
 strictly at the host I/O edge.
+The owner advances durable state and orders settlements; workers return
+observations. The [work placement contract](orchestration.md#work-placement-and-the-native-behavioral-contract)
+requires bounded workers for potentially blocking native filesystem work as
+well as provider/process waits. The CLI uses a four-permit worker scope. Linux
+fixtures stall reads and synchronization on both sides of rename. The owner
+joins submitted work, discards cancelled reads and preserves write outcomes.
+Cross-platform responsiveness and shared scheduling remain open.
 
 Step numbers identify attempts for replay. A turn has no fixed step or time
 limit. The host gives each model request five minutes and each shell command
@@ -200,10 +224,21 @@ Read dispatch has no write or process branch. Approved calls use a single-use
 proposal that closes over the reviewed arguments and basis. Model-facing scoped reads,
 regex search, interactive child input, `ask_user` and `web_fetch` are targets.
 
-When a model emits a parallel tool batch with mixed risk classes (e.g., reads +
-writes + commands), policy-allowed reads may run while higher-risk calls await
-approval. Any denied call produces an explicit structured denial tool result so
-every `tool_call_id` receives a paired response required by provider APIs.
+The current dispatcher executes tool commands sequentially. The target allows
+independent bounded reads while higher-risk calls await approval, subject to
+the [conflict rules](orchestration.md#scheduling-and-conflict-rules). Host reads
+and direct mutations serialize against each other; mutations and arbitrary
+shell commands require exclusive workspace access. Parallel editing uses
+separate managed worktrees and independently approved publication. External
+editors still require basis and generation revalidation.
+
+Execution order, accepted completion order and provider result order are
+distinct. Journal accepted observations in owner order and pair each call with
+one result in its original provider batch order before normal continuation.
+Denied calls receive explicit denial results. Approval waits hold no execution
+permit or workspace lock. Shared permits, fair bounded queues and durable
+parent/child reservations must pass the [orchestration gates](orchestration.md#acceptance-scenarios-and-delivery-gates)
+before concurrent dispatch or subagents are enabled.
 
 ## Capability boundary and shell permission parsing
 
@@ -242,6 +277,8 @@ for the encoding and journal fields.
 An installed change whose parent sync failed stays pending with its private
 recovery image. Recovery confirms directory sync and observed state before
 settling. Matching bytes cannot prove ownership of an interrupted creation.
+Undo of a settled creation also checks the installed mode after umask. A
+missing mode, unrepresentable special permission bit or changed image blocks it.
 
 The host exposes three modes through the same admission and receipt contract.
 
@@ -259,7 +296,10 @@ The host exposes three modes through the same admission and receipt contract.
   host compares source and staging manifests and revokes stale receipts.
   All admitted inputs contribute to comparison scope except the content of
   explicitly declared, eligible implementation files. Built-in Dune validation
-  requires read-only source and private scratch space. Arbitrary commands
+  requires a read-only captured runtime image, read-only source, a qualified
+  Linux Bubblewrap boundary and private scratch space. Each actual side needs
+  a durable admission, its own settlement and an independently replayable
+  receipt. A never-started side has no receipt. Arbitrary commands
   remain observations even when sandboxed. See
   [ADR-022](decisions.md#adr-022--qualify-sandboxed-observations-separately-from-validation).
 
@@ -268,21 +308,27 @@ The host exposes three modes through the same admission and receipt contract.
 The selected model can report a combined context window, a separate input
 limit, both, or neither. Only a combined window needs an output reservation.
 The compiler uses 90% of the tighter remaining input bound and estimates
-text at approximately four bytes per token. This is not a tokenizer guarantee.
+the fully encoded dialect body at four bytes per token, rounded up. This
+includes native schema declarations, escaping, attachments and continuation
+groups. The estimate cannot guarantee the provider's tokenizer count.
 With neither bound, it skips token-based compaction. Dispatch independently
 limits the serialized request to 8 MiB. See [ADR-020](decisions.md#adr-020--first-launch-workspace-trust-and-model-catalog-limits).
 
 To keep BYOK inference affordable and fast, the context compiler enforces
 **prefix stability** (ADR-012):
 
-1. **Immutable session prefix:** system prompt, role definition, tool schemas,
-   and trusted top-level instructions (`AGENTS.md`).
+1. **Stable prefix.** Bind the system prompt, role, dialect, serialized tool
+   declarations and applicable trusted instructions. The shared policy
+   snapshot pins root and nested `AGENTS.md` and `CLAUDE.md`. Explicit paths
+   select ancestor instructions. Newly applicable scope changes the digest.
+   A trust or content change requires review and is explained on resume.
 2. **Append-only transcript:** turns and tool results are never re-ordered
    mid-session; compaction runs explicitly when token-count estimates approach
    budget. The compiler drops whole prior turns and preserves per-step tool
    batches in provider order. Signed reasoning replay is not qualified.
-3. **Volatile suffix only:** dirty file status, index freshness, and evidence
-   reminders attach only to the latest step.
+3. **Volatile context.** Each request encodes the current suffix after the
+   stable system text. Earlier user turns and adjacent tool results retain
+   their original content.
 
 ## Evidence boundary
 
@@ -299,6 +345,14 @@ The reducer distinguishes:
 - admissibility for a purpose
 - freshness and revocation
 - coverage and incomplete work
+
+The [verification contract](decisions.md#adr-041--bind-validation-to-an-image-a-purpose-and-an-action-set)
+requires claim and producer identity, purpose, obligation coverage, current
+postimage and confirmed cleanup. For tests, only a positive, complete selection
+of observed Dune action processes can support a pass. The adapter cannot count
+assertions inside an action. A changed test set blocks comparison. Offline
+replay checks the retained invocation, runtime dependency references, action
+witness, streams, admission and settlement without running the command.
 
 ## External engines and platform tiers
 

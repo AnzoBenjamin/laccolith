@@ -2,6 +2,10 @@
 
 This assessment focuses on language and runtime capabilities rather than
 developer popularity.
+The 2026-12-28 [orchestration contract](../architecture/orchestration.md) and
+ADR-037 define the target ownership and worker rules. The
+[implementation audit](../roadmap/implementation-audit.md) records qualification;
+language capability or a design target alone is not implementation evidence.
 
 ## Algebraic modeling
 
@@ -13,6 +17,12 @@ constructors so only the authority implementation can mint them.
 The design should use these features for the stable domain model rather than
 for every transport detail. Serialized values still need explicit schema
 versions and runtime validation at process and plugin boundaries.
+
+[Verification_job](../../bin/verification_job.ml) ties each single or paired
+request to its result. Abstract stages constrain admission, dispatch and
+settlement. Runtime checks catch reused tokens and stale owners. The pure
+[evidence reducer](../../lib/evidence.ml) checks purposes, obligations,
+coverage, revocation and conflicting identities during both execution and replay.
 
 ## Modules and functors
 
@@ -28,15 +38,12 @@ not as a replacement for every dependency injection decision.
 
 ## Effects
 
-OCaml 5 effect handlers support resumable operations and delimited
-continuations. They can represent agent requests for a model call, tool call,
-approval, checkpoint, or verification run. The handler decides whether the
-operation runs live, returns a deterministic fixture, or resumes from a stored
-event.
-
-Effect continuations are process-local. Durable recovery must therefore store a
-typed event and enough state to reconstruct the computation. A continuation
-cannot itself be treated as a durable checkpoint.
+OCaml 5 effect handlers support process-local operations and delimited
+continuations. Laccolith reserves them for Eio at the host I/O boundary.
+Model calls, tools, approvals, checkpoints and child supervision cross the
+durable boundary as versioned command/event data. Live execution, deterministic
+fixtures and replay interpret the same pure transitions. An effect continuation
+cannot be a durable checkpoint or a second agent orchestration protocol.
 
 ## Eio and structured host operations
 
@@ -55,13 +62,23 @@ platform authority automatic. Filesystem race resistance, process groups,
 terminal modes, Seatbelt, Linux namespaces, and Windows job controls still need
 careful bindings and host-specific tests.
 
-The repository isolates those operations in `laccolith-sys` — a small,
-versioned **Zig** static library (`liblaccolith_sys.a`) linked into the single
-Dune-built OCaml executable. Zig provides bounds-checked syscall access,
-zero-GC C-ABI interop, raw-mode VT/ConPTY terminal cell-buffer rendering, and
-`zig cc` vendoring for `sqlite3`, `libcurl`, and `tree-sitter`. The OCaml core
-receives observations and capabilities through typed interfaces, never raw
-descriptors or unrestricted path strings.
+The repository isolates those operations in `laccolith-sys`, using Zig and C
+linked into the single Dune-built OCaml executable. Zig provides the native
+filesystem and process primitives behind a versioned C ABI. C supplies OCaml
+runtime glue, terminal output, system `sqlite3`/`libcurl` bindings and platform
+adapters. A Zig terminal cell buffer, `zig cc` vendoring and bundled
+`tree-sitter` remain separate targets (ADR-027/030). The pure OCaml core
+receives typed observations and opaque identities, never raw descriptors or
+unrestricted paths. There is no language-proportion target.
+
+ABI layout compatibility does not establish native behavior. Each operation
+also needs blocking/worker placement, buffer/allocator ownership, runtime roots
+and lock handling, callback context, cancellation and partial-effect rules.
+The CLI now submits blocking filesystem operations to a four-permit Eio
+worker scope. Linux fixtures stall reads and synchronization, interrupt the
+owner and verify recovery after visible effects. The C wrappers own their
+buffers across runtime-lock release. See the [operation contracts](../architecture/orchestration.md#native-operations-in-abi-v6)
+for callback, cancellation and cleanup rules.
 
 ## What OCaml can do better than the existing Openbuff design
 
@@ -77,9 +94,9 @@ descriptors or unrestricted path strings.
 
 - Cross-platform process and sandbox bindings.
 - Tree-sitter or equivalent structural parsing bindings.
-- SQLite storage and migrations.
-- HTTP, streaming response, OAuth, and MCP transports.
-- A terminal UI with input editing, markdown, diffs, panes, and resize support.
+- Wider SQLite migration and storage-fault coverage.
+- Live transport qualification, managed authentication and later MCP support.
+- Broader terminal, layout and accessibility qualification.
 - A plugin ABI with explicit capability grants and deterministic limits.
 - Reproducible packaging for Linux, macOS, and Windows.
 
@@ -130,19 +147,20 @@ commands and events (ADR-010). Resumable agent workflows do not use custom
 OCaml 5 effect continuations; OCaml 5 effects remain strictly inside Eio at the
 host I/O edge.
 
-The revised design also resolves the TUI, HTTP/TLS, and SQLite ecosystem risks
-through `laccolith-sys` (Zig):
-- `laccolith-tui` computes pure layouts and diffs in OCaml and renders through
-  a thin Zig VT/ConPTY cell buffer rather than coupling to Lwt (`Lambda-term`)
-  or POSIX-only `Notty`.
-- `laccolith-provider` uses `libcurl` via `laccolith-sys` for HTTP/2, SSE,
-  system cert stores, and corporate proxies, paired with Angstrom decoders in
-  OCaml.
-- `laccolith-store` runs `sqlite3` (WAL mode) directly on a dedicated
-  single-writer Eio domain so synchronous C calls never stall the main fiber
-  scheduler.
+The current native choices and their remaining gates are:
 
-The initial design assumed domains would improve responsiveness. Eio fibers are
-sufficient for many I/O tasks on one core. Domains are justified for measured
-CPU work such as parsing or hashing, and all domains must share one coordinated
-executor policy rather than creating independent pools in each package.
+- `laccolith-tui` computes layouts and row comparison in OCaml; C writes
+  synchronized terminal frames. A Zig cell buffer needs a separate decision.
+- `laccolith-provider` pairs OCaml codecs with C bindings to system `libcurl`.
+  Provider transports use scoped blocking workers and bounded event handoff.
+- `laccolith-store` runs SQLite operations on a dedicated single-writer Eio
+  domain. This keeps its synchronous I/O off the main scheduler; it does not
+  qualify every other native call or establish a hierarchical budget ledger.
+
+The TUI lazily starts one reusable verification domain. The SQLite writer
+has its own lifetime. Session owners retain authority and serialize durable
+state. The [local measurements](../roadmap/phase-6-remediation.md#measurements)
+also cover native substring search on the OCaml 5.5.2 minimum. Csexp reads
+the Dune process trace, and QCheck Core supplies generated histories with
+shrinking in the test suite. Shared scheduling, child joins and parent-budget
+accounting remain targets under the orchestration contract.

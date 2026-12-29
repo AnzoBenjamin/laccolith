@@ -14,8 +14,28 @@ let peek job = Promise.peek job.result
 let await job = Promise.await_exn job.result
 
 let with_jobs mgr f =
+  Eio.Switch.run ~name:"session workers" @@ fun services ->
+  let requested, request = Promise.create () and ready, publish = Promise.create () in
+  let shutdown, stop = Promise.create () in
+  (* The executor's daemon must outlive all submitted jobs, even if the
+     parent is cancelled with a second job waiting to enter the pool.
+     A session that never verifies starts no CPU domain. *)
+  Fiber.fork ~sw:services (fun () ->
+    Eio.Switch.run_protected ~name:"CPU executor" @@ fun sw ->
+    if Promise.await requested then (
+      match Eio.Executor_pool.create ~sw ~domain_count:1 mgr with
+      | pool -> Promise.resolve_ok publish pool; Promise.await shutdown
+      | exception exn -> Promise.resolve_error publish exn));
+  let run fn =
+    Fiber.check ();
+    ignore (Promise.try_resolve request true);
+    let pool = Promise.await_exn ready in
+    Eio.Cancel.protect (fun () -> Eio.Executor_pool.submit_exn pool ~weight:1. fn) in
+  Fun.protect ~finally:(fun () ->
+    ignore (Promise.try_resolve request false);
+    Promise.resolve stop ()) @@ fun () ->
   Eio.Switch.run ~name:"session jobs" @@ fun sw ->
-  let jobs = {sw; run=(fun fn -> Eio.Domain_manager.run_raw mgr fn); active=[]} in
+  let jobs = {sw; run; active=[]} in
   (* Switch release handlers run after children exit. Signal them while the
      owner is leaving, before the switch waits for their completion. *)
   Fun.protect ~finally:(fun () -> List.iter (fun (Job job) -> cancel job) jobs.active)
@@ -26,12 +46,17 @@ let start_with jobs launch run =
   let stopped = Atomic.make false in
   let result = Fiber.fork_promise ~sw:jobs.sw (fun () ->
     Eio.Cancel.protect (fun () -> launch (fun () ->
+      if Atomic.get stopped then raise (Eio.Cancel.Cancelled Exit);
       run ~should_cancel:(fun () -> Atomic.get stopped)))) in
   let job = {stopped;result} in
   jobs.active <- Job job :: List.filter (fun (Job j) -> not (Promise.is_resolved j.result)) jobs.active;
   job
 
-let blocking fn = Eio_unix.run_in_systhread ~label:"laccolith native I/O" fn
+let blocking fn = Laccolith_host.Native_worker.blocking ~label:"laccolith native I/O" fn
+(* Owner callbacks may suspend on the writer domain. Only the supplied pure
+   or native function crosses to the worker. The switch joins both on exit. *)
+let start_owner jobs run = start_with jobs (fun f -> f ()) run
+let compute jobs f = Eio.Switch.check jobs.sw; jobs.run f
 let start jobs run = start_with jobs jobs.run run
 let start_io jobs run = start_with jobs blocking run
 

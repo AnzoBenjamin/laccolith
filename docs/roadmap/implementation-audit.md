@@ -1,5 +1,27 @@
 # Implementation audit through Phase 6
 
+## Current Linux scope
+
+The [remediation ledger](phase-6-remediation.md) maps all 20 findings to the
+implementation, permanent fixtures and known limits. The current Linux
+runner schedules 31 fixtures per profile. Its two source snapshots, fixture
+records and binary checks are separate from the isolated Dune action counts.
+Keep both milestone gates open. No live service, independent reviewer or
+other platform is qualified by these local runs.
+
+## December 28 local review
+
+**Milestones 1 and 2 remain open.** At `3ffefd1` the Linux x86-64 dev and
+release profiles each passed 28 of 28 fixtures. Additional checks found six
+blockers involving verification admission, runtime identity, empty test sets,
+plan review, undo after a mode change and process cleanup. See the
+[20 findings](phase-6-review.md), [reproduction cases](phase-6-checks.md) and
+[current actions](production-workplan.md#current-audit-actions). This result
+covers the local source before the audit edits. Live services and other
+platforms were not requalified.
+
+## Historical evidence and scope
+
 See [CI and releases](../ci-and-releases.md) for the current matrix,
 per-target evidence, manual packaging and publication controls. The
 [prior native validation run](https://github.com/AnzoBenjamin/laccolith/actions/runs/52173174286)
@@ -8,6 +30,21 @@ macOS 15 ARM64 with ABI v5. That evidence predates the expanded matrix.
 The older ABI v3 results below remain tied to their original commit.
 Development builds report `0.1.0-dev`. A manually requested release embeds
 its selected version. There is no stable on-disk upgrade contract.
+
+## Orchestration follow-up status
+
+The 2026-12-28 [orchestration contract](../architecture/orchestration.md) and
+ADR-037 add target requirements, not new implementation evidence. Existing
+fixture results below do not qualify shared resource admission, fair
+concurrent tool scheduling, hierarchical budget reservations, child lifecycle
+and joins, or the complete native behavioral contract.
+
+Current tool dispatch is sequential. Linux fixtures exercise the bounded
+filesystem workers, a reusable TUI executor and the dedicated store writer.
+They cover delayed reads and synchronization, joined cancellation, owner-only
+settlement and recovery. Track the broader [follow-up gates](production-workplan.md#orchestration-follow-up-gates)
+independently. Keep subagents unavailable until the lifecycle, accounting,
+parent-death and report-provenance scenarios have executable evidence.
 
 ## Language review follow-up
 
@@ -18,10 +55,10 @@ The earlier hosted matrix cannot qualify the following working-tree changes.
 |---|---|
 | OCaml core and host | `core_properties`, `registry_regressions` and `capability_types.sh` cover checked transitions, typed nested tasks and edits, tool result types, read scope and transaction stages. `capability_regressions` checks range failures, alias revocation and stale or foreign observations. Line reads are host-only. |
 | Recovery | `runtime_regressions` checks contradictory admissions and settlements, missing evidence and full versus split projection. `mutation_regressions` checks restarts across real writes, compensation and failed directory sync. The host syscall injection uses the Linux test linker. A visible create with unproven ownership remains unresolved. |
-| Native ABI and SQLite | `native_abi.sh` checks a version mismatch, same-size field swaps, error renumbering and Zig file and move faults. `sqlite_regressions` refuses contended setup and a silently ignored WAL request, then checks reopening, memory and temporary databases and bind failures. |
+| Native ABI and SQLite | `native_abi.sh` checks ABI v6 layouts, pointer targets, function and callback signatures, error and launch values, clock failure, allocation faults, short reads and process-group probes. `sqlite_regressions` checks setup, contention, typed parameters, statement reuse, redaction and suppressed writes. |
 | Providers | `streaming_regressions` checks SSE splits, EOF and allocation growth. `bedrock_regressions` checks binary frame splits and incomplete prefixes. `provider_fixture.py` independently constructs events and checks signed request details. Supported Bedrock content is text and client tool calls. Catalog discovery and live AWS qualification remain open. |
 | Eio and TUI | `runtime_io_regressions` checks shutdown, backpressure, owner callbacks and late accounting. `session_fixture.py` verifies cancellation with silent connections, command and verification cleanup, terminal disconnects, redaction, resize and changed rows. Full layout still precedes row comparison. |
-| Index | `outline_regressions` checks nested declarations, signatures, source ranges, comments, local bindings and labelled fallback. The compiler producer is syntax-only. No graph or persistent index is implied. |
+| Index | `search_regressions` compares discovery with Git, exercises unsupported rules and measures native substring search. `outline_regressions` checks syntax-only declarations, signatures, ranges and labelled fallback. No graph or persistent index is implied. |
 | Validation | `validation_fixture.py` checks process deadlines, cleanup and evidence completeness. Shell orchestrates the pinned build and link probes. Python owns bounded process execution and report validation. |
 
 The SSE allocation fixture measures cumulative allocations with input chunks
@@ -32,14 +69,14 @@ line. Provider latency and peak resident memory require separate measurements.
 
 | Gate | Evidence and current implementation | Still unqualified |
 |---|---|---|
-| M1.0 · Native foundation | Both profiles built and ran on Ubuntu and macOS, linked curl and SQLite, and completed the full fixture list. Both platforms rejected an incompatible ABI. Linux rejected a missing curl symbol. Both macOS archives reported a 15.0 minimum. | Native Windows CLI support, user provisioning and the full OS-specific fault matrix remain open. |
-| M1.1 · Pure core | 8,010 property checks: evidence decisions, invalid transitions, replay/codec truncation, shell eligibility, patch equivalence and typed tool-registry decoding including transaction arrays. | Exhaustive correlation for every future attempt, claim and receipt; cryptographic authenticity of local journal data. Some host and persistence boundary fields remain strings. |
+| M1.0 · Native foundation | ABI v6 on Linux x86-64, C layout and Zig signature checks, fault-injected filesystem and process primitives, terminal backpressure, curl response metadata and typed SQLite. | Current macOS, Windows, WSL2 and other CPU targets, system CA and proxy variations, and all OS-specific faults remain open. |
+| M1.1 · Pure core | 8,422 core checks cover purpose and claim binding, conflicting identities, coverage, checked transitions, codec truncation, shell eligibility, patches and typed decoding. Generated recovery and run traces are counted separately. | Some host and persistence fields remain strings. The journal cannot establish its own authenticity. |
 | M1.2 · Host and store | Mutation and runtime fixtures cover no-clobber, ambiguous create, mode preservation, stale bases, lock contention, interrupted edits, rollback, process admissions/results, transaction kill boundaries and restart recovery. One-use approvals cover ordered basis and result manifests. Mode or content drift before admission prevents all writes. Recovery images stay private. | Full-disk, storage corruption and every native syscall failure combination; secure erasure of old DB pages/backups; exhaustive descendant and platform cleanup behavior. Mixed publication/transaction images remain pending for inspection. |
-| M1.3 · Agent and UI | Both CI platforms passed headless and PTY journal parity, reviewed resumed turns, narrow and wide terminal runs, the 128 KiB backpressure case and the large paste. The renderer has deterministic Unicode display-cell tests for CJK, combining marks, emoji clusters, wrapping and composer tails. Fixture cache hits appear in the HUD and usage journal; the explicit cache probe uses an identical bounded synthetic prefix and provider-reported cached-token usage. Replay sends no requests. | Live-provider cache hits, full daily-use parity, accessibility and wider terminal coverage. |
-| M2.1 · Verification | Verification records file contents and modes, selection, declared implementation paths, checker identity, environment, sandbox invocation and a captured native runtime closure for validated Dune profiles. Linux exercises read-only source, private scratch and denied writes. Bubblewrap and Seatbelt passed the observation probes and denied external reads. macOS refused the immutable Dune profile. | Full package provenance beyond the captured native closure, immutable validation on macOS, complete case coverage and authenticated provenance. Arbitrary commands remain observations. |
+| M1.3 · Agent and UI | Linux fixtures exercise headless and PTY journal parity, reviewed resumed turns, narrow and wide terminal runs, the 128 KiB backpressure case and the large paste. The renderer has deterministic Unicode display-cell tests for CJK, combining marks, emoji clusters, wrapping and composer tails. Fixture cache hits appear in the HUD and usage journal; the explicit cache probe uses an identical bounded synthetic prefix and provider-reported cached-token usage. Replay sends no requests. | Wider live cache qualification, full daily-use parity, accessibility and wider terminal coverage. |
+| M2.1 · Verification | Separate pre-launch admissions, checked runtime image, exact Dune target, declared paths, observed action coverage, cancellation, final source checks and offline pair replay on Linux. | Dynamic selection and package provenance outside the captured set, assertion counts and an immutable macOS adapter remain open. Arbitrary commands remain observations. |
 | M2.2 · BYOK and transactions | Eight route-specific loopback paths cover OpenAI Responses, Chat Completions, Anthropic Messages, Gemini, Vertex Gemini, native LM Studio, Bedrock ConverseStream with SigV4/EventStream and supervised CLI JSONL bridges. Existing tests cover request/response, model limits, usage, redaction, malformed/disconnected streams, conservative no-retry behavior, private bridge input and transaction recovery. Live Command Code qualification observed successful Anthropic Messages and Chat Completions requests plus a repeated cache hit for `gpt-6-luna`. | Full live qualification for every route/model, complete Azure/OpenRouter/compatibility semantics, real credential rotation/keychain/OAuth, clean-machine setup and complete retry/rate/cancellation matrix remain open. |
 
-## Verified simplifications and authority boundaries
+## Exercised behavior and limits
 
 - **One approval path.** [Read dispatch](../../host/tool_dispatch.ml) cannot
   invoke mutations or processes. A proposal captures validated arguments,
@@ -50,9 +87,9 @@ line. Provider latency and peak resident memory require separate measurements.
   [ADR-018](../architecture/decisions.md#adr-018--reuse-a-scoped-decision-never-a-proposal).
 - **One source of route selection.** [Registry](../../host/config_trust.ml)
   accepts typed route records and a restricted `registry_version = 1`
-  grammar. Unknown, incomplete, duplicate or malformed values are rejected
-  without silent rewrite. `init` and `provider add` require explicit route
-  details; ambient credentials do not choose a destination. Trust cannot
+  grammar. Duplicate names, unknown dialects and transport mismatches are
+  rejected. Ambient credentials do not choose a
+  destination. Trust cannot
   override the user-owned provider endpoint.
 - **Disclosure before redaction.** Explicit `@file` attachments require current
   workspace trust. Prior context is bound to workspace/trust and resolved
@@ -60,7 +97,9 @@ line. Provider latency and peak resident memory require separate measurements.
   in depth; redaction never grants disclosure. These checks have local planted
   secret fixtures, not live-provider qualification.
 - **No inferred recovery authority.** Direct mutation recovery uses typed
-  operation/workspace/session scope and the original mode. Exact preimages are
+  operation/workspace/session scope. Edits, moves and deletes record the
+  original mode. Creates retain the installed mode. Missing mode proof or
+  permission drift blocks undo, including after restart. Exact preimages are
   private and digest-checked. Process admissions retain argv fingerprint,
   origin, limits and cleanup observations; a missing terminal record stays
   pending. Explicit unknown acknowledgement cancels the old continuation,
@@ -77,23 +116,21 @@ line. Provider latency and peak resident memory require separate measurements.
   `Session_view` checkpoints are compared with the authoritative journal/replay.
   The 14,000-row fixture reports full projection, bounded drawer, delta and
   refresh timings; local measurements are not a performance guarantee.
-- **Verification is conservative.** Evidence bundles keep redacted CAS output
+- **Verification and replay.** Evidence bundles keep redacted CAS output
   and replayable scope/outcome metadata. Replay validates consistency of local
   records; it is not a signature and cannot prove a remote provider completed
   work. Linux built-in Dune checks use enforced read-only source and separate
-  scratch output when the sandbox passes its positive/negative probes. Validated
-  profiles also record `runtime_identity`, a checked native closure for the
-  Dune/OCaml tools, shared libraries and selected OCaml artifacts. The local
-  validated profile captured 190 runtime files. If a closure cannot be
-  inspected, the evidence records an explicit unavailable reason; it never
-  upgrades the claim. An unavailable backend is reported as unavailable, not
-  validation.
+  scratch output when the sandbox passes its positive and negative probes.
+  The checker runs in the materialized runtime. A missing runtime blocks
+  validation, as does an empty or unsupported test selection. Replay rechecks
+  invocation, image dependencies, purpose, action coverage, artifacts and
+  settlement. Both sides of a comparison retain their own outcome.
 
 ## Remaining debt and acceptance conditions
 
-No known P0 contract violation remains in the exercised Linux paths. That is
-not a claim of routine-use safety on unqualified platforms or release
-readiness. The following gaps remain before broader claims or Phase 7 scope.
+Keep the [P0 regressions](phase-6-remediation.md#blockers) in both profiles
+and track the [orchestration prerequisites](production-workplan.md#orchestration-follow-up-gates).
+The following qualification gaps also remain before broader claims or Phase 7 scope.
 
 ### P1 · Before broader platform or evidence claims
 
@@ -206,17 +243,24 @@ unqualified. See the [route matrix](provider-and-setup-plan.md#route-qualificati
 
 ## Reproduce
 
-Use the pinned development environment described in the repository setup. No
-provider keys or external inference services are required.
+Use OCaml 5.5.2, Dune 3.25.0, Zig 0.17.1, Eio and Eio Main 1.7, Angstrom
+0.16.1, Csexp 1.6.0, Yojson 3.0.0 and QCheck Core 0.91 for tests. Install
+the native SQLite and libcurl headers and libraries. The isolated Linux
+profile requires Bubblewrap with functioning namespaces. The host tests use
+Git, Python 3, a C compiler, loopback sockets and a PTY. No provider keys or
+external inference services are required. The first three lines below select
+the local development switch. Adapt them if yours lives elsewhere.
 
 ```sh
 export PATH="$HOME/.cache/laccolith-tools/usr/bin:$PATH"
 export OPAMROOT="$HOME/.cache/laccolith-tools/opam"
 eval "$(opam env --switch=laccolith)"
 
-scripts/validate.sh
-# Run both profiles explicitly when needed
-scripts/validate.sh "$(mktemp -d)" both
+dune build @all
+dune runtest --force --no-buffer
+out="$(mktemp -d)"
+scripts/validate.sh "$out" both
+python3 -B scripts/qualify_verification.py "$out/dev/default/bin/laccolith.exe" "$out/isolated"
 git diff --check
 ```
 

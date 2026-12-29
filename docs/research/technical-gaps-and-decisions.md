@@ -79,6 +79,15 @@ The feature-by-feature suitability assessment is in
 - Domains and Eio executor pools are for independent CPU work such as parsing,
   hashing, and verification. Shared mutable state must be isolated behind
   message passing, atomics, or a single owner.
+- The [orchestration contract](../architecture/orchestration.md) and ADR-037
+  require one bounded CPU executor and a shared host resource governor, while
+  SQLite retains its dedicated owner. Parent/child task reducers, join/failure
+  policy and durable budget suballocations are additional targets, not features
+  established by using Eio switches.
+- Potentially blocking native filesystem work needs bounded worker placement,
+  with lock lifetime and owner-only settlement preserved. The per-operation
+  FFI contract covers ownership, allocators, GC roots/runtime locks, callbacks,
+  cancellation and effects after errors. ABI layout checks alone are insufficient.
 - `Atomic`, `Mutex`, `Condition`, and domain-local storage are implementation
   tools, not authority. Their use belongs in host and store modules.
 

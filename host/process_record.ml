@@ -10,7 +10,7 @@ type admission = {
   id : string; workspace : string; session : string; origin : origin;
   pty : bool; argv_digest : string; timeout_ms : int; max_output_bytes : int;
 }
-type observed = {exit_code : int; timed_out : bool; truncated : bool; cleanup_observed : bool}
+type observed = {launch : Laccolith_sys.Proc.launch option; exit_code : int; timed_out : bool; truncated : bool; cleanup_observed : bool}
 type state = Admitted | Observed of observed | Cancelled of observed
            | Unavailable of string | Acknowledged
 let origin_name = function Model -> "model" | Local -> "local"
@@ -29,7 +29,8 @@ let encode a state =
         (match state with Cancelled _ -> "process_cancelled.v1" | _ -> "process_result.v1"),
         ["exit_code",`Int r.exit_code;
         "timed_out",`Bool r.timed_out; "truncated",`Bool r.truncated;
-        "cleanup_observed",`Bool r.cleanup_observed]
+        "cleanup_observed",`Bool r.cleanup_observed] @
+        (match r.launch with None -> [] | Some launch -> ["launch",`String (Laccolith_sys.Proc.launch_name launch)])
     | Unavailable msg -> "process_unavailable.v1", ["error",`String msg; "cleanup_observed",`Bool false]
     | Acknowledged -> "process_acknowledged.v1", ["outcome",`String "unknown"] in
   kind, Json.to_string (`Assoc (["operation_id",`String a.id; "workspace",`String a.workspace;
@@ -62,7 +63,12 @@ let project ?(closed=By_id.empty) rows =
            pty=flag "pty"; argv_digest; timeout_ms=int "timeout_ms";
            max_output_bytes=int "max_output_bytes"}, Admitted
       | ("process_result.v1" | "process_cancelled.v1"), Some (a, Admitted) ->
-          let r = {exit_code=int "exit_code"; timed_out=flag "timed_out";
+          let launch : Laccolith_sys.Proc.launch option = match member "launch" json with
+            | `Null -> None (* historical receipts lacked independent launch status *)
+            | `String name -> (match Laccolith_sys.Proc.launch_of_name name with
+                | Some _ as value -> value | None -> raise Exit)
+            | _ -> raise Exit in
+          let r = {launch; exit_code=int "exit_code"; timed_out=flag "timed_out";
                    truncated=flag "truncated"; cleanup_observed=flag "cleanup_observed"} in
           if e.kind="process_result.v1" then a, Observed r
           else if r.timed_out || r.exit_code <> -1 then raise Exit

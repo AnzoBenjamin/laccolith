@@ -36,6 +36,10 @@ let lines fields = String.concat "\n" fields ^ "\n"
 let second_block = section ^ lines fields
 
 let round_trips path =
+  let valid dialect base_url = Result.is_ok (validate_route {second with dialect;base_url}) in
+  check "bridge executes an absolute local path" (valid "supervised_cli" "cli:///usr/bin/model");
+  check "bridge cannot be HTTP" (not (valid "supervised_cli" "https://example.com"));
+  check "HTTP cannot be bridge" (not (valid "openai_chat_completions" "cli:///usr/bin/model"));
   let expect routes bytes =
     check "canonical registry bytes" (read path = bytes);
     check "exact typed readback and order" (load_routes ~path () = Ok routes)

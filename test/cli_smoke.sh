@@ -77,7 +77,7 @@ grep -q '"status":"unavailable"' out
 receipt=$(run verify --json true | sed -n 's/.*"receipt_id":"\([^"]*\)".*/\1/p')
 test -n "$receipt"
 run replay "$receipt" --json >out
-grep -q verification_receipt.v1 out
+grep -q verification_receipt.v2 out
 grep -q verification_execution.v1 out
 expect_status 4 verify --json sh -c 'echo staged > stage-only'
 test ! -e stage-only

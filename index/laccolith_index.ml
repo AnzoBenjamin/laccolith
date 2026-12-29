@@ -42,78 +42,48 @@ let protected_path path =
     List.mem key [".git"; ".laccolith"; ".ssh"; ".aws"; ".env"; ".gnupg"]
     || String.starts_with ~prefix:".env." key)
 
-let load_gitignore ws prefix =
-  let rel_path = if prefix = "" then ".gitignore" else prefix ^ "/.gitignore" in
-  match Laccolith_sys.read_file_nofollow ws ~rel_path ~max_bytes:65536 with
-  | Error _ -> []
-  | Ok bytes ->
-      String.split_on_char '\n' bytes |> List.filter_map (fun line ->
-        let line = String.trim line in
-        if line = "" || line.[0] = '#' || line.[0] = '!' then None
-        else
-          let line = if String.ends_with ~suffix:"/" line then
-            String.sub line 0 (String.length line - 1) else line in
-          if String.contains line '/' && prefix <> "" then Some (prefix ^ "/" ^ line)
-          else Some line)
-
-let ends_with ~suffix s =
-  let sl = String.length s in
-  let sufl = String.length suffix in
-  sl >= sufl && String.sub s (sl - sufl) sufl = suffix
-
-let contains_sub ~needle hay =
-  let nl = String.length needle in
-  let hl = String.length hay in
-  if nl = 0 then true
-  else
-    let rec loop i =
-      if i + nl > hl then false
-      else if String.sub hay i nl = needle then true
-      else loop (i + 1)
-    in
-    loop 0
-
-let is_ignored ~gi_rules name rel =
-  List.mem name default_ignored_dirs
-  || List.exists
-       (fun rule ->
-         if String.length rule > 1 && rule.[0] = '*' then
-           ends_with ~suffix:(String.sub rule 1 (String.length rule - 1)) name
-         else String.equal rule name || String.equal rule rel)
-       gi_rules
-
-let glob_matches ~pattern rel =
-  let pat = String.lowercase_ascii (String.trim pattern) in
-  if pat = "" || pat = "*" || pat = "**/*" then true
-  else if String.length pat > 1 && pat.[0] = '*' then
-    ends_with ~suffix:(String.sub pat 1 (String.length pat - 1))
-      (String.lowercase_ascii rel)
-  else contains_sub ~needle:pat (String.lowercase_ascii rel)
+let ends_with = String.ends_with
+let validate_glob pattern = Result.map ignore (Path_pattern.glob pattern)
 
 let discover ws ?(pattern = "") ?(strict = false) ~max_files () =
+  match Path_pattern.glob pattern with
+  | Error _ -> [],true
+  | Ok glob ->
   let results = ref [] and count = ref 0 and visited = ref 0 and partial = ref false in
+  let rules prefix depth inherited =
+    if strict then Some [] else
+    let rel_path = if prefix="" then ".gitignore" else prefix ^ "/.gitignore" in
+    match Laccolith_sys.read_file_nofollow ws ~rel_path ~max_bytes:65536 with
+    | Error Not_found -> Some inherited
+    | Error _ -> None
+    | Ok bytes -> (try Some (Path_pattern.extend ~depth inherited bytes)
+                   with Path_pattern.Unsupported -> None) in
   let rec walk inherited prefix depth =
     if depth > 64 || !visited > 50000 then partial := true else
-    let rules = if strict then [] else load_gitignore ws prefix @ inherited in
-    match Laccolith_sys.list_nofollow ws ~rel_path:prefix with
-    | Error _ -> partial := true
-    | Ok entries ->
-        List.iter (fun (name,kind) ->
-          incr visited;
-          let rel = if prefix = "" then name else prefix ^ "/" ^ name in
-          if !count >= max_files || !visited > 50000 then partial := true
-          else if not (is_ignored ~gi_rules:rules name rel) then
-            if protected_path rel then (if strict then partial := true)
-            else match kind with
-              | Laccolith_sys.Directory -> walk rules rel (depth + 1)
+    match rules prefix depth inherited with
+    | None -> partial := true (* Refuse the subtree when its exclusions are unknown. *)
+    | Some rules ->
+      match Laccolith_sys.list_nofollow ws ~rel_path:prefix with
+      | Error _ -> partial := true
+      | Ok entries ->
+          List.iter (fun (name,kind) ->
+            incr visited;
+            let rel = if prefix = "" then name else prefix ^ "/" ^ name in
+            let parts = lazy (String.split_on_char '/' rel |> Array.of_list) in
+            let directory = kind=Laccolith_sys.Directory in
+            if !visited > 50000 then partial := true
+            else if List.mem name default_ignored_dirs then ()
+            else if protected_path rel then (if strict then partial := true)
+            else if not (Path_pattern.ignored ~name ~parts ~directory rules) then
+              match kind with
+              | Directory -> walk rules rel (depth+1)
               | Regular | Executable ->
-                  if glob_matches ~pattern rel then (
-                    results := (rel, kind = Executable) :: !results;
-                    incr count)
-              | Other -> if strict then partial := true) entries
-  in
+                  if Path_pattern.matches ~depth:0 ~name ~parts glob then
+                    if !count >= max_files then partial := true
+                    else (results := (rel,kind=Executable)::!results; incr count)
+              | Other -> if strict then partial := true) entries in
   walk [] "" 0;
-  (List.rev !results, !partial)
+  List.rev !results, !partial
 
 let with_root root fallback f =
   match Laccolith_sys.open_workspace root with
@@ -130,7 +100,7 @@ let grep_handle ws ~query ~max_matches =
   let files, partial = discover ws ~max_files:2000 () in
   let matches = ref [] and count = ref 0 and scanned = ref 0 and truncated = ref partial in
   let generation = Buffer.create 1024 and remaining = ref (64 * 1024 * 1024) in
-  let needle = String.lowercase_ascii query in
+  let contains = Laccolith_core.Substring.includes ~needle:(String.lowercase_ascii query) in
   List.iter (fun (rel_path,_) ->
     if !count >= max_matches || !remaining <= 0 then truncated := true
     else match Laccolith_sys.read_file_nofollow ws ~rel_path ~max_bytes:(512 * 1024) with
@@ -139,11 +109,13 @@ let grep_handle ws ~query ~max_matches =
         remaining := !remaining - String.length bytes;
         incr scanned;
         Printf.bprintf generation "%S:%s" rel_path (Content_digest.to_hex (Content_digest.of_string bytes));
-        if not (String.contains bytes '\000') then
-          String.split_on_char '\n' bytes |> List.iteri (fun i line ->
+        if Laccolith_core.Disclosure.binary bytes then truncated := true else
+          String.split_on_char '\n' (Laccolith_core.Disclosure.redact_lines bytes) |> List.iteri (fun i line ->
             if !count >= max_matches then truncated := true
-            else if contains_sub ~needle (String.lowercase_ascii line) then (
-              let line_text = if String.length line > 180 then String.sub line 0 180 ^ "..." else line in
+            else if contains (String.lowercase_ascii line) then (
+              let preview,omitted = Laccolith_core.Disclosure.clip ~limit:180 line in
+              let line_text = if omitted=0 then preview else
+                Printf.sprintf "%s… [%d bytes omitted]" preview omitted in
               matches := {rel_path; line_no=i+1; line_text} :: !matches;
               incr count))) files;
   { matches=List.rev !matches; truncated= !truncated; files_scanned= !scanned;

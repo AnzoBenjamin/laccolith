@@ -49,6 +49,7 @@ type edit_result = {
 }
 
 type cmd_result = {
+  launch : Laccolith_sys.Proc.launch;
   duration_ms : int;
   exit_code : int;
   timed_out : bool;
@@ -57,6 +58,9 @@ type cmd_result = {
   stdout : string;
   stderr : string;
   truncated : bool;
+  stdout_omitted : int;
+  stderr_omitted : int;
+  capture_error : bool;
   inline_stdout : string;
   inline_stderr : string;
   spilled_cas : Content_digest.t option;

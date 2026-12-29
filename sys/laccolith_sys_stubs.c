@@ -25,6 +25,12 @@
 #include "laccolith_sys.h"
 
 /* --- ABI & Capabilities --- */
+_Static_assert(sizeof(int32_t) == 4 && sizeof(size_t) == 8, "unsupported native word size");
+_Static_assert(offsetof(laccolith_sys_proc_result_t, stderr_len) == 40, "unexpected process layout");
+_Static_assert(sizeof(laccolith_sys_proc_metadata_t) == 24 &&
+               offsetof(laccolith_sys_proc_metadata_t, stdout_omitted) == 8 &&
+               offsetof(laccolith_sys_proc_metadata_t, stderr_omitted) == 16, "unexpected capture layout");
+_Static_assert(LACCOLITH_LAUNCH_MISSING == 4 && LACCOLITH_LAUNCH_EXECUTED == 1, "launch encoding changed");
 
 CAMLprim value caml_laccolith_sys_abi_version(value v_unit) {
     CAMLparam1(v_unit);
@@ -68,114 +74,162 @@ CAMLprim value caml_laccolith_sys_term_size(value unit) {
     CAMLreturn(pair);
 }
 
+/* Filesystem calls may block even on a local descriptor. Copy every input
+   before giving up the OCaml runtime. Never pass a pointer into the OCaml
+   heap to a syscall or retain a borrowed OCaml string after releasing it. */
+typedef int32_t (*path_op)(int32_t, const char *);
+static value run_path_op(path_op op, value dirfd, value rel) {
+    CAMLparam2(dirfd, rel);
+    int32_t fd = Int_val(dirfd);
+    char *path = strdup(String_val(rel));
+    if (!path) CAMLreturn(Val_int(LACCOLITH_ERR_NO_MEM));
+    caml_release_runtime_system();
+    int32_t rc = op(fd, path);
+    free(path);
+    caml_acquire_runtime_system();
+    CAMLreturn(Val_int(rc));
+}
+
 CAMLprim value caml_laccolith_sys_sync_parent(value dirfd, value path) {
-    return Val_int(laccolith_sys_sync_parent_v5(Int_val(dirfd), String_val(path)));
+    return run_path_op(laccolith_sys_sync_parent_v5, dirfd, path);
+}
+
+CAMLprim value caml_laccolith_sys_unlink_nofollow(value dirfd, value path) {
+    return run_path_op(laccolith_sys_unlink_nofollow, dirfd, path);
 }
 
 CAMLprim value caml_laccolith_sys_open_workspace(value v_root) {
     CAMLparam1(v_root);
-    CAMLlocal1(v_pair);
-    int32_t dirfd = -1;
-    int32_t rc = laccolith_sys_open_workspace(String_val(v_root), &dirfd);
-    v_pair = caml_alloc_tuple(2);
-    Store_field(v_pair, 0, Val_int((int)rc));
-    Store_field(v_pair, 1, Val_int((int)dirfd));
-    CAMLreturn(v_pair);
+    CAMLlocal1(pair);
+    int32_t dirfd = -1, rc = LACCOLITH_ERR_NO_MEM;
+    char *root = strdup(String_val(v_root));
+    if (root) {
+        caml_release_runtime_system();
+        rc = laccolith_sys_open_workspace(root, &dirfd);
+        free(root);
+        caml_acquire_runtime_system();
+    }
+    pair = caml_alloc_tuple(2);
+    Store_field(pair, 0, Val_int(rc));
+    Store_field(pair, 1, Val_int(dirfd));
+    CAMLreturn(pair);
 }
 
 CAMLprim value caml_laccolith_sys_close_workspace(value v_dirfd) {
     CAMLparam1(v_dirfd);
-    int32_t rc = laccolith_sys_close_workspace((int32_t)Int_val(v_dirfd));
-    CAMLreturn(Val_int((int)rc));
+    int32_t fd = Int_val(v_dirfd);
+    caml_release_runtime_system();
+    int32_t rc = laccolith_sys_close_workspace(fd);
+    caml_acquire_runtime_system();
+    CAMLreturn(Val_int(rc));
 }
 
 CAMLprim value caml_laccolith_sys_read_file_nofollow(value v_dirfd, value v_rel_path, value v_max_bytes) {
     CAMLparam3(v_dirfd, v_rel_path, v_max_bytes);
-    CAMLlocal2(v_pair, v_data);
+    CAMLlocal2(pair, data);
     uint8_t *buf = NULL;
-    size_t len = 0;
-
+    size_t len = 0, limit = Long_val(v_max_bytes);
     uint32_t mode = 0;
-    int32_t rc = laccolith_sys_read_file_mode_nofollow_v2(
-        (int32_t)Int_val(v_dirfd),
-        String_val(v_rel_path),
-        (size_t)Long_val(v_max_bytes),
-        &buf,
-        &len,
-        &mode
-    );
-
-    if (rc == LACCOLITH_OK) {
-        v_data = caml_alloc_string(len);
-        if (len > 0 && buf != NULL) {
-            memcpy(Bytes_val(v_data), buf, len);
-        }
-        laccolith_sys_free(buf);
-    } else {
-        v_data = caml_alloc_string(0);
+    int32_t fd = Int_val(v_dirfd), rc = LACCOLITH_ERR_NO_MEM;
+    char *path = strdup(String_val(v_rel_path));
+    if (path) {
+        caml_release_runtime_system();
+        rc = laccolith_sys_read_file_mode_nofollow_v2(fd, path, limit, &buf, &len, &mode);
+        free(path);
+        caml_acquire_runtime_system();
     }
-
-    v_pair = caml_alloc_tuple(3);
-    Store_field(v_pair, 0, Val_int((int)rc));
-    Store_field(v_pair, 1, v_data);
-    Store_field(v_pair, 2, Val_int(mode));
-    CAMLreturn(v_pair);
+    if (rc == LACCOLITH_OK && (len > limit || (len && !buf))) rc = LACCOLITH_ERR_IO;
+    data = caml_alloc_string(rc == LACCOLITH_OK ? len : 0);
+    if (rc == LACCOLITH_OK && len) memcpy(Bytes_val(data), buf, len);
+    laccolith_sys_free(buf);
+    pair = caml_alloc_tuple(3);
+    Store_field(pair, 0, Val_int(rc));
+    Store_field(pair, 1, data);
+    Store_field(pair, 2, Val_int(mode));
+    CAMLreturn(pair);
 }
 
-CAMLprim value caml_laccolith_sys_write_atomic_nofollow(value v_dirfd, value v_rel_path, value v_data) {
-    CAMLparam3(v_dirfd, v_rel_path, v_data);
-    size_t len = caml_string_length(v_data);
-    int32_t rc = laccolith_sys_write_atomic_nofollow(
-        (int32_t)Int_val(v_dirfd),
-        String_val(v_rel_path),
-        (const uint8_t *)String_val(v_data),
-        len
-    );
-    CAMLreturn(Val_int((int)rc));
+enum write_op { REPLACE_FILE, CREATE_FILE_OBSERVED, RESTORE_FILE };
+static int32_t run_write(enum write_op op, int32_t fd, value rel, value bytes, uint32_t *mode) {
+    size_t len = caml_string_length(bytes);
+    char *path = strdup(String_val(rel));
+    uint8_t *data = malloc(len ? len : 1);
+    if (!path || !data) { free(path); free(data); return LACCOLITH_ERR_NO_MEM; }
+    memcpy(data, String_val(bytes), len);
+    int32_t rc = LACCOLITH_ERR_INVALID_PATH;
+    caml_release_runtime_system();
+    switch (op) {
+    case REPLACE_FILE:
+        rc = laccolith_sys_write_atomic_nofollow(fd, path, data, len);
+        break;
+    case CREATE_FILE_OBSERVED:
+        rc = laccolith_sys_create_observed_v6(fd, path, data, len, mode);
+        break;
+    case RESTORE_FILE:
+        rc = laccolith_sys_create_atomic_mode_nofollow_v2(fd, path, data, len, *mode);
+        break;
+    }
+    free(path);
+    free(data);
+    caml_acquire_runtime_system();
+    return rc;
 }
 
-CAMLprim value caml_laccolith_sys_create_atomic_nofollow(value v_dirfd, value v_rel_path, value v_data) {
-    CAMLparam3(v_dirfd, v_rel_path, v_data);
-    size_t len = caml_string_length(v_data);
-    int32_t rc = laccolith_sys_create_atomic_nofollow(
-        (int32_t)Int_val(v_dirfd),
-        String_val(v_rel_path),
-        (const uint8_t *)String_val(v_data),
-        len
-    );
-    CAMLreturn(Val_int((int)rc));
+CAMLprim value caml_laccolith_sys_write_atomic_nofollow(value dirfd, value path, value data) {
+    CAMLparam3(dirfd, path, data);
+    int32_t rc = run_write(REPLACE_FILE, Int_val(dirfd), path, data, NULL);
+    CAMLreturn(Val_int(rc));
+}
+
+CAMLprim value caml_laccolith_sys_create_atomic_nofollow(value dirfd, value path, value data) {
+    CAMLparam3(dirfd, path, data);
+    CAMLlocal1(result);
+    uint32_t mode = 0;
+    int32_t rc = run_write(CREATE_FILE_OBSERVED, Int_val(dirfd), path, data, &mode);
+    result = caml_alloc_tuple(2);
+    Store_field(result, 0, Val_int(rc));
+    Store_field(result, 1, Val_int(mode));
+    CAMLreturn(result);
 }
 
 CAMLprim value caml_laccolith_sys_create_atomic_mode(value dirfd, value path, value data, value mode) {
     CAMLparam4(dirfd, path, data, mode);
-    int32_t rc = laccolith_sys_create_atomic_mode_nofollow_v2(
-        Int_val(dirfd), String_val(path), (const uint8_t *)String_val(data),
-        caml_string_length(data), Int_val(mode));
+    uint32_t bits = Int_val(mode);
+    int32_t rc = run_write(RESTORE_FILE, Int_val(dirfd), path, data, &bits);
     CAMLreturn(Val_int(rc));
 }
 
 CAMLprim value caml_laccolith_sys_move_nofollow(value dirfd, value src, value dst) {
-    return Val_int(laccolith_sys_move_nofollow_v2(Int_val(dirfd), String_val(src), String_val(dst)));
-}
-
-CAMLprim value caml_laccolith_sys_unlink_nofollow(value dirfd, value path) {
-    return Val_int(laccolith_sys_unlink_nofollow(Int_val(dirfd), String_val(path)));
-}
-
-/* Use a new open file description for each attempt. A dup would share the
-   lock with another caller using the same workspace handle. */
-CAMLprim value caml_laccolith_sys_try_lock(value dirfd) {
-#ifdef _WIN32
-    return Val_int(laccolith_win_try_lock(Int_val(dirfd)));
-#else
-    int fd = openat(Int_val(dirfd), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return Val_int(-1);
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        close(fd);
-        return Val_int(-1);
+    CAMLparam3(dirfd, src, dst);
+    int32_t fd = Int_val(dirfd), rc = LACCOLITH_ERR_NO_MEM;
+    char *from = strdup(String_val(src)), *to = strdup(String_val(dst));
+    if (from && to) {
+        caml_release_runtime_system();
+        rc = laccolith_sys_move_nofollow_v2(fd, from, to);
+        caml_acquire_runtime_system();
     }
-    return Val_int(fd);
+    free(from);
+    free(to);
+    CAMLreturn(Val_int(rc));
+}
+
+/* Each attempt needs a new open file description, independent of the
+   workspace handle even with multiple callers in the same process. */
+CAMLprim value caml_laccolith_sys_try_lock(value dirfd) {
+    CAMLparam1(dirfd);
+    int32_t root = Int_val(dirfd);
+    caml_release_runtime_system();
+#ifdef _WIN32
+    int fd = laccolith_win_try_lock(root);
+#else
+    int fd = openat(root, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        fd = -1;
+    }
 #endif
+    caml_acquire_runtime_system();
+    CAMLreturn(Val_int(fd));
 }
 
 /* These pointers refer to CAMLparam/CAMLlocal roots on the calling thread.
@@ -242,7 +296,13 @@ CAMLprim value caml_laccolith_sys_run_process(
     laccolith_sys_proc_result_t res;
     memset(&res, 0, sizeof(res));
 
-    int retained_lock_fd = Int_val(Field(v_options, 2));
+    int retained_fd = Int_val(Field(v_options, 2));
+#ifdef __linux__
+    /* A private launch writer and an installer lock are mutually exclusive.
+       Both are borrowed for the duration of the joined native call. */
+    value writer = Field(v_options, 4);
+    if (Is_block(writer)) retained_fd = Int_val(Field(writer, 0));
+#endif
     value callback = Field(v_options, 3);
     laccolith_sys_cancel_fn check = NULL;
     if (Is_block(callback)) {
@@ -251,13 +311,20 @@ CAMLprim value caml_laccolith_sys_run_process(
     }
     cancel_ctx_t ctx = { &v_poll, &v_exception, 0 };
     caml_release_runtime_system();
-    int32_t rc = laccolith_sys_run_process_v4(c_cwd, (const char *const *)c_argv, timeout_ms, max_bytes,
-        (const char *const *)envp, pty, retained_lock_fd, check, &ctx, &res);
+    laccolith_sys_proc_metadata_t metadata = {0};
+    int32_t rc = laccolith_sys_run_process_v6(c_cwd, (const char *const *)c_argv, timeout_ms, max_bytes,
+        (const char *const *)envp, pty, retained_fd, check, &ctx, &res, &metadata);
     caml_acquire_runtime_system();
 
     free_strings(envp);
     free(c_cwd);
     free_strings(c_argv);
+
+    if (v_exception != Val_unit) {
+        laccolith_sys_free(res.stdout_buf);
+        laccolith_sys_free(res.stderr_buf);
+        caml_raise(v_exception);
+    }
 
     v_stdout = caml_alloc_string(res.stdout_len);
     if (res.stdout_len > 0 && res.stdout_buf != NULL) {
@@ -271,8 +338,7 @@ CAMLprim value caml_laccolith_sys_run_process(
     }
     laccolith_sys_free(res.stderr_buf);
 
-    if (v_exception != Val_unit) caml_raise(v_exception);
-    v_res = caml_alloc_tuple(8);
+    v_res = caml_alloc_tuple(12);
     Store_field(v_res, 0, Val_int((int)rc));
     Store_field(v_res, 1, Val_int((int)res.exit_code));
     Store_field(v_res, 2, Val_bool(res.timed_out != 0));
@@ -281,6 +347,10 @@ CAMLprim value caml_laccolith_sys_run_process(
     Store_field(v_res, 5, v_stdout);
     Store_field(v_res, 6, v_stderr);
     Store_field(v_res, 7, Val_bool(ctx.cancelled != 0));
+    Store_field(v_res, 8, Val_int(metadata.launch));
+    Store_field(v_res, 9, Val_long(metadata.stdout_omitted));
+    Store_field(v_res, 10, Val_long(metadata.stderr_omitted));
+    Store_field(v_res, 11, Val_bool(metadata.capture_error));
     CAMLreturn(v_res);
 }
 
@@ -349,72 +419,124 @@ CAMLprim value caml_laccolith_sqlite_close(value v_db) {
     CAMLreturn(Val_unit);
 }
 
-/* Prepare on the SQLite owner. SQLITE_TRANSIENT copies even embedded NUL
-   bytes before we yield the OCaml runtime. No OCaml pointers escape. */
-static sqlite3_stmt *sqlite_prepare(value v_db, value v_sql, value v_params) {
+/* Sqlite.value: Null is constant 0. Nonconstant constructor order is part of
+   this private binding. Never hold an OCaml pointer across a step or reset.
+   The writer domain owns both the connection and this scoped statement. */
+enum sql_tag { SQL_TEXT, SQL_BLOB, SQL_INTEGER, SQL_REAL };
+
+static sqlite3_stmt *sqlite_prepare(value v_db, value v_sql) {
     sqlite3 *db = Sqlite_val(v_db);
     if (db == NULL) caml_failwith("sqlite3 handle closed");
     sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(db, String_val(v_sql), -1, &stmt, NULL);
+    const char *tail;
+    int rc = sqlite3_prepare_v2(db, String_val(v_sql), -1, &stmt, &tail);
     if (rc != SQLITE_OK) caml_failwith(sqlite3_errmsg(db));
-    if (stmt == NULL) caml_failwith("empty SQLite statement");
-    mlsize_t count = Wosize_val(v_params);
+    if (!stmt) caml_failwith("empty SQLite statement");
+    if (tail[strspn(tail, " \t\r\n")]) {
+        sqlite3_finalize(stmt);
+        caml_failwith("expected one SQLite statement");
+    }
+    return stmt;
+}
+
+static void sqlite_failure(sqlite3_stmt *stmt, const char *operation) {
+    char message[256];
+    snprintf(message, sizeof(message), "SQLite %s: %s", operation,
+             sqlite3_errmsg(sqlite3_db_handle(stmt)));
+    sqlite3_finalize(stmt);
+    caml_failwith(message);
+}
+
+static void sqlite_bind(sqlite3_stmt *stmt, value params) {
+    mlsize_t count = Wosize_val(params);
     if (count != (mlsize_t)sqlite3_bind_parameter_count(stmt)) {
         sqlite3_finalize(stmt);
         caml_failwith("SQLite parameter count mismatch");
     }
     for (mlsize_t i = 0; i < count; i++) {
-        value v = Field(v_params, i);
-        rc = sqlite3_bind_text64(stmt, (int)i + 1, String_val(v),
-                                 caml_string_length(v), SQLITE_TRANSIENT, SQLITE_UTF8);
-        if (rc != SQLITE_OK) {
-            char message[256];
-            snprintf(message, sizeof(message), "SQLite bind: %s", sqlite3_errmsg(db));
-            sqlite3_finalize(stmt);
-            caml_failwith(message);
+        int n = (int)i + 1;
+        value v = Field(params, i);
+        int rc;
+        if (Is_long(v)) rc = sqlite3_bind_null(stmt, n);
+        else {
+            value payload = Field(v, 0);
+            switch (Tag_val(v)) {
+            case SQL_TEXT:
+                rc = sqlite3_bind_text64(stmt, n, String_val(payload), caml_string_length(payload),
+                                         SQLITE_TRANSIENT, SQLITE_UTF8);
+                break;
+            case SQL_BLOB:
+                rc = sqlite3_bind_blob64(stmt, n, String_val(payload), caml_string_length(payload),
+                                         SQLITE_TRANSIENT);
+                break;
+            case SQL_INTEGER: rc = sqlite3_bind_int64(stmt, n, Int64_val(payload)); break;
+            case SQL_REAL: rc = sqlite3_bind_double(stmt, n, Double_val(payload)); break;
+            default: sqlite3_finalize(stmt); caml_invalid_argument("invalid SQLite parameter");
+            }
         }
+        if (rc != SQLITE_OK) sqlite_failure(stmt, "bind");
     }
-    return stmt;
 }
 
-CAMLprim value caml_laccolith_sqlite_exec(value v_db, value v_sql, value v_params) {
-    CAMLparam3(v_db, v_sql, v_params);
-    sqlite3_stmt *stmt = sqlite_prepare(v_db, v_sql, v_params);
-    sqlite3 *db = sqlite3_db_handle(stmt);
-    char message[256];
-    caml_release_runtime_system();
-    int rc;
-    do { rc = sqlite3_step(stmt); } while (rc == SQLITE_ROW);
-    int finished = sqlite3_finalize(stmt);
-    if (rc != SQLITE_DONE || finished != SQLITE_OK)
-        snprintf(message, sizeof(message), "SQLite step: %s", sqlite3_errmsg(db));
-    caml_acquire_runtime_system();
-    if (rc != SQLITE_DONE || finished != SQLITE_OK) caml_failwith(message);
+CAMLprim value caml_laccolith_sqlite_exec_many(value v_db, value v_sql, value rows) {
+    CAMLparam3(v_db, v_sql, rows);
+    sqlite3_stmt *stmt = sqlite_prepare(v_db, v_sql);
+    for (mlsize_t i = 0; i < Wosize_val(rows); ++i) {
+        sqlite_bind(stmt, Field(rows, i));
+        int rc;
+        caml_release_runtime_system();
+        do { rc = sqlite3_step(stmt); } while (rc == SQLITE_ROW);
+        if (rc == SQLITE_DONE) rc = sqlite3_reset(stmt);
+        if (rc == SQLITE_OK) rc = sqlite3_clear_bindings(stmt);
+        caml_acquire_runtime_system();
+        if (rc != SQLITE_OK) sqlite_failure(stmt, "step");
+    }
+    if (sqlite3_finalize(stmt) != SQLITE_OK) caml_failwith("SQLite finalize failed");
     CAMLreturn(Val_unit);
 }
 
-CAMLprim value caml_laccolith_sqlite_query(value v_db, value v_sql, value v_params) {
+static value sqlite_query(value v_db, value v_sql, value v_params, int typed) {
     CAMLparam3(v_db, v_sql, v_params);
-    CAMLlocal4(v_list, v_cons, v_row, v_cell);
-    sqlite3_stmt *stmt = sqlite_prepare(v_db, v_sql, v_params);
-    sqlite3 *db = sqlite3_db_handle(stmt);
-    int rc;
+    CAMLlocal5(v_list, v_cons, v_row, v_cell, payload);
+    sqlite3_stmt *stmt = sqlite_prepare(v_db, v_sql);
+    sqlite_bind(stmt, v_params);
     v_list = Val_emptylist;
     int ncols = sqlite3_column_count(stmt);
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    for (;;) {
+        caml_release_runtime_system();
+        int rc = sqlite3_step(stmt);
+        caml_acquire_runtime_system();
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) sqlite_failure(stmt, "query");
         v_row = caml_alloc(ncols, 0);
         for (int c = 0; c < ncols; c++) {
-            if (sqlite3_column_type(stmt, c) == SQLITE_NULL) {
-                v_cell = caml_alloc_string(0);
+            int kind = sqlite3_column_type(stmt, c);
+            if (kind == SQLITE_NULL) {
+                v_cell = typed ? Val_int(0) : caml_alloc_string(0);
             } else {
-                const unsigned char *txt = sqlite3_column_text(stmt, c);
-                if (txt == NULL) {
-                    sqlite3_finalize(stmt);
-                    caml_failwith("SQLite could not read a result column");
+                enum sql_tag tag;
+                if (typed && kind == SQLITE_INTEGER) {
+                    tag = SQL_INTEGER;
+                    payload = caml_copy_int64(sqlite3_column_int64(stmt, c));
+                } else if (typed && kind == SQLITE_FLOAT) {
+                    tag = SQL_REAL;
+                    payload = caml_copy_double(sqlite3_column_double(stmt, c));
+                } else {
+                    tag = typed && kind == SQLITE_BLOB ? SQL_BLOB : SQL_TEXT;
+                    const void *data = tag == SQL_BLOB ? sqlite3_column_blob(stmt, c)
+                                                      : sqlite3_column_text(stmt, c);
+                    int nbytes = sqlite3_column_bytes(stmt, c);
+                    /* A zero-length blob legitimately has a NULL pointer. */
+                    if (!data && (tag != SQL_BLOB || nbytes ||
+                            sqlite3_errcode(sqlite3_db_handle(stmt)) == SQLITE_NOMEM))
+                        sqlite_failure(stmt, "read column");
+                    payload = caml_alloc_string(nbytes);
+                    if (nbytes) memcpy(Bytes_val(payload), data, nbytes);
                 }
-                int nbytes = sqlite3_column_bytes(stmt, c);
-                v_cell = caml_alloc_string(nbytes);
-                memcpy(Bytes_val(v_cell), txt, nbytes);
+                if (typed) {
+                    v_cell = caml_alloc(1, tag);
+                    Store_field(v_cell, 0, payload);
+                } else v_cell = payload;
             }
             Store_field(v_row, c, v_cell);
         }
@@ -423,22 +545,56 @@ CAMLprim value caml_laccolith_sqlite_query(value v_db, value v_sql, value v_para
         Store_field(v_cons, 1, v_list);
         v_list = v_cons;
     }
-
-    if (rc != SQLITE_DONE) {
-        char errbuf[256];
-        snprintf(errbuf, sizeof(errbuf), "query: %s", sqlite3_errmsg(db));
-        sqlite3_finalize(stmt);
-        caml_failwith(errbuf);
-    }
-    if (sqlite3_finalize(stmt) != SQLITE_OK) caml_failwith(sqlite3_errmsg(db));
+    if (sqlite3_finalize(stmt) != SQLITE_OK) caml_failwith("SQLite finalize failed");
     CAMLreturn(v_list);
+}
+
+CAMLprim value caml_laccolith_sqlite_query(value db, value sql, value params) {
+    return sqlite_query(db, sql, params, 0);
+}
+
+CAMLprim value caml_laccolith_sqlite_query_typed(value db, value sql, value params) {
+    return sqlite_query(db, sql, params, 1);
 }
 
 /* --- libcurl HTTP/2 + SSE Streaming Bridge --- */
 
+/* libcurl owns its header strings until easy cleanup. Keep a bounded owned
+   copy for the result and supply it before forwarding the first body byte. */
+typedef struct {
+    long status, version;
+    char type[256];
+} http_metadata;
+
+static CURLcode response_info(CURL *curl, http_metadata *metadata) {
+    char *type = NULL;
+    CURLcode rc = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &metadata->status);
+    if (rc == CURLE_OK) rc = curl_easy_getinfo(curl, CURLINFO_HTTP_VERSION, &metadata->version);
+    if (rc == CURLE_OK) rc = curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &type);
+    metadata->type[0] = 0;
+    if (rc == CURLE_OK && type && strlen(type) < sizeof(metadata->type))
+        memcpy(metadata->type, type, strlen(type) + 1);
+    return rc;
+}
+
+static const char *http_version(long version) {
+    switch (version) {
+        case CURL_HTTP_VERSION_1_0: return "HTTP/1.0";
+        case CURL_HTTP_VERSION_1_1: return "HTTP/1.1";
+        case CURL_HTTP_VERSION_2_0: return "HTTP/2";
+#if LIBCURL_VERSION_NUM >= 0x074200
+        case CURL_HTTP_VERSION_3: return "HTTP/3";
+#endif
+        default: return "";
+    }
+}
+
 typedef struct {
     value *on_chunk;
     cancel_ctx_t cancel;
+    CURL *easy;
+    http_metadata *metadata;
+    value *media_type;
 } curl_stream_ctx_t;
 
 static int curl_progress_cb(void *userdata, curl_off_t dltotal, curl_off_t dlnow,
@@ -453,10 +609,12 @@ static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata
     curl_stream_ctx_t *ctx = (curl_stream_ctx_t *)userdata;
     if (ctx->cancel.cancelled) return 0;
 
+    if (!ctx->metadata->status && response_info(ctx->easy, ctx->metadata) != CURLE_OK) return 0;
     caml_acquire_runtime_system();
-    value v_chunk = caml_alloc_string(total);
-    if (total > 0) memcpy(Bytes_val(v_chunk), ptr, total);
-    value answer = caml_callback_exn(*ctx->on_chunk, v_chunk);
+    if (*ctx->media_type == Val_unit) *ctx->media_type = caml_copy_string(ctx->metadata->type);
+    value v_chunk = caml_alloc_initialized_string(total, ptr);
+    value answer = caml_callback3_exn(*ctx->on_chunk, Val_long(ctx->metadata->status),
+                                      *ctx->media_type, v_chunk);
     if (Is_exception_result(answer)) {
         *ctx->cancel.exception = Extract_exception(answer);
         ctx->cancel.cancelled = 1;
@@ -540,7 +698,7 @@ done:
 static CURLcode http_transfer(const char *url, struct curl_slist *headers,
                               const char *body, size_t body_len, long timeout_ms,
                               curl_write_callback write_cb, void *sink, cancel_ctx_t *cancel,
-                              long *http_status, char errbuf[CURL_ERROR_SIZE]) {
+                              http_metadata *metadata, char errbuf[CURL_ERROR_SIZE]) {
     if (!ensure_curl()) return CURLE_FAILED_INIT;
     if (curl_startup != CURLE_OK) return curl_startup;
     CURL *curl = curl_easy_init();
@@ -553,6 +711,7 @@ static CURLcode http_transfer(const char *url, struct curl_slist *headers,
     SET_OPTION(CURLOPT_ERRORBUFFER, errbuf);
     SET_OPTION(CURLOPT_URL, url);
     if (body) {
+        ((curl_stream_ctx_t *)sink)->easy = curl;
         SET_OPTION(CURLOPT_POST, 1L);
         SET_OPTION(CURLOPT_POSTFIELDS, body);
         SET_OPTION(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
@@ -567,7 +726,7 @@ static CURLcode http_transfer(const char *url, struct curl_slist *headers,
     if (timeout_ms > 0) SET_OPTION(CURLOPT_TIMEOUT_MS, timeout_ms);
 #undef SET_OPTION
     code = perform_cancellable(curl, cancel);
-    CURLcode info = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, http_status);
+    CURLcode info = response_info(curl, metadata);
     if (code == CURLE_OK) code = info;
 cleanup:
     curl_easy_cleanup(curl);
@@ -579,6 +738,7 @@ CAMLprim value caml_laccolith_http_post_stream(
 ) {
     CAMLparam5(v_url, v_headers, v_body, v_timeout_ms, v_cb);
     CAMLlocal5(v_res, v_err, v_chunk_cb, v_poll, v_exception);
+    CAMLlocal2(v_type, v_version);
 
     struct curl_slist *headers = copy_headers(v_headers);
     char *url = strdup(String_val(v_url));
@@ -593,13 +753,13 @@ CAMLprim value caml_laccolith_http_post_stream(
     long timeout_ms = Long_val(v_timeout_ms);
     v_chunk_cb = Field(v_cb, 0);
     v_poll = Field(v_cb, 1);
-    curl_stream_ctx_t ctx = { &v_chunk_cb, { &v_poll, &v_exception, 0 } };
-    long http_status = 0;
+    http_metadata metadata = {0};
+    curl_stream_ctx_t ctx = { &v_chunk_cb, { &v_poll, &v_exception, 0 }, NULL, &metadata, &v_type };
     char errbuf[CURL_ERROR_SIZE] = {0};
 
     caml_release_runtime_system();
     CURLcode code = http_transfer(url, headers, body, body_len, timeout_ms,
-        curl_write_cb, &ctx, &ctx.cancel, &http_status, errbuf);
+        curl_write_cb, &ctx, &ctx.cancel, &metadata, errbuf);
     curl_slist_free_all(headers);
     free(url);
     free(body);
@@ -607,11 +767,15 @@ CAMLprim value caml_laccolith_http_post_stream(
 
     if (v_exception != Val_unit) caml_raise(v_exception);
     v_err = caml_copy_string(errbuf[0] ? errbuf : curl_easy_strerror(code));
-    v_res = caml_alloc_tuple(4);
-    Store_field(v_res, 0, Val_int((int)http_status));
+    v_version = caml_copy_string(http_version(metadata.version));
+    v_type = caml_copy_string(metadata.type);
+    v_res = caml_alloc_tuple(6);
+    Store_field(v_res, 0, Val_int((int)metadata.status));
     Store_field(v_res, 1, Val_int((int)code));
     Store_field(v_res, 2, Val_bool(ctx.cancel.cancelled != 0));
     Store_field(v_res, 3, v_err);
+    Store_field(v_res, 4, v_type);
+    Store_field(v_res, 5, v_version);
     CAMLreturn(v_res);
 }
 
@@ -646,18 +810,19 @@ CAMLprim value caml_laccolith_http_get(
 ) {
     CAMLparam4(v_url, v_headers, v_timeout_ms, v_poll);
     CAMLlocal4(v_res, v_body, v_err, v_exception);
+    CAMLlocal2(v_type, v_version);
     struct curl_slist *headers = copy_headers(v_headers);
     char *url = strdup(String_val(v_url));
     if (!url) { curl_slist_free_all(headers); caml_raise_out_of_memory(); }
     long timeout_ms = Long_val(v_timeout_ms);
     curl_buf_t buf = { NULL, 0, 0, 2 * 1024 * 1024 };
     cancel_ctx_t cancel = { &v_poll, &v_exception, 0 };
-    long http_status = 0;
+    http_metadata metadata = {0};
     char errbuf[CURL_ERROR_SIZE] = {0};
 
     caml_release_runtime_system();
     CURLcode code = http_transfer(url, headers, NULL, 0, timeout_ms,
-        curl_buf_write_cb, &buf, &cancel, &http_status, errbuf);
+        curl_buf_write_cb, &buf, &cancel, &metadata, errbuf);
     curl_slist_free_all(headers);
     free(url);
     caml_acquire_runtime_system();
@@ -667,12 +832,16 @@ CAMLprim value caml_laccolith_http_get(
     if (buf.len) memcpy(Bytes_val(v_body), buf.data, buf.len);
     free(buf.data);
     v_err = caml_copy_string(errbuf[0] ? errbuf : curl_easy_strerror(code));
-    v_res = caml_alloc_tuple(5);
-    Store_field(v_res, 0, Val_int((int)http_status));
+    v_version = caml_copy_string(http_version(metadata.version));
+    v_type = caml_copy_string(metadata.type);
+    v_res = caml_alloc_tuple(7);
+    Store_field(v_res, 0, Val_int((int)metadata.status));
     Store_field(v_res, 1, Val_int((int)code));
     Store_field(v_res, 2, v_body);
     Store_field(v_res, 3, v_err);
     Store_field(v_res, 4, Val_bool(cancel.cancelled != 0));
+    Store_field(v_res, 5, v_type);
+    Store_field(v_res, 6, v_version);
     CAMLreturn(v_res);
 }
 
@@ -770,19 +939,31 @@ int32_t laccolith_sys_term_read_input(
 
 CAMLprim value caml_laccolith_term_enter_raw(value v_unit) {
     CAMLparam1(v_unit);
-    CAMLreturn(Val_int((int)laccolith_sys_term_enter_raw()));
+    caml_release_runtime_system();
+    int32_t rc = laccolith_sys_term_enter_raw();
+    caml_acquire_runtime_system();
+    CAMLreturn(Val_int(rc));
 }
 
 CAMLprim value caml_laccolith_term_leave_raw(value v_unit) {
     CAMLparam1(v_unit);
-    CAMLreturn(Val_int((int)laccolith_sys_term_leave_raw()));
+    caml_release_runtime_system();
+    int32_t rc = laccolith_sys_term_leave_raw();
+    caml_acquire_runtime_system();
+    CAMLreturn(Val_int(rc));
 }
 
 CAMLprim value caml_laccolith_term_write_sync(value v_data) {
     CAMLparam1(v_data);
     size_t len = caml_string_length(v_data);
-    int32_t rc = laccolith_sys_term_write_sync((const uint8_t *)String_val(v_data), len);
-    CAMLreturn(Val_int((int)rc));
+    uint8_t *copy = malloc(len ? len : 1);
+    if (!copy) CAMLreturn(Val_int(LACCOLITH_ERR_NO_MEM));
+    memcpy(copy, String_val(v_data), len);
+    caml_release_runtime_system();
+    int32_t rc = laccolith_sys_term_write_sync(copy, len);
+    free(copy);
+    caml_acquire_runtime_system();
+    CAMLreturn(Val_int(rc));
 }
 
 CAMLprim value caml_laccolith_term_read_input(value v_timeout_ms) {
@@ -804,23 +985,93 @@ CAMLprim value caml_laccolith_term_read_input(value v_timeout_ms) {
     CAMLreturn(v_result);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+typedef laccolith_win_entry native_entry;
+#define free_entries laccolith_win_free_entries
+#define scan_directory laccolith_win_directory
+#else
 #include <dirent.h>
 #include <sys/stat.h>
+
+typedef struct { char *name; int kind; } native_entry;
+static void free_entries(native_entry *entries, size_t count) {
+    for (size_t i = 0; i < count; ++i) free(entries[i].name);
+    free(entries);
+}
+
+/* Each step starts from the previously opened directory. Collect names in
+   owned native memory so both traversal and fsync can release the runtime. */
+static int scan_directory(int root, char *path, int create, native_entry **items, size_t *count) {
+    const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+    if (*path == '/') return LACCOLITH_ERR_INVALID_PATH;
+    int fd = openat(root, ".", flags);
+    if (fd < 0) return LACCOLITH_ERR_IO;
+    int rc = LACCOLITH_OK;
+    char *save = NULL;
+    for (char *part = strtok_r(path, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
+        if (!strcmp(part, ".") || !strcmp(part, "..")) { rc = LACCOLITH_ERR_INVALID_PATH; goto done; }
+        if (create) {
+            if (mkdirat(fd, part, 0755) != 0 && errno != EEXIST) {
+                rc = LACCOLITH_ERR_IO; goto done;
+            }
+            /* Even EEXIST may be a previously unsynced ancestor. */
+            while (fsync(fd) < 0) {
+                if (errno != EINTR) { rc = LACCOLITH_ERR_IO; goto done; }
+            }
+        }
+        int next = openat(fd, part, flags);
+        if (next < 0) { rc = errno == ENOENT ? LACCOLITH_ERR_NOT_FOUND : LACCOLITH_ERR_IO; goto done; }
+        close(fd);
+        fd = next;
+    }
+    if (!create) {
+        DIR *dir = fdopendir(fd);
+        if (!dir) { rc = LACCOLITH_ERR_IO; goto done; }
+        size_t capacity = 0;
+        for (;;) {
+            errno = 0;
+            struct dirent *item = readdir(dir);
+            if (!item) { if (errno) rc = LACCOLITH_ERR_IO; break; }
+            if (!strcmp(item->d_name, ".") || !strcmp(item->d_name, "..")) continue;
+            if (*count >= 16384) { rc = LACCOLITH_ERR_TOO_LARGE; break; }
+            struct stat st;
+            if (fstatat(fd, item->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) { rc = LACCOLITH_ERR_IO; break; }
+            if (capacity == *count) {
+                capacity = capacity ? 2 * capacity : 32;
+                native_entry *grown = realloc(*items, capacity * sizeof(*grown));
+                if (!grown) { rc = LACCOLITH_ERR_NO_MEM; break; }
+                *items = grown;
+            }
+            char *name = strdup(item->d_name);
+            if (!name) { rc = LACCOLITH_ERR_NO_MEM; break; }
+            int kind = S_ISDIR(st.st_mode) ? 1 :
+                S_ISREG(st.st_mode) && st.st_nlink == 1 ? ((st.st_mode & 0111) ? 3 : 2) : 0;
+            (*items)[(*count)++] = (native_entry){name, kind};
+        }
+        closedir(dir);
+        fd = -1;
+    }
+done:
+    if (fd >= 0) close(fd);
+    return rc;
+}
 #endif
 
-/* Each step starts from the previously opened directory. Return file kind
-   and executable bit from fstatat so callers need no pathname traversal. */
 CAMLprim value caml_laccolith_sys_directory(value root, value rel, value create) {
     CAMLparam3(root, rel, create);
     CAMLlocal5(result, entries, pair, name, cell);
-    int rc = 0;
-    entries = Val_emptylist;
-#ifdef _WIN32
-    laccolith_win_entry *items = NULL;
+    native_entry *items = NULL;
     size_t count = 0;
-    if (strlen(String_val(rel)) != caml_string_length(rel)) rc = LACCOLITH_ERR_INVALID_PATH;
-    else rc = laccolith_win_directory(Int_val(root), String_val(rel), Bool_val(create), &items, &count);
+    int fd = Int_val(root), make = Bool_val(create), rc = LACCOLITH_ERR_NO_MEM;
+    char *path = strdup(String_val(rel));
+    if (path && strlen(path) != caml_string_length(rel)) rc = LACCOLITH_ERR_INVALID_PATH;
+    else if (path) {
+        caml_release_runtime_system();
+        rc = scan_directory(fd, path, make, &items, &count);
+        caml_acquire_runtime_system();
+    }
+    free(path);
+    entries = Val_emptylist;
     if (rc == LACCOLITH_OK) {
         for (size_t i = 0; i < count; ++i) {
             name = caml_copy_string(items[i].name);
@@ -833,62 +1084,7 @@ CAMLprim value caml_laccolith_sys_directory(value root, value rel, value create)
             entries = cell;
         }
     }
-    laccolith_win_free_entries(items, count);
-#else
-    const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
-    int fd = openat(Int_val(root), ".", flags);
-    char *path = strdup(String_val(rel));
-    if (!path || fd < 0) { rc = 7; goto done; }
-    if (path[0] == '/' || strlen(path) != caml_string_length(rel)) { rc = 1; goto done; }
-    char *save = NULL;
-    for (char *part = strtok_r(path, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
-        if (!strcmp(part, ".") || !strcmp(part, "..")) { rc = 1; goto done; }
-        if (Bool_val(create)) {
-            if (mkdirat(fd, part, 0755) != 0 && errno != EEXIST) {
-                rc = LACCOLITH_ERR_IO; goto done;
-            }
-            /* Even EEXIST can be a visible, previously unsynced ancestor
-               left by an earlier interruption. Confirm each parent before
-               allowing any installation below it. */
-            while (fsync(fd) < 0) {
-                if (errno != EINTR) { rc = LACCOLITH_ERR_IO; goto done; }
-            }
-        }
-        int next = openat(fd, part, flags);
-        if (next < 0) { rc = errno == ENOENT ? 4 : 7; goto done; }
-        close(fd);
-        fd = next;
-    }
-    if (!Bool_val(create)) {
-        DIR *dir = fdopendir(fd);
-        if (!dir) { rc = 7; goto done; }
-        int count = 0;
-        for (;;) {
-            errno = 0;
-            struct dirent *item = readdir(dir);
-            if (!item) { if (errno) rc = 7; break; }
-            if (!strcmp(item->d_name, ".") || !strcmp(item->d_name, "..")) continue;
-            if (++count > 16384) { rc = 6; break; }
-            struct stat st;
-            if (fstatat(fd, item->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) { rc = 7; break; }
-            int kind = S_ISDIR(st.st_mode) ? 1 :
-                S_ISREG(st.st_mode) && st.st_nlink == 1 ? ((st.st_mode & 0111) ? 3 : 2) : 0;
-            name = caml_copy_string(item->d_name);
-            pair = caml_alloc_tuple(2);
-            Store_field(pair, 0, name);
-            Store_field(pair, 1, Val_int(kind));
-            cell = caml_alloc(2, 0);
-            Store_field(cell, 0, pair);
-            Store_field(cell, 1, entries);
-            entries = cell;
-        }
-        closedir(dir);
-        fd = -1;
-    }
-done:
-    free(path);
-    if (fd >= 0) close(fd);
-#endif
+    free_entries(items, count);
     result = caml_alloc_tuple(2);
     Store_field(result, 0, Val_int(rc));
     Store_field(result, 1, entries);
@@ -899,7 +1095,14 @@ done:
    boundary. A path never grants authority simply by being canonical. */
 CAMLprim value caml_laccolith_win_private_dir(value path) {
 #ifdef _WIN32
-    return Val_int(laccolith_win_private_dir(String_val(path)));
+    CAMLparam1(path);
+    char *copy = strdup(String_val(path));
+    if (!copy) CAMLreturn(Val_int(LACCOLITH_ERR_NO_MEM));
+    caml_release_runtime_system();
+    int rc = laccolith_win_private_dir(copy);
+    free(copy);
+    caml_acquire_runtime_system();
+    CAMLreturn(Val_int(rc));
 #else
     (void)path; return Val_int(LACCOLITH_ERR_UNAVAILABLE);
 #endif
@@ -907,7 +1110,15 @@ CAMLprim value caml_laccolith_win_private_dir(value path) {
 
 CAMLprim value caml_laccolith_win_check_owner(value path, value is_dir) {
 #ifdef _WIN32
-    return Val_int(laccolith_win_check_owner(String_val(path), Bool_val(is_dir)));
+    CAMLparam2(path, is_dir);
+    char *copy = strdup(String_val(path));
+    int dir = Bool_val(is_dir);
+    if (!copy) CAMLreturn(Val_int(LACCOLITH_ERR_NO_MEM));
+    caml_release_runtime_system();
+    int rc = laccolith_win_check_owner(copy, dir);
+    free(copy);
+    caml_acquire_runtime_system();
+    CAMLreturn(Val_int(rc));
 #else
     (void)path; (void)is_dir; return Val_int(LACCOLITH_ERR_UNAVAILABLE);
 #endif
@@ -919,7 +1130,14 @@ CAMLprim value caml_laccolith_win_identity(value path) {
     char buf[64] = {0};
     int rc = LACCOLITH_ERR_UNAVAILABLE;
 #ifdef _WIN32
-    rc = laccolith_win_identity(String_val(path), buf);
+    char *copy = strdup(String_val(path));
+    if (!copy) rc = LACCOLITH_ERR_NO_MEM;
+    else {
+        caml_release_runtime_system();
+        rc = laccolith_win_identity(copy, buf);
+        free(copy);
+        caml_acquire_runtime_system();
+    }
 #endif
     id = caml_copy_string(buf);
     pair = caml_alloc_tuple(2);
@@ -930,7 +1148,17 @@ CAMLprim value caml_laccolith_win_identity(value path) {
 
 CAMLprim value caml_laccolith_win_random(value bytes) {
 #ifdef _WIN32
-    return Val_int(laccolith_win_random(Bytes_val(bytes), caml_string_length(bytes)));
+    CAMLparam1(bytes);
+    size_t len = caml_string_length(bytes);
+    uint8_t *tmp = malloc(len ? len : 1);
+    if (!tmp) CAMLreturn(Val_int(LACCOLITH_ERR_NO_MEM));
+    caml_release_runtime_system();
+    int rc = laccolith_win_random(tmp, len);
+    caml_acquire_runtime_system();
+    if (rc == LACCOLITH_OK) memcpy(Bytes_val(bytes), tmp, len);
+    SecureZeroMemory(tmp, len);
+    free(tmp);
+    CAMLreturn(Val_int(rc));
 #else
     (void)bytes; return Val_int(LACCOLITH_ERR_UNAVAILABLE);
 #endif

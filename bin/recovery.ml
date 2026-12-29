@@ -21,7 +21,7 @@ let advance initial entries =
     | e :: rest when e.kind = "tool_exchange" ->
         if Recovery_record.valid_exchange e.payload then decode state rest
         else Error "invalid journal tool exchange"
-    | e :: rest when e.kind = "verification_receipt.v1" ->
+    | e :: rest when e.kind = "verification_receipt.v1" || e.kind="verification_receipt.v2" ->
         (match Journal_codec.decode_receipt e.payload with
         | Error _ -> Error "invalid verification receipt"
         | Ok _ -> decode state rest)
@@ -38,11 +38,12 @@ let replay ~session_id = advance (State_machine.init ~run_id:(Id.run session_id)
 module Record = Recovery_record
 module By_id = Map.Make(String)
 module Process = Process_record
-type operation = Attempt_id of string | Effect_id of string | Edit_id of string | Undo_id of string
+type operation = Verification_id of string | Attempt_id of string | Effect_id of string | Edit_id of string | Undo_id of string
 module Closed = Set.Make (struct type t = operation let compare = compare end)
 type attempt_phase = Started | Outcome_unknown
 
 type ledger = {
+  checks : (Verification_record.admission * attempt_phase) By_id.t;
   attempts : attempt_phase By_id.t;
   effects : Record.admission By_id.t;
   order : (string * int) list;
@@ -56,7 +57,7 @@ type ledger = {
   problems : string list;
 }
 
-let empty = {attempts=By_id.empty; effects=By_id.empty; order=[]; edits=By_id.empty;
+let empty = {checks=By_id.empty; attempts=By_id.empty; effects=By_id.empty; order=[]; edits=By_id.empty;
              intents=By_id.empty; undos=By_id.empty; closed=Closed.empty;
              processes=Process.By_id.empty; publications=Publication.Ids.empty;
              transactions=Workspace_tools.empty_transactions; problems=[]}
@@ -69,6 +70,21 @@ let checked_record ~seq ledger (record : Record.record) =
   let close key = Closed.add key ledger.closed in
   match record with
   | Metadata -> Ok ledger
+  | Verification (Admitted a) ->
+      let key = Verification_id a.id in
+      if not (fresh key) || By_id.mem a.id ledger.checks then Error key
+      else Ok {ledger with checks=By_id.add a.id (a,Started) ledger.checks}
+  | Verification (Settled (id,token,cleanup)) ->
+      let key = Verification_id id in
+      (match By_id.find_opt id ledger.checks with
+       | Some (a,Started) when token=Verification_record.fingerprint a ->
+           if cleanup then Ok {ledger with checks=By_id.remove id ledger.checks;closed=close key}
+           else Ok {ledger with checks=By_id.add id (a,Outcome_unknown) ledger.checks}
+       | _ -> Error key)
+  | Verification (Acknowledged id) ->
+      let key = Verification_id id in
+      if not (By_id.mem id ledger.checks) then Error key
+      else Ok {ledger with checks=By_id.remove id ledger.checks;closed=close key}
   | Dispatch (Attempt (status,id)) ->
       let key = Attempt_id id in
       (match status, By_id.find_opt id ledger.attempts with
@@ -136,6 +152,7 @@ let project ?(initial=empty) entries =
     | Ok record ->
         match checked_record ~seq:e.seq ledger record with
         | Ok next -> next
+        | Error (Verification_id _) -> invalid "invalid_verification_transition:"
         | Error (Attempt_id _) -> invalid "invalid_attempt_transition:"
         | Error (Effect_id _) -> invalid "invalid_effect_transition:"
         | Error (Edit_id _) -> invalid "invalid_edit_transition:"
@@ -145,7 +162,7 @@ let project ?(initial=empty) entries =
 
 let collect_pending ledger processes publications transactions =
   let ids map acc = By_id.fold (fun id _ acc -> id :: acc) map acc in
-  let pending = ledger.problems |> ids ledger.attempts |> ids ledger.effects
+  let pending = ledger.problems |> ids ledger.checks |> ids ledger.attempts |> ids ledger.effects
       |> ids ledger.edits |> ids ledger.undos in
   List.sort_uniq String.compare (pending @ processes @ publications @ transactions)
 
@@ -178,7 +195,7 @@ let effect_admitted id (call : Providers.assembled_tool_call) =
   Record.encode (Effect_admitted {id; protocol=Record.protocol_for call.name; call})
 let effect_settled id = Record.encode (Effect_settled id)
 
-type resolution = Provider | Command of Process.admission | Refuse
+type resolution = Provider | Verification of Verification_record.admission | Command of Process.admission | Refuse
 
 let matches state (admission : Record.admission) =
   List.exists (fun (req : tool_request) ->
@@ -187,6 +204,12 @@ let matches state (admission : Record.admission) =
 
 let classify ~workspace ~session_id state ledger (records,errors) id =
   if ledger.problems <> [] || errors <> [] then Refuse else
+  match By_id.find_opt id ledger.checks with
+  | Some (a,_) when Verification_record.owned ~workspace ~session_id a &&
+                    not (Process.By_id.mem id records || By_id.mem id ledger.effects || By_id.mem id ledger.attempts) ->
+      Verification a
+  | Some _ -> Refuse
+  | None ->
   match Process.By_id.find_opt id records, By_id.find_opt id ledger.effects with
   | Some (a,prior), outer when Process.owned ~workspace ~session_id a && Process.uncertain prior ->
       (match a.origin,outer with
@@ -205,6 +228,8 @@ let describe ~workspace ~session_id state entries ids =
     let action = classify ~workspace ~session_id state ledger (records,errors) id in
     let kind,extra = match action, Process.By_id.find_opt id records with
     | Provider,_ -> "provider",[]
+    | Verification a,_ -> "verification",["side",`String (Verification_record.side_name a.side);
+        "argv_digest",`String a.argv; "postimage",`String a.postimage]
     | _,Some (a,prior) ->
         let cleanup = match prior with
           | Observed r | Cancelled r -> `Bool r.cleanup_observed | Unavailable _ -> `Bool false
@@ -228,7 +253,8 @@ let acknowledge store ~workspace ~session_id id =
   let cancel = [event_row Cancel_requested; "turn_stopped","acknowledged_unknown"] in
   let barrier = "context_reset.v1", "external_outcome_unknown" in
   let* rows = match action with
-    | Refuse -> Error "not an unresolved command or provider attempt in this session"
+    | Refuse -> Error "not an unresolved command, verification or provider attempt in this session"
+    | Verification _ -> Ok [Verification_record.encode (Acknowledged id); barrier]
     | Provider -> Ok (Record.encode (Attempt (Acknowledged,id)) :: barrier ::
         (if state.phase=Streaming_model then cancel else []))
     | Command a -> Ok (Process.encode a Acknowledged :: barrier ::
@@ -263,9 +289,10 @@ let reconcile_effects store ~workspace ~session_id entries state ledger (records
              Some Command_cancelled
          | Some ((a : Process.admission), Process.Observed r) when a.origin=Model && r.cleanup_observed &&
                Process.owned ~workspace ~session_id a ->
-             Some (Returned (r.exit_code=0 && not r.timed_out,
-               Printf.sprintf "Recorded process exit=%d timed_out=%b cleanup_observed=true; output unavailable."
-                 r.exit_code r.timed_out))
+             let launch = Option.value ~default:Laccolith_sys.Proc.Unknown r.launch in
+             Some (Returned (launch=Executed && r.exit_code=0 && not r.timed_out,
+               Printf.sprintf "Recorded process exit=%d timed_out=%b launch=%s cleanup_observed=true; output unavailable."
+                 r.exit_code r.timed_out (Laccolith_sys.Proc.launch_name launch)))
          | _ -> None)
     | Read -> Some (Returned (false, "Interrupted read; result unavailable."))
     | Write_intent when admission.call.name = "edit_files_transaction" ->

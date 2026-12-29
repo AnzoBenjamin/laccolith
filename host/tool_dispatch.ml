@@ -47,7 +47,7 @@ let decode ~name arguments_json =
 
 let decode_tasks json = Tool_registry.decode_tasks (value json)
 
-let truncate_str n s = if String.length s <= n then s else String.sub s 0 n ^ "…"
+let truncate_str n = Disclosure.abbreviate ~limit:n
 let short digest = String.sub (Content_digest.to_hex digest) 0 12
 let numbered text = String.split_on_char '\n' text |> List.mapi (fun i l -> Printf.sprintf "%4d | %s" (i+1) l)
 
@@ -71,7 +71,8 @@ let read ctx rel_path max_bytes =
 let list_dir (ctx : Tools.host_ctx) dir =
   let path = Option.fold ~none:"" ~some:Rel_path.to_string dir in
   if Laccolith_index.protected_path path then Error "Directory unavailable" else
-  let* files = Laccolith_sys.list_nofollow ctx.ws_handle ~rel_path:path
+  let ws = ctx.ws_handle in
+  let* files = Native_worker.observe ~label:"list directory" (fun () -> Laccolith_sys.list_nofollow ws ~rel_path:path)
     |> Result.map_error Laccolith_sys.error_to_string in
   let entries = List.filter_map (fun (name,kind) ->
     if Laccolith_index.protected_path name || name = "_build" then None
@@ -89,23 +90,32 @@ let run_read (ctx : Tools.host_ctx) (op : Tool_registry.read) = match op with
   | Read_file rel ->
       let path = Rel_path.to_string rel in
       let* r = read ctx path (256 * 1024) in
-      let lines = numbered r.content in
+      let binary = Disclosure.binary r.content in
+      let lines = if binary then [] else numbered (Disclosure.redact_lines r.content) in
       let n = List.length lines and bytes = String.length r.content in
-      let body = String.concat "\n" lines in
-      let body = if String.length body <= 16000 then body else
-        String.sub body 0 16000 ^ Printf.sprintf "\n... [truncated; %d total lines, %d bytes]" n bytes in
+      let preview,omitted = Disclosure.clip ~limit:16000 (String.concat "\n" lines) in
+      let note = if omitted=0 then "" else Printf.sprintf
+        "[truncated, %d preview bytes omitted, %d total lines, %d source bytes]" omitted n bytes in
+      let body = if binary then "[binary content withheld]"
+        else if omitted=0 then preview else preview ^ "\n... " ^ note in
       Ok (outcome ~path ~display:(Read_contents r.content) `Read
         (Printf.sprintf "read %s (%d line%s, %dB)" path n (if n=1 then "" else "s") bytes)
-        ("Digest  " ^ Content_digest.to_hex (Tools.Capability.read_digest r.cap)) body)
+        ("Digest  " ^ Content_digest.to_hex (Tools.Capability.read_digest r.cap) ^
+          (if note="" then "" else "\n" ^ note)) body)
   | List_dir dir -> list_dir ctx dir
   | Glob pattern ->
-      let files, truncated = Laccolith_index.discover ctx.ws_handle ?pattern ~max_files:200 () in
-      let suffix = if truncated then ", truncated" else "" in
+      let* () = Laccolith_index.validate_glob (Option.value ~default:"*" pattern) in
+      let ws = ctx.ws_handle in
+      let files, truncated = Native_worker.observe ~label:"glob" (fun () ->
+        Laccolith_index.discover ws ?pattern ~max_files:200 ()) in
+      let suffix = if truncated then ", partial" else "" in
       let body = if files=[] then "(no matching files)" else String.concat "\n" (List.map fst files) in
       Ok (outcome `Search (Printf.sprintf "glob %s (%d files%s)" (Option.value ~default:"*" pattern) (List.length files) suffix)
-        "  .gitignore-aware" (body ^ if truncated then "\n... [truncated]" else ""))
+        "  .gitignore-aware" (body ^ if truncated then "\n... [partial discovery: bounded scan or unavailable entries or ignore rules]" else ""))
   | Grep query ->
-      let res = Laccolith_index.grep_handle ctx.ws_handle ~query ~max_matches:80 in
+      let ws = ctx.ws_handle in
+      let res = Native_worker.observe ~label:"grep" (fun () ->
+        Laccolith_index.grep_handle ws ~query ~max_matches:80) in
       let gen = short res.generation_digest in
       let lines = List.map (fun (m : Laccolith_index.grep_match) ->
         Printf.sprintf "%s:%d: %s" m.rel_path m.line_no m.line_text) res.matches in
@@ -146,14 +156,24 @@ let run ?operation_id ?should_cancel ctx mode command argv ~timeout_ms =
   | Error e -> refused `Shell ("Command failed: " ^ tool_error_to_string e)
   | Ok cr ->
       let combined = cr.inline_stdout ^ (if cr.inline_stderr = "" then "" else "\n[stderr]\n" ^ cr.inline_stderr) in
-      let spill = match cr.spilled_cas with Some d -> "Stored output  " ^ Content_digest.to_hex d | None -> "" in
+      let launch = Laccolith_sys.Proc.launch_name cr.launch in
+      let omitted = Disclosure.omissions in
+      let notices = List.filter_map Fun.id [
+        (if cr.cancelled then Some "Command cancelled. Earlier effects may remain." else None);
+        (if cr.truncated then Some (omitted "native capture truncated" cr.stdout_omitted cr.stderr_omitted) else None);
+        (if cr.capture_error then Some "[capture error, additional missing bytes unknown]" else None);
+        Option.map (fun digest -> omitted "inline preview"
+          (String.length cr.stdout - String.length cr.inline_stdout)
+          (String.length cr.stderr - String.length cr.inline_stderr) ^
+          "\nStored output  " ^ Content_digest.to_hex digest) cr.spilled_cas ] in
+      let detail = String.concat "\n" (("launch=" ^ launch)::notices) in
       outcome ~display:(Captured {command; pty=mode=Pty; capture=cr})
-        ~ok:(cr.exit_code=0 && not cr.timed_out && not cr.cancelled && cr.cleanup_observed) `Shell
+        ~ok:(cr.launch=Executed && cr.exit_code=0 && not cr.timed_out && not cr.cancelled && cr.cleanup_observed) `Shell
         (Printf.sprintf "run %s (exit=%d%s)" (truncate_str 36 command) cr.exit_code
            (if cr.cancelled then ", cancelled" else if cr.timed_out then ", timed out" else ""))
-        (if cr.cancelled then "Command cancelled. Earlier effects may remain." else spill)
-        (Printf.sprintf "exit_code=%d timed_out=%b cleanup_observed=%b\n%s"
-           cr.exit_code cr.timed_out cr.cleanup_observed combined)
+        detail
+        (Printf.sprintf "exit_code=%d timed_out=%b cleanup_observed=%b launch=%s\n%s"
+           cr.exit_code cr.timed_out cr.cleanup_observed launch (String.concat "\n" (notices @ [combined])))
 
 let command_plan mode cmd =
   let* argv, repeat, note = match Shell_policy.parse cmd with

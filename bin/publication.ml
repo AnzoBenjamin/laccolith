@@ -3,6 +3,7 @@
 open Laccolith_core.Types
 open Laccolith_host
 module W = Laccolith_verify.Worktree
+module IO = W.Make (Native_worker)
 module Store = Laccolith_store
 module Json = Yojson.Basic
 module Ids = Map.Make(String)
@@ -59,11 +60,12 @@ let append (ctx:Workspace_tools.host_ctx) kind payload =
   if not (String.is_valid_utf_8 payload) || Store.redact_secrets payload <> payload then
     Error "publication record not losslessly representable"
   else try Store.append_event ctx.store ~session_id:ctx.session_id ~kind ~payload; Ok ()
-  with Failure _ -> Error "publication journal unavailable"
+  with Store.Storage_error -> Error "publication journal unavailable"
 let settle ctx a s = append ctx "publication_settled.v1" (settlement a s)
 
-let publish ctx (lease:W.lease) ~approved_patch =
-  if not (valid ctx) || lease.base_repo <> Unix.realpath ctx.workspace_root then Error "base workspace mismatch"
+let publish (ctx:Workspace_tools.host_ctx) (lease:W.lease) ~approved_patch =
+  let root = ctx.workspace_root in
+  if not (valid ctx) || lease.base_repo <> Native_worker.run (fun () -> Unix.realpath root) then Error "base workspace mismatch"
   else if pending (entries ctx) <> [] then Error "unresolved base publication"
   else
     let admit plan =
@@ -72,12 +74,12 @@ let publish ctx (lease:W.lease) ~approved_patch =
       if W.decode_plan (W.encode_plan plan) = None then Error "unsupported publication plan" else
       Result.map (fun () () -> settle ctx a Installed)
         (append ctx "publication_admitted.v1" (admission a)) in
-    W.publish ~admit lease ~approved_patch
+    IO.publish ~admit lease ~approved_patch
 
 let recover ctx =
   let _,ops,errors = project_from Ids.empty (entries ctx) in
   if errors=[] && valid ctx then Ids.iter (fun _ a ->
     if a.workspace=identity ctx && a.session=hash ctx.session_id then
-      ignore (W.observe ~base_repo:ctx.workspace_root a.plan (function
+      ignore (IO.observe ~base_repo:ctx.workspace_root a.plan (function
         | `Before -> settle ctx a Observed_before
         | `After -> settle ctx a Observed_after))) ops

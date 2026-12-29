@@ -11,7 +11,11 @@ type profile = {
   level : Evidence.level;
 }
 
+type capture_loss = {stdout_omitted:int; stderr_omitted:int; capture_error:bool}
+
 type run_result = {
+  capture : capture_loss option; (** Native byte accounting when a process observation was returned. *)
+  launch : Laccolith_sys.Proc.launch option;
   receipt : Evidence.receipt;
   decision : Evidence.decision;
   exit_code : int;
@@ -27,7 +31,7 @@ type run_result = {
     the current tree or resolving tools again. Does not authorize execution. *)
 val replay_matches : Evidence.receipt -> string -> bool
 
-type comparison_verdict =
+type comparison_verdict = Evidence.comparison_verdict =
   | Improved
   | Preserved_pass
   | Regressed
@@ -38,7 +42,7 @@ type comparison_verdict =
 type comparison_result = {
   scope : string;
   baseline : run_result;
-  candidate : run_result;
+  candidate : run_result option;
   verdict : comparison_verdict;
   same_scope : bool;
 }
@@ -46,7 +50,16 @@ type comparison_result = {
 val profile_of_args : string list -> (profile, string) result
 val workspace_tree_digest : root:string -> Content_digest.t
 
+val new_receipt_id : unit -> Id.receipt Id.t
+
+(** Recheck both inputs before deriving the comparison. None records a side
+    that never started and never acquired a receipt. *)
+val compare_results : baseline_cwd:string -> candidate_cwd:string ->
+  baseline:run_result -> candidate:run_result option -> comparison_result
+
 val run_profile :
+  ?implementation_paths:string list ->
+  ?receipt_id:Id.receipt Id.t ->
   ?sandbox_backend:Sandbox.backend ->
   ?require_sandbox:bool ->
   ?should_cancel:(unit -> bool) ->
@@ -89,34 +102,38 @@ module Worktree : sig
     applied : bool;
   }
 
-  (** Creation requires the repository root and a previously absent sibling
-      or external target. Unsupported entries leave existing user data intact. *)
-  val create :
-    repo_root:string -> target_dir:string -> (lease, string) result
-
-  val status : lease -> (string list, string) result
-
-  (** The complete working result relative to the leased revision. Fails
-      rather than omitting ignored files or distinct staged-only versions. *)
-  val diff : lease -> (string, string) result
-
   type plan
-  val encode_plan : plan -> Yojson.Basic.t
-  val decode_plan : Yojson.Basic.t -> plan option
+  module Default : sig
+    (** Creation requires the repository root and a previously absent sibling
+        or external target. Unsupported entries leave existing user data intact. *)
+    val create :
+      repo_root:string -> target_dir:string -> (lease, string) result
 
-  (** Observe both trees under lock. No installation or cleanup. *)
-  val observe : base_repo:string -> plan ->
-    ([ `Before | `After ] -> (unit,string) result) -> (unit,string) result
+    val status : lease -> (string list, string) result
 
-  (** The host must persist the complete plan before returning the settlement
-      callback. Both callbacks run under the same cooperative locks. *)
-  val publish : admit:(plan -> (unit -> (unit,string) result,string) result) ->
-    lease -> approved_patch:string -> (publish_result, string) result
+    (** The complete working result relative to the leased revision. Fails
+        rather than omitting ignored files or distinct staged-only versions. *)
+    val diff : lease -> (string, string) result
 
-  (** Remove only a clean, owned, detached checkout. *)
-  val remove : lease -> (unit, string) result
+    val encode_plan : plan -> Yojson.Basic.t
+    val decode_plan : Yojson.Basic.t -> plan option
 
-  (** Require separate, explicit confirmation of the entire current [diff].
-      Ignored files, hidden staged changes and new commits block removal. *)
-  val discard : lease -> approved_patch:string -> (unit, string) result
+    (** Observe both trees under lock. No installation or cleanup. *)
+    val observe : base_repo:string -> plan ->
+      ([ `Before | `After ] -> (unit,string) result) -> (unit,string) result
+
+    (** The host must persist the complete plan before returning the settlement
+        callback. Both callbacks run under the same cooperative locks. *)
+    val publish : admit:(plan -> (unit -> (unit,string) result,string) result) ->
+      lease -> approved_patch:string -> (publish_result, string) result
+
+    (** Remove only a clean, owned, detached checkout. *)
+    val remove : lease -> (unit, string) result
+
+    (** Require separate, explicit confirmation of the entire current [diff].
+        Ignored files, hidden staged changes and new commits block removal. *)
+    val discard : lease -> approved_patch:string -> (unit, string) result
+  end
+  module Make (_ : sig val worker : Laccolith_sys.worker end) : module type of Default
+  include module type of Default
 end

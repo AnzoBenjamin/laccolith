@@ -565,6 +565,12 @@ int32_t laccolith_sys_read_file_mode_nofollow_v2(int32_t fd, const char *path,
             else if (!got) rc = LACCOLITH_ERR_IO;
             else done += got;
         }
+        BY_HANDLE_FILE_INFORMATION after;
+        if (!rc && (!GetFileInformationByHandle(h, &after) ||
+            after.nFileSizeHigh != info.nFileSizeHigh || after.nFileSizeLow != info.nFileSizeLow ||
+            after.nNumberOfLinks != info.nNumberOfLinks || after.dwFileAttributes != info.dwFileAttributes ||
+            after.nFileIndexHigh != info.nFileIndexHigh || after.nFileIndexLow != info.nFileIndexLow ||
+            CompareFileTime(&after.ftLastWriteTime, &info.ftLastWriteTime))) rc = LACCOLITH_ERR_IO;
         if (rc) free(buf);
         else {
             *out = buf;
@@ -741,6 +747,15 @@ static int install(int32_t fd, const char *path, const uint8_t *data,
 int32_t laccolith_sys_create_atomic_nofollow(int32_t fd, const char *path,
                                             const uint8_t *data, size_t len) {
     return install(fd, path, data, len, 0, 0644);
+}
+
+int32_t laccolith_sys_create_observed_v6(int32_t fd, const char *path,
+    const uint8_t *data, size_t len, uint32_t *out_mode) {
+    if (!out_mode) return LACCOLITH_ERR_INVALID_PATH;
+    int rc = install(fd, path, data, len, 0, 0644);
+    /* The Windows adapter exposes a writable file as 0644. */
+    if (!rc) *out_mode = 0644;
+    return rc;
 }
 
 int32_t laccolith_sys_create_atomic_mode_nofollow_v2(int32_t fd, const char *path,

@@ -42,22 +42,11 @@ let count_lines s =
   if String.length s = 0 then 0
   else List.length (String.split_on_char '\n' s)
 
-let find_occurrences ~haystack ~needle =
-  let hlen = String.length haystack in
-  let nlen = String.length needle in
-  let rec loop pos acc =
-    if pos + nlen > hlen then List.rev acc
-    else if String.sub haystack pos nlen = needle then
-      loop (pos + nlen) (pos :: acc)
-    else loop (pos + 1) acc
-  in
-  loop 0 []
-
 let apply_search_replace ~snapshot ~old_text ~new_text ~expected_occurrences =
   if String.length old_text = 0 || expected_occurrences <= 0 then
     Error Empty_target
   else
-    let positions = find_occurrences ~haystack:snapshot ~needle:old_text in
+    let positions = Substring.occurrences ~haystack:snapshot ~needle:old_text in
     let found = List.length positions in
     if found = 0 then Error Target_not_found
     else if found <> expected_occurrences then

@@ -18,17 +18,18 @@ let scope ~workspace_root (route : Request_builder.resolved_route) =
   let packed = Yojson.Basic.to_string (`List (List.map (fun s -> `String s) components)) in
   Types.Content_digest.(to_hex (of_string packed))
 
-let text value =
-  if String.contains value '\000' || not (String.is_valid_utf_8 value) then "[binary content withheld]"
-  else Disclosure.redact value
+let text = Disclosure.text
 
-let mentions (ctx : Workspace_tools.host_ctx) prompt =
-  let paths = prompt |> String.map (function '\n' | '\t' | '\r' -> ' ' | c -> c)
+let attachment_paths prompt =
+  prompt |> String.map (function '\n' | '\t' | '\r' -> ' ' | c -> c)
     |> String.split_on_char ' ' |> List.filter_map (fun token ->
        let n = String.length token in
        if n < 2 || token.[0] <> '@' then None else
        let stop = if String.contains ",.;:?" token.[n-1] then n-1 else n in
-       Some (String.sub token 1 (stop-1))) in
+       Some (String.sub token 1 (stop-1)))
+
+let mentions (ctx : Workspace_tools.host_ctx) prompt =
+  let paths = attachment_paths prompt in
   let rec collect acc remaining = function
     | [] ->
         let files = List.rev acc in

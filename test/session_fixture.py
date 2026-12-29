@@ -757,6 +757,63 @@ assert os.read(0, 1) == bytes([3])
         ui.close()
     progress("pinned plan, replay, local streams, spill, edit result and denial passed")
 
+    # Retained command metadata must be useful after restart, even if the
+    # separate spill artifact is no longer available. Never re-run the command.
+    capture_sid = rows("-p", "capture-seed", "--json")[0]["session_id"]
+    ui = Terminal(opts, "resume", capture_sid, size=(110, 30))
+    try:
+        ui.wait(b"Resumed session")
+        for command in (b"laccolith-no-such-process", b"sh -c 'exit 127'"):
+            ui.send(b"!" + command + b"\r")
+            ui.wait(b"Command failed")
+        ui.send(b"!printf '%070000d' 0; printf 'API_TOKEN=PlantedMarker1234' >&2\r")
+        ui.wait(b"Command finished")
+    finally:
+        ui.close()
+    before = len(requests)
+
+    def retained():
+        [report] = rows("inspect", capture_sid)
+        assert "PlantedMarker" not in json.dumps(report)
+        return report["command_outputs"]
+
+    missing, exited, clipped = retained()
+    assert missing["launch"] == "missing" and exited["launch"] == "executed" and exited["exit_code"] == 127
+    assert exited["redacted_cas"] is None and not exited["truncated"]
+    assert clipped["status"] == "retained" and clipped["spill_status"] == "available" and clipped["truncated"]
+    ref = clipped["redacted_cas"]
+    assert len(ref) == 64 and clipped["stdout_omitted"] == 4464 and clipped["stderr_omitted"] == 0
+    assert clipped["preview_stdout_omitted"] == 61440 and clipped["preview_stderr_omitted"] == 0
+    ui = Terminal(opts, "resume", capture_sid, size=(110, 30))
+    try:
+        ui.wait(b"Resumed session")
+        ui.send(b"\x0f\r")
+        result = next_frame(ui)
+        for item in (b"launch=executed", b"4464 stdout bytes omitted", b"61440 stdout bytes omitted", ref.encode()):
+            assert item in result, (item, result)
+        assert b"PlantedMarker" not in result
+        ui.send(b"q\x1b[A")
+        assert b"launch=executed" in next_frame(ui)
+        ui.send(b"\x1b[A")
+        assert b"launch=missing" in next_frame(ui)
+    finally:
+        ui.close()
+    [capture_db] = Path(home, ".local", "state", "laccolith").glob("*/journal.db")
+    with sqlite3.connect(capture_db) as conn:
+        [body] = conn.execute("SELECT content FROM cas_artifacts WHERE digest=?", (ref,)).fetchone()
+        assert "PlantedMarker" not in body and "[REDACTED]" in body
+        conn.execute("UPDATE cas_artifacts SET content='damaged' WHERE digest=?", (ref,))
+        conn.commit()
+        assert retained()[-1]["spill_status"] == "unavailable"
+        conn.execute("DELETE FROM cas_artifacts WHERE digest=?", (ref,))
+        conn.commit()
+        assert retained()[-1]["spill_status"] == "unavailable"
+        conn.execute("DELETE FROM inspection_pins WHERE id=?", (clipped["id"],))
+        conn.commit()
+        assert retained()[-1] == {"id": clipped["id"], "status": "unavailable"}
+    assert len(requests) == before
+    progress("restored command launch, native and preview loss, redacted spill and missing output passed")
+
     native_sid = rows("-p", "plan-seed", "--json")[0]["session_id"]
     (cwd / "file.txt").write_text("start")
     ui = Terminal(opts, "resume", native_sid)
@@ -772,11 +829,18 @@ assert os.read(0, 1) == bytes([3])
         assert b"1/2 done" in plan and b"1 result" in plan and b"r2" in plan, plan
         ui.send(b"r")
         ui.wait(b"Review active")
+        ui.send(b"q/verify\r")
+        ui.wait(b"Execution paused")
     finally:
         ui.close()
+    run("reexecute", native_sid, "--confirm", "--json", code=2)
     ui = Terminal(opts, "resume", native_sid)
     try:
         ui.wait(b"Resumed session")
+        ui.send(b"\x0b/verify\r")
+        ui.wait(b"Execution paused")
+        assert not any(e.get("kind", "").startswith("verification_")
+                       for e in rows("replay", native_sid, "--json"))
         ui.send(b"!touch review-leak\r")
         ui.wait(b"Execution paused")
         ui.send(b"update-file\r")
@@ -1025,10 +1089,15 @@ assert os.read(0, 1) == bytes([3])
     # a completely idle fixture server/session store.
     progress("starting main TUI seed")
     live_id = rows("-p", "begin", "--json")[0]["session_id"]
+    def session_line(sid):
+        return next(line for line in run("sessions").splitlines() if sid in line)
+
+    assert "[completed] [unowned]" in session_line(live_id)
     progress("main TUI session seeded")
     tui = Terminal(opts, "resume", live_id)
     try:
         tui.wait(b"Resumed session")
+        assert "[completed] [owned]" in session_line(live_id)
         progress("main TUI resumed")
         progress("main TUI entered")
         tui.send(b"/untrust\r")
@@ -1197,6 +1266,19 @@ assert os.read(0, 1) == bytes([3])
         worktree = next(Path(line[9:]) for line in git("worktree", "list", "--porcelain").splitlines()
                         if line.startswith("worktree ") and Path(line[9:]) != cwd)
         assert worktree != cwd and (worktree / "file.txt").read_text() == "original"
+        tui.send(b"/verify --implementation ../bad\r")
+        tui.wait(b"Use /verify")
+        tui.send(b"/verify --implementation main.ml\r")
+        tui.wait(b"Compare:", timeout=60)
+        isolated = dict(opts, cwd=worktree)
+        trace = subprocess.run([cli, "replay", "--json"], **isolated, text=True,
+                               check=True, capture_output=True).stdout
+        trace = [json.loads(line) for line in trace.splitlines()]
+        sides = [json.loads(e["payload"]) for e in trace if e.get("kind")=="verification_admitted.v1"]
+        assert [e["side"] for e in sides] == ["baseline", "candidate"], sides
+        assert all(e["implementation_paths"]==["main.ml"] for e in sides)
+        assert len({e["comparison_id"] for e in sides}) == 1
+        assert len({e["operation_id"] for e in sides}) == len(trace[-1]["evidence"]) == 2
         (worktree / "file.txt").write_text("changed")
         (worktree / "retain.private").write_text("retained")
         tui.send(b"/discard\r")
@@ -1230,6 +1312,7 @@ assert os.read(0, 1) == bytes([3])
     events = [json.loads(line) for line in reviewed.stdout.splitlines()]
     cancelled = events[0]["session_id"]
     assert events[-1]["status"] == "cancelled"
+    assert "[cancelled] [unowned]" in session_line(cancelled)
     state = json.loads(run("inspect", cancelled))
     assert state["phase"] == "cancelled" and state["pending_effects"] == 0, state
     rows("resume", cancelled, "-p", "new-prompt", "--json")
@@ -1249,6 +1332,7 @@ assert os.read(0, 1) == bytes([3])
             waiting.kill()
             waiting.communicate(timeout=5)
     assert json.loads(run("inspect", interrupted))["phase"] == "waiting_for_approval"
+    assert "[waiting_for_approval] [unowned]" in session_line(interrupted)
     before = len(requests)
     rows("resume", interrupted, "-p", "new-prompt", "--json")
     assert len(requests) == before + 1 and (cwd / "foo").exists()

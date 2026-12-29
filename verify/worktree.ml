@@ -35,33 +35,48 @@ let protect f =
   | Unix.Unix_error (e, fn, path) ->
       Error (Printf.sprintf "%s %S: %s" fn path (Unix.error_message e))
 
+type plan = {
+  path : string; revision : string; ownership_digest : string; checkout_digest : string;
+  patch_digest : string; targets : (string * (image option * image option)) list;
+}
+
+(* Production and the direct fixtures share the exact same lock, review and
+   compensation code. Only leaf operations cross the joined worker boundary.
+   Lease state, admission, settlement and callbacks stay on the owner. *)
+module Make (W : sig val worker : Sysio.worker end) = struct
+open W
+
 let git ?lock ?(limit=review_limit) ?(no_index_diff=false) cwd args =
   let run = match lock with None -> Sysio.Proc.run | Some lock -> Sysio.Proc.run_installer lock in
   let argv = Array.of_list ("git" :: "-c" :: "core.hooksPath=/dev/null" :: args) in
-  let* out = sys (run ~cwd ~argv ~timeout_ms:15000 ~max_output_bytes:limit) in
-  if out.truncated then Error "Git output exceeds the review limit"
+  let* out = sys (worker.run (fun () -> run ~cwd ~argv ~timeout_ms:15000 ~max_output_bytes:limit)) in
+  if out.capture_error then Error "Git capture incomplete"
+  else if out.truncated then Error "Git output exceeds the review limit"
   else if out.timed_out || not out.cleanup_observed then Error "Git completion unconfirmed"
+  else if out.launch<>Executed then Error "Git launch unavailable"
   else if out.exit_code = 0 || (no_index_diff && out.exit_code = 1 && out.stderr = "")
   then Ok out.stdout
   else Error (Printf.sprintf "git %s failed (exit=%d): %s"
                 (List.hd args) out.exit_code out.stderr)
 
 let with_workspace path f =
-  let* ws = sys (Sysio.open_workspace path) in
-  Fun.protect ~finally:(fun () -> ignore (Sysio.close_workspace ws)) (fun () -> f ws)
+  let* ws = sys (worker.run (fun () -> Sysio.open_workspace path)) in
+  Fun.protect ~finally:(fun () -> worker.cleanup (fun () -> ignore (Sysio.close_workspace ws))) (fun () -> f ws)
 
 let locked path f =
   with_workspace path (fun ws ->
-    Sysio.with_workspace_lock ws ~unavailable:(Error "workspace busy or locking unavailable")
+    Sysio.with_workspace_lock ~worker ws ~unavailable:(Error "workspace busy or locking unavailable")
       (fun () -> f ws))
 
 let identity path =
+  worker.run @@ fun () ->
   let st = Unix.lstat path in
   let* () = require (st.st_kind = Unix.S_DIR && Unix.realpath path = path)
       "workspace is not a canonical directory" in
   Ok (st.st_dev, st.st_ino)
 
 let registration path =
+  worker.run @@ fun () ->
   let st = Unix.lstat (path / ".git") in
   let* () = require (st.st_kind = Unix.S_REG && st.st_nlink = 1)
       "invalid linked worktree registration" in
@@ -105,6 +120,7 @@ let read ws path =
    The raw scan includes hidden, assume-unchanged and untracked files and fails
    closed on special entries and partial reads. Only Git's own marker is exempt. *)
 let snapshot ?(initial=Paths.empty) ws =
+  worker.run @@ fun () ->
   let files = ref Paths.empty and visited = ref 0 and budget = ref (256 * 1024 * 1024) in
   let rec walk dir depth =
     let* () = require (depth <= 64) "worktree too deep for complete review" in
@@ -150,9 +166,9 @@ let check_committed_tree repo revision =
   in collect Paths.empty rows
 
 let create ~repo_root ~target_dir = protect (fun () ->
-  let base_repo = Unix.realpath repo_root in
-  let path = Unix.realpath (Filename.dirname target_dir) / Filename.basename target_dir in
-  let* () = require (not (exists path) && not (String.starts_with ~prefix:(base_repo ^ "/") path))
+  let base_repo,path = worker.run (fun () -> Unix.realpath repo_root,
+    Unix.realpath (Filename.dirname target_dir) / Filename.basename target_dir) in
+  let* () = require (not (worker.run (fun () -> exists path)) && not (String.starts_with ~prefix:(base_repo ^ "/") path))
       "worktree destination must be absent and outside the repository" in
   let* () = check_root base_repo in
   locked base_repo (fun _ ->
@@ -162,7 +178,7 @@ let create ~repo_root ~target_dir = protect (fun () ->
     let* tree = check_committed_tree base_repo base_revision in
     (* Reserve an absent, private directory. Git otherwise accepts an existing
        empty directory, and may create a world-readable tree under /tmp. *)
-    Unix.mkdir path 0o700;
+    worker.run (fun () -> Unix.mkdir path 0o700);
     let* reserved = identity path in
     let* _ = git base_repo ["worktree"; "add"; "--detach"; path; base_revision] in
     let capture () =
@@ -195,6 +211,7 @@ let changes initial current =
     | _ -> Some (before, after)) initial current |> Paths.bindings
 
 let check_targets ws targets select =
+  worker.run @@ fun () ->
   each (fun (path, pair) ->
     let matches = match select pair, read ws path with
       | None, Error Sysio.Not_found -> true
@@ -203,6 +220,7 @@ let check_targets ws targets select =
     require matches (Printf.sprintf "target mismatch at %S" path)) targets
 
 let write_image root path bytes mode =
+  worker.run @@ fun () ->
   let rec ensure dir =
     if dir <> root && not (exists dir) then (ensure (Filename.dirname dir); Unix.mkdir dir 0o700)
   in
@@ -214,14 +232,14 @@ let write_image root path bytes mode =
 (* Render only the selected paths in two private directories. No `git add -N`
    or other side effect on the real index. Replay the patch in scratch first so
    changes Git cannot faithfully represent never reach approval. *)
-let render lease checkout targets f =
+let render (lease:lease) checkout targets f =
   let cleanup_failed = function
     | Ok _ -> Error "review scratch cleanup unconfirmed; inspect the result before retrying"
     | Error msg -> Error (msg ^ "; review scratch cleanup unconfirmed") in
-  Scratch.with_directory "laccolith-review-" ~cleanup_failed (fun dir ->
+  Scratch.with_directory ~worker "laccolith-review-" ~cleanup_failed (fun dir ->
     let tmp = dir.path in
     let a = tmp / "a" and b = tmp / "b" and patch_file = tmp / "review.patch" in
-    Unix.mkdir a 0o700; Unix.mkdir b 0o700;
+    worker.run (fun () -> Unix.mkdir a 0o700; Unix.mkdir b 0o700);
     let* () = each (fun (path, (before, after)) ->
       let* () = match before with
         | None -> Ok ()
@@ -235,7 +253,7 @@ let render lease checkout targets f =
       match after with
       | None -> Ok ()
       | Some current ->
-          let* bytes, mode = sys (read checkout path) in
+          let* bytes, mode = sys (worker.run (fun () -> read checkout path)) in
           let* () = require (equal current (image bytes mode)) "worktree changed during review" in
           write_image b path bytes mode;
           Ok ()) targets in
@@ -243,7 +261,7 @@ let render lease checkout targets f =
         ["diff"; "--no-index"; "--binary"; "--full-index"; "--no-renames"; "--no-prefix";
          "--no-ext-diff"; "--no-textconv"; "--"; "a"; "b"] in
     let* () = require ((patch = "") = (targets = [])) "changes not representable by Git" in
-    Out_channel.with_open_bin patch_file (fun oc -> output_string oc patch);
+    worker.run (fun () -> Out_channel.with_open_bin patch_file (fun oc -> output_string oc patch));
     let* () = if patch = "" then Ok () else
         let* _ = git a ["apply"; "--whitespace=nowarn"; patch_file] in
         with_workspace a (fun ws -> check_targets ws targets snd)
@@ -258,7 +276,7 @@ let staged cwd revision =
                       "--no-ext-diff"; "-z"; revision; "--"] in
   Ok (String.split_on_char '\000' out |> List.filter (fun s -> s <> ""))
 
-let check_index lease current =
+let check_index (lease:lease) current =
   let* paths = staged lease.path lease.base_revision in
   let* conflicts = git lease.path ["ls-files"; "--unmerged"; "-z"] in
   let* () = require (conflicts = "") "worktree has unresolved index conflicts" in
@@ -274,7 +292,7 @@ let check_index lease current =
         require (Content_digest.equal file.digest (Content_digest.of_string data)) message)
     paths
 
-let review lease checkout f =
+let review (lease:lease) checkout f =
   let* ignored = git lease.path ["ls-files"; "--others"; "--ignored"; "--exclude-standard"; "-z"] in
   let* () = require (ignored = "") "ignored files present; preserve the worktree for inspection" in
   let initial = lease.ownership.initial in
@@ -291,10 +309,6 @@ let diff lease = with_lease lease (fun _ checkout ->
 let approved expected actual =
   require (String.equal actual expected) "worktree changed since review; request a new approval"
 
-type plan = {
-  path : string; revision : string; ownership_digest : string; checkout_digest : string;
-  patch_digest : string; targets : (string * (image option * image option)) list;
-}
 let hash s = Content_digest.(to_hex (of_string s))
 let ownership_digest (lease:lease) =
   let a,b = lease.ownership.base and c,d = lease.ownership.checkout in
@@ -351,7 +365,7 @@ let validate_plan (lease:lease) checkout p =
 
 (* Reopen only for observation. No lease or installation authority escapes. *)
 let observe ~base_repo p record = protect (fun () ->
-  let base_repo = Unix.realpath base_repo in
+  let base_repo = worker.run (fun () -> Unix.realpath base_repo) in
   let* base = identity base_repo in
   let* checkout = identity p.path in
   let* registration = registration p.path in
@@ -369,7 +383,7 @@ let observe ~base_repo p record = protect (fun () ->
 
 let publish ~admit (lease:lease) ~approved_patch = protect (fun () ->
   with_workspace lease.base_repo (fun base ->
-  Sysio.with_install_lock base ~unavailable:(Error "base busy") (fun lock ->
+  Sysio.with_install_lock ~worker base ~unavailable:(Error "base busy") (fun lock ->
   locked lease.path (fun checkout ->
   let* () = validate lease in
   review lease checkout (fun targets patch patch_file ->
@@ -389,7 +403,7 @@ let publish ~admit (lease:lease) ~approved_patch = protect (fun () ->
     let* settle = admit plan in
     let install () =
       let* () = check () in
-      let* () = require (In_channel.with_open_bin patch_file In_channel.input_all = patch) "patch drift" in
+      let* () = require (worker.run (fun () -> In_channel.with_open_bin patch_file In_channel.input_all = patch)) "patch drift" in
       let* _ = apply ~lock [] in
       let* () = validate_plan lease checkout plan in
       let* () = check_targets base targets snd in
@@ -411,9 +425,13 @@ let cleanup lease approval = with_lease lease (fun _ checkout ->
         "worktree changed during cleanup" in
     let* () = validate lease in
     let* _ = git lease.base_repo (["worktree"; "remove"] @ flags @ [lease.path]) in
-    let* () = require (not (exists lease.path)) "checkout still exists; cleanup unconfirmed" in
+    let* () = require (not (worker.run (fun () -> exists lease.path))) "checkout still exists; cleanup unconfirmed" in
     lease.ownership.closed <- true;
     Ok ()))
 
 let remove lease = cleanup lease None
 let discard lease ~approved_patch = cleanup lease (Some approved_patch)
+end
+
+module Default = Make (struct let worker = Sysio.inline end)
+include Default

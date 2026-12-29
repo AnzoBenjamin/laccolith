@@ -28,6 +28,7 @@ let elf bytes =
   let offset = u64 32 and count = u16 56 in
   require (u16 54 = 56 && count <= 128) "invalid program headers";
   let segments = ref [] and dynamic = ref None and interpreter = ref None in
+  let paths = ref [] in
   for i = 0 to count - 1 do
     let h = offset + i * 56 in
     let start = u64 (h + 8) and size = u64 (h + 32) in
@@ -50,6 +51,11 @@ let elf bytes =
     | 0 ->
         let addr, base, _ = List.find (fun (addr, _, len) ->
           strings >= addr && strings - addr <= len - size) !segments in
+        List.iter (fun offset ->
+          require (offset < size) "invalid runtime search policy";
+          let path = terminated bytes (base + (strings - addr) + offset) (size - offset) in
+          require (List.for_all (function "/lib" | "/usr/lib" | "/lib64" | "/usr/lib64" -> true | _ -> false)
+                     (String.split_on_char ':' path)) "custom loader search policy") !paths;
         List.rev_map (fun index ->
           require (index < size) "invalid string table offset";
           let name = terminated bytes (base + (strings - addr) + index) (size - index) in
@@ -59,7 +65,8 @@ let elf bytes =
     | 1 -> next strings size (value () :: needed)
     | 5 -> next (value ()) size needed
     | 10 -> next strings (value ()) needed
-    | 15 | 29 | 0x6ffffefc | 0x6ffffefb | 0x7ffffffd | 0x7fffffff ->
+    | 15 | 29 -> paths := value () :: !paths; next strings size needed
+    | 0x6ffffefc | 0x6ffffefb | 0x7ffffffd | 0x7fffffff ->
         raise (Unsupported "custom loader search or audit policy")
     | _ -> next strings size needed in
   match !dynamic with

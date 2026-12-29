@@ -57,13 +57,13 @@
  (name runtime_regressions)
  (modules runtime_regressions)
  (modes native)
- (libraries laccolith_runtime laccolith_core laccolith_sys laccolith_host
-            laccolith_store laccolith_agents laccolith_provider eio_main yojson unix))
+ (libraries laccolith_runtime laccolith_core laccolith_sys laccolith_host qcheck-core
+            laccolith_store laccolith_agents laccolith_provider laccolith_verify eio_main yojson unix))
 
 (rule
  (target sync_link_flags.sexp)
  (action (with-stdout-to %{target}
-   (run sh -c "if [ \"$1\" = linux ]; then echo '(-cclib -Wl,--wrap=fsync)'; else echo '()'; fi" flags %{system}))))
+   (run sh -c "if [ \"$1\" = linux ]; then echo '(-cclib -Wl,--wrap=fsync,--wrap=read)'; else echo '()'; fi" flags %{system}))))
 
 (test
  (name mutation_regressions)
@@ -71,7 +71,7 @@
  (modes native)
  (foreign_stubs (language c) (names sync_fault))
  (link_flags (:standard (:include sync_link_flags.sexp)))
- (libraries laccolith_core laccolith_sys laccolith_store laccolith_host yojson unix eio_main))
+ (libraries laccolith_core laccolith_sys laccolith_store laccolith_host yojson unix eio_main eio eio.unix))
 
 (test
  (name verification_regressions)
@@ -131,7 +131,7 @@
 
 (rule
  (alias runtest)
- (deps native_abi.sh ../sys/laccolith_sys_stubs.c
+ (deps native_abi.sh native_faults.c ../sys/laccolith_sys_stubs.c
        ../sys/laccolith_sys.h ../sys/laccolith_sys.zig ../sys/laccolith_abi.zig
        ../sys/liblaccolith_sys.a)
  (action (chdir .. (run sh test/native_abi.sh sys/liblaccolith_sys.a))))
@@ -144,7 +144,8 @@
 
 (rule
  (alias runtest)
- (deps capability_types.sh ../lib/.laccolith_core.objs/byte/laccolith_core.cmi
+ (deps capability_types.sh ../bin/.laccolith_runtime.objs/byte/verification_job.cmi
+       ../lib/.laccolith_core.objs/byte/laccolith_core.cmi
        ../lib/.laccolith_core.objs/byte/laccolith_core__.cmi
        ../lib/.laccolith_core.objs/byte/laccolith_core__Types.cmi
        ../host/.laccolith_host.objs/byte/laccolith_host.cmi
@@ -158,7 +159,13 @@
  (name runtime_io_regressions)
  (modules runtime_io_regressions)
  (modes native)
- (libraries laccolith_runtime laccolith_sys laccolith_provider eio eio.unix eio_main threads unix))
+ (libraries laccolith_runtime laccolith_sys laccolith_host laccolith_provider eio eio.unix eio_main threads unix))
+
+(executable
+ (name cpu_benchmark)
+ (modules cpu_benchmark)
+ (modes native)
+ (libraries laccolith_runtime eio eio_main))
 
 (rule
  (alias runtest)
@@ -194,3 +201,21 @@
  (enabled_if (<> %{os_type} Win32))
  (deps macos_sign_fixture.py ../scripts/ci/macos-sign.sh)
  (action (run python3 -B %{dep:macos_sign_fixture.py} %{dep:../scripts/ci/macos-sign.sh})))
+
+(test
+ (name search_regressions)
+ (modules search_regressions)
+ (modes native)
+ (libraries laccolith_core laccolith_index laccolith_sys unix))
+
+(test
+ (name provider_contracts)
+ (modules provider_contracts)
+ (modes native)
+ (libraries laccolith_core laccolith_agents laccolith_provider yojson))
+
+(rule
+ (alias runtest)
+ (enabled_if (<> %{os_type} Win32))
+ (deps headless_contracts.py)
+ (action (run python3 %{dep:headless_contracts.py} %{exe:../bin/laccolith.exe})))

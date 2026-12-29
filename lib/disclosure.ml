@@ -12,7 +12,7 @@ let key = function 'a'..'z' | '0'..'9' | '_' | '-' -> true | _ -> false
 let sensitive name = List.mem name fields || List.mem name headers ||
   List.exists (fun suffix -> String.ends_with ~suffix name) ["_password";"_token";"_secret";"_api_key"]
 
-let redact text =
+let redact_impl ~preserve_lines text =
   let lower = String.lowercase_ascii text and len = String.length text in
   let out = Buffer.create (min len 4096) in
   let get i = if i < len then lower.[i] else '\000' in
@@ -59,9 +59,16 @@ let redact text =
         if start = last || starts start (String.lowercase_ascii marker) then (add i end_key; loop end_key)
         else (add i start; mask start last))
       else (add i end_key; loop end_key))
-  and mask _start last = Buffer.add_string out marker; loop last
+  and mask start last =
+    Buffer.add_string out marker;
+    if preserve_lines then (
+      for i = start to last-1 do if text.[i]='\n' then Buffer.add_char out '\n' done);
+    loop last
   and copy i = Buffer.add_char out text.[i]; loop (i+1) in
   loop 0
+
+let redact = redact_impl ~preserve_lines:false
+let redact_lines = redact_impl ~preserve_lines:true
 
 let terminal text =
   let out = Buffer.create (String.length text) in
@@ -75,3 +82,90 @@ let terminal text =
       else Buffer.add_utf_8_uchar out u;
       loop (i+Uchar.utf_decode_length d)) in
   loop 0
+
+let binary s = String.contains s '\000' || not (String.is_valid_utf_8 s)
+let text s = if binary s then "[binary content withheld]" else redact s
+
+let clip ~limit text =
+  let length = String.length text in
+  let rec boundary i =
+    if i>0 && i<length && Char.code text.[i] land 0xc0 = 0x80 then boundary (i-1) else i in
+  if limit>=length then text,0 else
+  let n = boundary (max 0 limit) in
+  String.sub text 0 n,length-n
+
+let abbreviate ~limit value =
+  let s,n = clip ~limit (text value) in
+  if n=0 then s else s ^ "…"
+
+let omissions label stdout stderr =
+  Printf.sprintf "[%s, %d stdout bytes omitted, %d stderr bytes omitted]" label stdout stderr
+
+let captured_streams ~stdout ~stderr =
+  Printf.sprintf "STDOUT:\n%s\nSTDERR:\n%s" stdout stderr
+
+(* An incomplete final character may be discarded only when the native layer
+   actually observed and discarded bytes. Invalid interior bytes stay binary. *)
+let capture ~omitted bytes =
+  let withheld = "[binary output withheld]" in
+  if String.contains bytes '\000' then withheld
+  else if String.is_valid_utf_8 bytes then redact bytes
+  else if omitted<=0 then withheld
+  else
+    let len = String.length bytes in
+    let rec last i =
+      if i<0 || len-i>3 then withheld
+      else if Char.code bytes.[i] land 0xc0 = 0x80 then last (i-1)
+      else
+        let d = String.get_utf_8_uchar bytes i in
+        if Uchar.utf_decode_is_valid d || Uchar.utf_decode_length d <> len-i ||
+           Char.code bytes.[i] < 0xc2 || Char.code bytes.[i] > 0xf4 then withheld
+        else
+          let prefix = String.sub bytes 0 i in
+          if String.is_valid_utf_8 prefix then redact prefix ^ " [incomplete UTF-8 character omitted]"
+          else withheld in
+    last (len-1)
+
+(* An append-only console cannot retract a partial credential. Release only
+   bytes independent of any possible continuation. Keep a short unresolved
+   suffix across chunks. After a credential introducer or assignment, let
+   the normal whole-reply filter handle quoted and multiline fields. *)
+module Stream = struct
+  type t = {mutable suffix:string; mutable withheld:bool; mutable emitted:int; mutable invalid:bool}
+  let create () = {suffix="";withheld=false;emitted=0;invalid=false}
+  let reset t = t.suffix <- ""; t.withheld <- false; t.emitted <- 0; t.invalid <- false
+  let withheld t = t.withheld
+  let introducers = "-----begin " :: "bearer " :: "bearer\t" :: prefixes
+  let candidates = Array.init 256 (fun code ->
+    List.filter (fun s -> Char.code s.[0]=code) introducers)
+  let feed t chunk =
+    if binary chunk then (t.invalid <- true; t.withheld <- true; "")
+    else if t.withheld then "" else
+    let raw = t.suffix ^ chunk in
+    let lower = String.lowercase_ascii raw and length = String.length raw in
+    let rec prefix i pattern j =
+      if j=String.length pattern then (t.withheld <- true; true)
+      else if i+j=length then true
+      else lower.[i+j]=pattern.[j] && prefix i pattern (j+1) in
+    let rec scan i =
+      if i=length then i else match lower.[i] with
+      | ':' | '=' -> t.withheld <- true; i
+      | ch ->
+          let possible = candidates.(Char.code ch) in
+          if possible<>[] && List.exists (fun p -> prefix i p 0) possible then i
+          else scan (i+1) in
+    let n = scan 0 in
+    t.suffix <- (if t.withheld then "" else String.sub raw n (length-n));
+    t.emitted <- t.emitted+n;
+    String.sub raw 0 n
+
+  let finish t ~redacted =
+    let n = t.emitted and invalid = t.invalid in
+    reset t;
+    (* The marker itself is also valid literal provider text. A split inside
+       a UTF-8 character can mark an individual chunk as invalid even if the
+       reassembled reply is valid, so use the full filter's result too. *)
+    if invalid && redacted="[binary content withheld]" then redacted
+    else if n>String.length redacted then "[incomplete text withheld]"
+    else String.sub redacted n (String.length redacted-n)
+end

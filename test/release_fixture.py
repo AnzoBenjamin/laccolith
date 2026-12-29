@@ -126,7 +126,7 @@ class Release(unittest.TestCase):
         path = directory / release.archive_name(VERSION, target)
         path.unlink(missing_ok=True)
         binary = TARGETS[binary_target or target] + bytes(64)
-        metadata = dict(profile="release", version=VERSION, target=target, sys_abi_version=5,
+        metadata = dict(profile="release", version=VERSION, target=target, sys_abi_version=6,
                         revision=REVISION, source_sha256=SOURCE, executable_sha256=release.digest(binary))
         files = {"README.md": b"install"}
         if target == WINDOWS:
@@ -187,7 +187,7 @@ class Release(unittest.TestCase):
         files = {**RUNTIME, "laccolith.exe": TARGETS[WINDOWS]}
         for name, data in files.items():
             (cli.parent / name).write_bytes(data)
-        caps = json.dumps(dict(version=VERSION, sys_abi_version=5))
+        caps = json.dumps(dict(version=VERSION, sys_abi_version=6))
         with patch.object(release, "host_target", return_value=WINDOWS), \
                 patch.object(release.subprocess, "check_output", return_value=caps), redirect_stdout(io.StringIO()):
             metadata = release.inspect_cli(cli, WINDOWS, VERSION)

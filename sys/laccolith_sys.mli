@@ -53,8 +53,13 @@ val move_nofollow :
   workspace_handle -> src_rel:string -> dst_rel:string -> (unit, sys_error) result
 
 type workspace_lock
-val with_install_lock : workspace_handle -> unavailable:'a -> (workspace_lock -> 'a) -> 'a
-val with_workspace_lock : workspace_handle -> unavailable:'a -> (unit -> 'a) -> 'a
+
+(** Joined native calls. [cleanup] must finish even on a cancelled owner.
+    Only acquisition and release run there. The body always runs on the caller. *)
+type worker = { run : 'a. (unit -> 'a) -> 'a; cleanup : (unit -> unit) -> unit }
+val inline : worker
+val with_install_lock : ?worker:worker -> workspace_handle -> unavailable:'a -> (workspace_lock -> 'a) -> 'a
+val with_workspace_lock : ?worker:worker -> workspace_handle -> unavailable:'a -> (unit -> 'a) -> 'a
 val unlink_nofollow : workspace_handle -> rel_path:string -> (unit, sys_error) result
 
 val write_atomic_nofollow :
@@ -62,6 +67,10 @@ val write_atomic_nofollow :
   rel_path:string ->
   data:string ->
   (unit, sys_error) result
+
+(** Ordinary mode of the new file observed on its descriptor before rename. *)
+val create_observed_nofollow :
+  workspace_handle -> rel_path:string -> data:string -> (int, sys_error) result
 
 val create_atomic_nofollow :
   workspace_handle ->
@@ -78,10 +87,17 @@ module Windows : sig
 end
 
 module Proc : sig
+  type launch = Executed | Setup_failed | Exec_failed | Missing | Unknown
+  val launch_name : launch -> string
+  val launch_of_name : string -> launch option
   type outcome = {
+    launch : launch;
     exit_code : int;
     timed_out : bool;
     truncated : bool;
+    stdout_omitted : int;
+    stderr_omitted : int;
+    capture_error : bool;
     cleanup_observed : bool;
     stdout : string;
     stderr : string;
@@ -100,6 +116,14 @@ module Proc : sig
     should_cancel:(unit -> bool) -> cwd:string -> argv:string array ->
     timeout_ms:int -> max_output_bytes:int -> (outcome * bool, sys_error) result
 
+  (** Linux only. Mount the embedded relay read-only inside the sandbox and
+      run the wrapper with the relay preceding the exact checker argv. The
+      one-use report pipe is independent of the checker's output and exit. *)
+  val relay_image : string option
+  val run_relay :
+    should_cancel:(unit -> bool) -> cwd:string -> argv:string array ->
+    timeout_ms:int -> max_output_bytes:int -> (outcome * bool, sys_error) result
+
   val run_pty_cancellable :
     should_cancel:(unit -> bool) -> cwd:string -> argv:string array ->
     timeout_ms:int -> max_output_bytes:int -> (outcome * bool, sys_error) result
@@ -110,6 +134,11 @@ module Proc : sig
 
   val environment : unit -> string array
   val executable : string -> string
+
+  (** Resolve the program before adding a sandbox wrapper. A lookup failure
+      has no child. A successful lookup does not prove a later exec. *)
+  val preflight : cwd:string -> string -> (string,outcome) result
+
   val run_pty :
     cwd:string ->
     argv:string array ->
@@ -120,6 +149,7 @@ end
 
 module Sqlite : sig
   type db
+  type value = Null | Text of string | Blob of string | Integer of int64 | Real of float
 
   val open_db : string -> db
   val close_db : db -> unit
@@ -128,6 +158,14 @@ module Sqlite : sig
       File databases already require this when opened. *)
   val require_wal : db -> unit
 
+  (** Reuses one statement within this call. The owner supplies the surrounding
+      transaction when the batch must commit or roll back together. *)
+  val exec_many : db -> sql:string -> rows:value array array -> unit
+  val exec_typed : db -> sql:string -> params:value array -> unit
+  val query_typed : db -> sql:string -> params:value array -> value array list
+
+  (** Compatibility interface. Results use SQLite text conversion, including
+      the historical empty string for NULL. *)
   val exec : db -> sql:string -> params:string array -> unit
   val query : db -> sql:string -> params:string array -> string array list
 end
@@ -135,6 +173,8 @@ end
 module Http : sig
   type stream_result = {
     http_status : int;
+    content_type : string option;
+    http_version : string option;
     curl_code : int;
     cancelled : bool;
     error_message : string;
@@ -142,6 +182,8 @@ module Http : sig
 
   type get_result = {
     http_status : int;
+    content_type : string option;
+    http_version : string option;
     curl_code : int;
     body : string;
     error_message : string;
@@ -156,6 +198,11 @@ module Http : sig
   val get_cancellable :
     should_cancel:(unit -> bool) -> url:string -> headers:string array ->
     timeout_ms:int -> get_result * bool
+
+  (** The callback receives response metadata before any body is decoded.
+      The normalized media type excludes parameters and is absent on error. *)
+  val post_observed : should_cancel:(unit -> bool) -> url:string -> headers:string array ->
+    body:string -> timeout_ms:int -> on_chunk:(status:int -> content_type:string option -> string -> bool) -> stream_result
 
   val post_stream :
     url:string ->

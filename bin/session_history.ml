@@ -14,7 +14,16 @@ let exchange (e : Store.journal_entry) =
       Tool_exchange {call_id=Types.Id.call id; tool_name; arguments; result}
   | _ -> raise (Workspace_state.Unsafe_state "invalid journal tool exchange")
 
-type entry = { scope : string option; item : transcript_item; cancelled : bool }
+type entry = { scope : string option; item : transcript_item; cancelled : bool; context:string }
+
+let attachment_paths prompt =
+  let suffix = "\n\n--- @" in
+  let at = String.find_all ~sub:suffix (fun i first -> min i first) prompt (String.length prompt) in
+  Disclosure_policy.attachment_paths (String.sub prompt 0 at)
+
+let latest_attachments history =
+  List.find_map (function {item=User_msg s;_} -> Some (attachment_paths s) | _ -> None) history
+  |> Option.value ~default:[]
 type history = entry list
 
 let rec drop_turn = function
@@ -44,7 +53,8 @@ let ordered_batch order exchanges =
 let extend history entries =
   let transcript = ref history and order = ref [] and items = ref [] in
   let staged = ref None and current = ref None in
-  let push item = transcript := {scope= !current; item; cancelled=false} :: !transcript in
+  let context = ref "" in
+  let push ?(context="") item = transcript := {scope= !current; item; cancelled=false;context} :: !transcript in
   let flush () =
     if !items <> [] then (
       push Step_boundary;
@@ -54,8 +64,9 @@ let extend history entries =
   List.iter (fun (e : Store.journal_entry) ->
     match e.kind with
     | "disclosure_scope.v1" -> staged := Some e.payload
+    | "prompt_context.v1" -> context := e.payload
     | "user_prompt" ->
-        flush (); current := !staged; staged := None; push (User_msg e.payload)
+        flush (); current := !staged; staged := None; push ~context:!context (User_msg e.payload); context := ""
     | "assistant_reply" ->
         (* The batch event precedes any text from the same assistant step.
            Keep its provider order until the exchanges have arrived. *)
@@ -87,7 +98,10 @@ let items ?scope history =
   let rec eligible acc = function
     | e :: rest when scope = None || e.scope = scope ->
         if scope <> None && e.cancelled then eligible acc rest
-        else eligible (e.item :: acc) rest
+        else let item = match scope,e.item with
+          | Some _,User_msg prompt -> User_msg (prompt ^ e.context)
+          | _ -> e.item in
+          eligible (item :: acc) rest
     | _ -> acc in
   eligible [] history
 

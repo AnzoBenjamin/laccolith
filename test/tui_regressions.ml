@@ -285,7 +285,7 @@ let test_inspection () =
   let patch = view `Edit (Patch ["- prior"; "+ after" ^ attack]) in
   safe_frame patch;
   check "signed applied changes" (contains patch "- prior" && contains patch "+ after");
-  let shell = view `Shell (Process {stdout="";stderr="literal **failure**" ^ attack;pty=false;truncated=true;exit_code=1;timed_out=false;cleanup=true;duration_ms=12}) in
+  let shell = view `Shell (Process {metadata=None;stdout="";stderr="literal **failure**" ^ attack;pty=false;truncated=true;exit_code=1;timed_out=false;cleanup=true;duration_ms=12}) in
   safe_frame shell;
   check "stream identity, empty output, literal bytes and truncation"
     (contains shell "stdout  (empty)" && contains shell "stderr" && contains shell "Capture truncated" &&

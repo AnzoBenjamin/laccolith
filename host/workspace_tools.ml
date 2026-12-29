@@ -2,6 +2,7 @@ open Laccolith_core.Types
 include Mutation_support
 
 type cmd_result = {
+  launch : Laccolith_sys.Proc.launch;
   duration_ms : int;
   exit_code : int;
   timed_out : bool;
@@ -10,6 +11,9 @@ type cmd_result = {
   stdout : string;
   stderr : string;
   truncated : bool;
+  stdout_omitted : int;
+  stderr_omitted : int;
+  capture_error : bool;
   inline_stdout : string;
   inline_stderr : string;
   spilled_cas : Content_digest.t option;
@@ -17,7 +21,11 @@ type cmd_result = {
 
 let snapshot ctx ~rel_path ~max_bytes =
   let* path = checked_path rel_path in
-  let* bytes, mode = native (Native.read_file_with_mode_nofollow ctx.ws_handle ~rel_path ~max_bytes) in
+  let generation = ctx.generation in
+  let ws = ctx.ws_handle in
+  let* bytes, mode = native (Native_worker.observe ~label:"read workspace file" (fun () ->
+    Native.read_file_with_mode_nofollow ws ~rel_path ~max_bytes)) in
+  if generation <> ctx.generation then Error Stale_basis else
   Ok (path, bytes, mode)
 
 let read_with_mode ctx ~rel_path ~max_bytes =
@@ -56,7 +64,7 @@ let wait_process ?should_cancel ~pty ~cwd ~argv ~timeout_ms ~max_output_bytes ()
   let run = if pty then Native.Proc.run_pty_cancellable else Native.Proc.run_cancellable in
   let worker = Eio.Fiber.fork_promise ~sw (fun () ->
     Eio.Cancel.protect (fun () ->
-      Eio_unix.run_in_systhread ~label:"approved command" (fun () ->
+      Native_worker.blocking ~label:"approved command" (fun () ->
         run ~should_cancel:(fun () -> Atomic.get stopped) ~cwd ~argv ~timeout_ms ~max_output_bytes))) in
   let request_stop () = Atomic.set stopped true in
   let await () = Eio.Promise.await_exn worker in
@@ -87,32 +95,28 @@ let run_approved_argv ?should_cancel ?operation_id ?(pty=false) ctx ~argv ~timeo
       | Ok (outcome,cancelled) ->
           let duration_ms = max 0 (int_of_float ((Unix.gettimeofday () -. started) *. 1000.)) in
           let observation : Process_record.observed =
-            {exit_code=outcome.exit_code; timed_out=outcome.timed_out;
+            {launch=Some outcome.launch; exit_code=outcome.exit_code; timed_out=outcome.timed_out;
              truncated=outcome.truncated; cleanup_observed=outcome.cleanup_observed} in
           record (if cancelled then Cancelled observation else Observed observation);
-          let redact s = if String.contains s '\000' || not (String.is_valid_utf_8 s) then
-              "[binary output withheld]" else Store.redact_secrets s in
-          let stdout = redact outcome.stdout and stderr = redact outcome.stderr in
+          let capture = Laccolith_core.Disclosure.capture in
+          let stdout = capture ~omitted:outcome.stdout_omitted outcome.stdout
+          and stderr = capture ~omitted:outcome.stderr_omitted outcome.stderr in
           let combined_len = String.length stdout + String.length stderr in
           let spilled_cas, inline_stdout, inline_stderr =
             if combined_len > inline_limit_bytes then
-              let full =
-                Printf.sprintf "STDOUT:\n%s\nSTDERR:\n%s" stdout stderr
-              in
+              let full = Laccolith_core.Disclosure.captured_streams ~stdout ~stderr in
               let cas = Laccolith_store.put_cas ctx.store ~content:full in
-              let trunc s =
-                let n = min (String.length s) (inline_limit_bytes / 2) in
-                String.sub s 0 n
-              in
+              let trunc s = fst (Laccolith_core.Disclosure.clip ~limit:(inline_limit_bytes / 2) s) in
               (Some cas, trunc stdout, trunc stderr)
             else (None, stdout, stderr)
           in
           Ok
             {
-              duration_ms; exit_code = outcome.exit_code;
+              duration_ms; launch=outcome.launch; exit_code = outcome.exit_code;
               timed_out = outcome.timed_out; cancelled;
               cleanup_observed = outcome.cleanup_observed;
-              stdout; stderr; truncated=outcome.truncated;
+              stdout; stderr; truncated=outcome.truncated; capture_error=outcome.capture_error;
+              stdout_omitted=outcome.stdout_omitted; stderr_omitted=outcome.stderr_omitted;
               inline_stdout; inline_stderr;
               spilled_cas;
             })
@@ -120,7 +124,7 @@ let run_approved_argv ?should_cancel ?operation_id ?(pty=false) ctx ~argv ~timeo
 (* Lock acquisition precedes the first basis/journal read. Recovery must never
    decide an admission is unapplied while a writer is still installing it. *)
 let guarded ctx f =
-  Native.with_workspace_lock ctx.ws_handle ~unavailable:(Error (Sys_error Native.Unavailable)) f
+  Native.with_workspace_lock ~worker:Native_worker.worker ctx.ws_handle ~unavailable:(Error (Sys_error Native.Unavailable)) f
 
 let delete_file ?expected ?operation_id ctx ~rel_path =
   guarded ctx (fun () -> Direct_mutation.remove_or_move ?expected ?operation_id ctx
@@ -151,11 +155,11 @@ module For_testing = struct
     guarded ctx (fun () -> Direct_mutation.create ~after_admission ?operation_id ctx ~rel_path ~content)
 
   let edit_files_transaction ?operation_id ~on_boundary ?inject_fail_at_index ctx edits =
-    Native.with_workspace_lock ctx.ws_handle ~unavailable:(Error Lock_unavailable)
+    Native.with_workspace_lock ~worker:Native_worker.worker ctx.ws_handle ~unavailable:(Error Lock_unavailable)
       (fun () -> Edit_transaction.run ?operation_id ~on_boundary ?inject_fail_at_index ctx edits)
 
   let reconcile_interrupted_edits ctx ~on_boundary =
-    Native.with_workspace_lock ctx.ws_handle ~unavailable:() (fun () ->
+    Native.with_workspace_lock ~worker:Native_worker.worker ctx.ws_handle ~unavailable:() (fun () ->
       let entries = journal ctx in
       Direct_mutation.recover ctx entries;
       Edit_transaction.recover ~on_boundary ctx entries)
@@ -217,7 +221,7 @@ let confirm_transaction ctx ~approval_digest (review : reviewed transaction)
 
 let apply_transaction ?operation_id ctx (approved : approved transaction) =
   if Atomic.exchange approved.consumed true then Error Review_mismatch
-  else Native.with_workspace_lock ctx.ws_handle ~unavailable:(Error Lock_unavailable)
+  else Native.with_workspace_lock ~worker:Native_worker.worker ctx.ws_handle ~unavailable:(Error Lock_unavailable)
     (fun () -> Edit_transaction.run ?operation_id ~approval:(approved.challenge, approved.images)
       ~on_boundary:ignore ctx approved.edits)
 

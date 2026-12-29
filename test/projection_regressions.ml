@@ -33,7 +33,7 @@ let closed_ids (ctx:Laccolith_host.Workspace_tools.host_ctx) =
   let proc = Process.admission ~workspace:"fixture" ~session_id:"local-process" ~id:"same"
       ~origin:Local ~pty:false ~argv:["echo";"x"] ~timeout_ms:120 ~max_output_bytes:50 in
   let pair = [Process.encode proc Admitted; Process.encode proc (Observed
-      {exit_code=0;timed_out=false;truncated=false;cleanup_observed=true})] in
+      {launch=Some Executed;exit_code=0;timed_out=false;truncated=false;cleanup_observed=true})] in
   duplicate "local-process" pair pair;
   let tx session id op =
     let row extra = Yojson.Basic.to_string (`Assoc

@@ -1,22 +1,20 @@
 open Cli_common
 
 let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith_sys.capabilities) =
-  match Laccolith_sys.Term.enter_raw () with
+  let cwd = Sys.getcwd () in
+  let initial_sid = match resume_session_id with
+    | Some s -> s | None -> Workspace_state.fresh_session "tui" in
+  let leave () = Eio.Cancel.protect (fun () -> Runtime_io.blocking Laccolith_sys.Term.leave_raw) in
+  match Runtime_io.blocking Laccolith_sys.Term.enter_raw with
   | Error e ->
       Printf.eprintf "laccolith tui unavailable: %s (requires interactive TTY)\n"
         (Laccolith_sys.error_to_string e);
       exit 2
   | Ok () ->
-      let cwd = Sys.getcwd () in
-      let initial_sid =
-        match resume_session_id with
-        | Some s -> s
-        | None -> Workspace_state.fresh_session "tui"
-      in
       let base_workspace_root = cwd in
       let active_worktree = ref (None : Laccolith_verify.Worktree.lease option) in
       let base = try open_session ~session_id:initial_sid with exn ->
-        ignore (Laccolith_sys.Term.leave_raw ()); raise exn in
+        ignore (leave ()); raise exn in
       let owner = ref base in
       let rules = Approval_rules.create () in
       let ctx_ref = ref base.ctx in
@@ -24,7 +22,7 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
       let screen = ref Laccolith_tui.Frame_diff.empty in
       let cleanup () =
         screen := Laccolith_tui.Frame_diff.empty;
-        (match Laccolith_sys.Term.leave_raw () with
+        (match leave () with
          | Ok () -> ()
          | Error _ ->
              (* stderr may be the disconnected PTY. A buffered write
@@ -80,7 +78,7 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
             let rendered, frame = Tui_model.render m in
             let next, bytes = Frame_diff.update !screen ~cols:rendered.cols ~rows:rendered.rows frame in
             if bytes <> "" then (
-              match Laccolith_sys.Term.write_sync bytes with
+              match Runtime_io.blocking (fun () -> Laccolith_sys.Term.write_sync bytes) with
               | Ok () -> screen := next
               | Error _ ->
                   (* Never accept a decision against an unobserved screen. *)
@@ -180,7 +178,8 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
           let refresh_journal (m:Tui_model.model) =
             if m.panel<>Some Journal then m else
             let ctx = !ctx_ref in
-            let _, files = build_session_prefix ~workspace_root:ctx.workspace_root in
+            let _, instructions = build_session_prefix ~workspace_root:ctx.workspace_root in
+            let files = Instruction_context.names instructions in
             let workspace = [
               "Folder",ctx.workspace_root;
               "Access",(if m.workspace_trusted then "Trusted" else "Workspace tools disabled");
@@ -238,13 +237,13 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
                          model_resolution.catalog_warning=Some "cancelled" ->
                     Some "Model discovery cancelled"
                 | Some sid ->
-                    Some
-                      (Printf.sprintf "Resumed session %s (%d entries)" sid
-                         initial.count)
+                    let instructions = Instruction_context.capture ~workspace_root:cwd in
+                    Some (Option.value ~default:(Printf.sprintf "Resumed session %s (%d entries)" sid initial.count)
+                      (Instruction_context.notice !ctx_ref instructions))
                 | None ->
                     (match model_resolution.selection_error, model_resolution.catalog_warning with
-                     | Some msg, _ -> Some ("Model discovery failed: " ^ msg)
-                     | _, Some msg -> Some ("Model context metadata unavailable: " ^ msg)
+                     | Some msg, _ -> Some ("Model discovery failed: " ^ catalog_diagnostic configured msg)
+                     | _, Some msg -> Some ("Model context metadata unavailable: " ^ catalog_diagnostic configured msg)
                      | _ when not (Workspace_state.trusted ~workspace_root:!ctx_ref.workspace_root) ->
                          Some "Workspace trust not granted; tools and project instructions withheld"
                      | _ -> None));
@@ -296,12 +295,10 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
             let route = current_route m in
             let metadata = Request_builder.find_model_metadata !model_catalog route.model in
             let scope = Disclosure_policy.scope ~workspace_root:!ctx_ref.workspace_root route in
-            let prefix, _ = build_session_prefix ~workspace_root:!ctx_ref.workspace_root in
+            let prefix, instructions = build_session_prefix ~workspace_root:!ctx_ref.workspace_root in
             let native_plan_available =
               Workspace_state.trusted ~workspace_root:!ctx_ref.workspace_root &&
-              Option.fold ~none:true
-                ~some:(fun (m : Request_builder.model_metadata) -> m.tool_calling <> Some false)
-                metadata in
+              Request_builder.effective_tools route metadata <> Some false in
             let prefix = if native_plan_available then prefix else
               {prefix with system_prompt=prefix.system_prompt ^ Checklist.instruction} in
             if route.model = "auto" then
@@ -325,9 +322,7 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
                     failed=false; result=File content})) m attached_files in
                 let live = ref m and text = Buffer.create 256 in
                 let draw () = live := draw_frame (resize !live) in
-                (* A credential prefix can be split across provider events.
-                   Keep the final word private and redact the entire prefix,
-                   including earlier lines, on each visible preview. *)
+                let filter = Laccolith_core.Disclosure.Stream.create () in
                 let safe_end = ref 0 and displayed_end = ref 0 and last_draw = ref 0. in
                 let preview ~redraw =
                   let before = !live in
@@ -365,11 +360,8 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
                 let stream (ev : Providers.normalized_event) =
                   match ev with
                   | Text_delta d ->
-                      let start = Buffer.length text in
-                      Buffer.add_string text d;
-                      String.iteri (fun i -> function
-                        | ' ' | '\t' | '\r' | '\n' -> safe_end := start + i + 1
-                        | _ -> ()) d;
+                      Buffer.add_string text (Laccolith_core.Disclosure.Stream.feed filter d);
+                      safe_end := Buffer.length text;
                       preview ~redraw:false
                   | Usage u ->
                       let input = match route.dialect, u.input_tokens with
@@ -390,6 +382,7 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
                 in
                 let reply s =
                   Buffer.clear text;
+                  Laccolith_core.Disclosure.Stream.reset filter;
                   safe_end := 0;
                   displayed_end := 0;
                   last_draw := 0.;
@@ -425,6 +418,7 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
                     status_flash=Some "Waiting for model (Esc to cancel)" };
                   draw () in
                 let result = Engine.run ~command_wait:(command_wait live) ~on_card ~on_plan ~timeouts ~metadata ~view ~ctx:!ctx_ref ~route ~scope ~prefix ~rules
+                  ~instructions ~attachments:(List.map fst attached_files)
                   ~prompt:expanded_prompt {should_cancel;stream;reply;approve;reused;tool} in
                 refresh_drawer { !live with streaming_reply=None;pending_prompt=None;
                   status_flash=Some (match result with
@@ -480,9 +474,10 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
                     let resolution = resolve_model ~fetch:(fetch_catalog_ui m) candidate in
                     match resolution.selection_error, resolution.catalog_warning with
                     | Some "cancelled", _ | _, Some "cancelled" -> failed "Provider switch cancelled"
-                    | Some ("http_401" | "http_403"), _ | _, Some ("http_401" | "http_403") ->
-                        unchanged ("Access denied for " ^ name)
-                    | Some reason, _ -> unchanged ("Model discovery failed · " ^ reason)
+                    | Some (("http_401" | "http_403") as reason), _
+                    | _, Some (("http_401" | "http_403") as reason) ->
+                        unchanged ("Access denied for " ^ name ^ " · " ^ catalog_diagnostic candidate reason)
+                    | Some reason, _ -> unchanged ("Model discovery failed · " ^ catalog_diagnostic candidate reason)
                     | _ when resolution.route.model="auto" -> unchanged "No concrete model available"
                     | None, warning ->
                         let route = resolution.route in
@@ -564,18 +559,20 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
                        | Accept -> Some "Review ended · tool approvals still apply"
                        | _ -> None in
                      refresh_drawer {panel with plan=next.plan; task_index; plan_notice=notice})
-            | Tui_model.Action_verify ->
+            | (Action_verify _ | Action_shell_escape _ | Action_undo | Action_publish | Action_discard | Action_worktree)
+                when not (Laccolith_core.Plan.permits (Result.get_ok projection).planning.plan
+                  (match action with Action_verify _ -> Verify | Action_shell_escape _ -> Execute | _ -> Mutate)) ->
+                {m with pending_action=None;status_flash=Some "Execution paused · Ctrl+T to review plan"}
+            | Tui_model.Action_verify (_::_) when !active_worktree=None ->
+                {m with pending_action=None; status_flash=Some "Implementation paths require an isolated worktree"}
+            | Tui_model.Action_verify implementation_paths ->
                 let candidate_root = Option.map (fun lease -> lease.Laccolith_verify.Worktree.path)
                   !active_worktree in
-                let job = Verify_cli.start_job jobs
-                  ~workspace_root:!ctx_ref.workspace_root
+                let job = Verify_cli.start_job jobs ~ctx:!ctx_ref ~implementation_paths
                   ~base_workspace_root ~candidate_root in
                 verification_job := Some job;
                 {m with pending_action=None; evidence=None;
                   status_flash=Some "Verify: starting · Esc or Ctrl+C cancels"}
-            | (Action_shell_escape _ | Action_undo | Action_publish | Action_discard | Action_worktree)
-               when m.plan.review ->
-                {m with pending_action=None;status_flash=Some "Execution paused · Ctrl+T to review plan"}
             | Tui_model.Action_open_providers -> provider_action m None
             | Tui_model.Action_switch_provider name -> provider_action m (Some name)
             | Tui_model.Action_open_models -> (
@@ -706,10 +703,7 @@ let run_tui ~domain_mgr ~timeouts ?provider ?resume_session_id (caps : Laccolith
                       ^ " · Esc or Ctrl+C cancels")}
                 | Some result ->
                     verification_job := None;
-                    let candidate_root = Option.map (fun lease -> lease.Laccolith_verify.Worktree.path)
-                      !active_worktree in
-                    Verify_cli.finish_job ~ctx:!ctx_ref ~base_workspace_root
-                      ~candidate_root ~refresh_drawer m result
+                    Verify_cli.finish_job ~ctx:!ctx_ref ~refresh_drawer m result
           in
           let rec loop m =
             let m_sized = poll_verification (resize m) in

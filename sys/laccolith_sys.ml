@@ -48,7 +48,7 @@ external raw_write_atomic_nofollow :
   = "caml_laccolith_sys_write_atomic_nofollow"
 
 external raw_create_atomic_nofollow :
-  int -> string -> string -> int
+  int -> string -> string -> int * int
   = "caml_laccolith_sys_create_atomic_nofollow"
 
 let decode_err = function
@@ -141,14 +141,19 @@ external raw_unlink : int -> string -> int = "caml_laccolith_sys_unlink_nofollow
 
 type workspace_lock = int option ref
 
-let with_install_lock dirfd ~unavailable f =
-  let lock = raw_try_lock dirfd in
+type worker = { run : 'a. (unit -> 'a) -> 'a; cleanup : (unit -> unit) -> unit }
+let inline = {run=(fun f -> f ()); cleanup=(fun f -> f ())}
+
+let with_install_lock ?(worker=inline) dirfd ~unavailable f =
+  let lock = worker.run (fun () -> raw_try_lock dirfd) in
   if lock < 0 then unavailable else
   let live = ref (Some lock) in
-  Fun.protect ~finally:(fun () -> live := None; ignore (raw_close_workspace lock)) (fun () -> f live)
+  Fun.protect ~finally:(fun () ->
+    live := None;
+    worker.cleanup (fun () -> ignore (raw_close_workspace lock))) (fun () -> f live)
 
-let with_workspace_lock dirfd ~unavailable f =
-  with_install_lock dirfd ~unavailable (fun _ -> f ())
+let with_workspace_lock ?worker dirfd ~unavailable f =
+  with_install_lock ?worker dirfd ~unavailable (fun _ -> f ())
 
 let mutate_path rel_path run =
   if String.contains rel_path '\000' then Error Invalid_path
@@ -181,14 +186,31 @@ let unlink_nofollow dirfd ~rel_path =
 let write_atomic_nofollow dirfd ~rel_path ~data =
   mutate_path rel_path (fun () -> raw_write_atomic_nofollow dirfd rel_path data)
 
+let create_observed_nofollow dirfd ~rel_path ~data =
+  if String.contains rel_path '\000' then Error Invalid_path
+  else match raw_create_atomic_nofollow dirfd rel_path data with
+    | 0, mode -> Ok mode
+    | rc, _ -> Error (decode_err rc)
+
 let create_atomic_nofollow dirfd ~rel_path ~data =
-  mutate_path rel_path (fun () -> raw_create_atomic_nofollow dirfd rel_path data)
+  Result.map ignore (create_observed_nofollow dirfd ~rel_path ~data)
 
 module Proc = struct
+  type launch = Executed | Setup_failed | Exec_failed | Missing | Unknown
+  let launch_name = function
+    | Executed -> "executed" | Setup_failed -> "setup_failed" | Exec_failed -> "exec_failed"
+    | Missing -> "missing" | Unknown -> "unknown"
+  let launch_of_name name =
+    List.find_opt (fun launch -> launch_name launch = name)
+      [Executed; Setup_failed; Exec_failed; Missing; Unknown]
   type outcome = {
+    launch : launch;
     exit_code : int;
     timed_out : bool;
     truncated : bool;
+    stdout_omitted : int;
+    stderr_omitted : int;
+    capture_error : bool;
     cleanup_observed : bool;
     stdout : string;
     stderr : string;
@@ -199,8 +221,8 @@ module Proc = struct
     string array ->
     int ->
     int ->
-    (bool * string array * int * (unit -> bool) option) ->
-    int * int * bool * bool * bool * string * string * bool
+    (bool * string array * int * (unit -> bool) option * Unix.file_descr option) ->
+    int * int * bool * bool * bool * string * string * bool * int * int * int * bool
     = "caml_laccolith_sys_run_process"
 
   let separator = if Sys.win32 then ';' else ':'
@@ -212,26 +234,54 @@ module Proc = struct
        (not Sys.win32 || (String.length p >= 3 && p.[1] = ':' && List.mem p.[2] ['\\';'/'])))
 
   let system_path name =
-    search_path () |> List.map (fun dir -> Filename.concat dir name)
-    |> List.find_opt (fun path ->
-      try
-        if not Sys.win32 then Unix.access path [Unix.X_OK];
-        (Unix.stat path).st_kind = Unix.S_REG
-      with Unix.Unix_error _ -> false)
+    (* Remember a refused candidate, but allow a later executable to win. *)
+    let rec search reason = function
+      | [] -> Error reason
+      | dir :: rest ->
+          let path = Filename.concat dir name in
+          let candidate =
+            try
+              if not Sys.win32 then Unix.access path [Unix.X_OK];
+              if (Unix.stat path).st_kind = Unix.S_REG then Ok path else Error Exec_failed
+            with
+            | Unix.Unix_error ((ENOENT | ENOTDIR),_,_) -> Error reason
+            | Unix.Unix_error _ -> Error Exec_failed in
+          match candidate with Ok _ -> candidate | Error reason -> search reason rest in
+    search Missing (search_path ())
 
   let resolve ~cwd name =
     if Sys.win32 then (
       let name = if Filename.extension name = "" then name ^ ".exe" else name in
-      if String.lowercase_ascii (Filename.extension name) <> ".exe" then None
-      else if not (Filename.is_relative name) then Some name
+      if String.lowercase_ascii (Filename.extension name) <> ".exe" then Error Exec_failed
+      else if not (Filename.is_relative name) then Ok name
       else if String.contains name '/' || String.contains name '\\'
-        then Some (Filename.concat cwd name)
+        then Ok (Filename.concat cwd name)
       else system_path name)
-    else if String.contains name '/' then Some name else system_path name
+    else if String.contains name '/' then Ok name else system_path name
 
   let executable name =
     resolve ~cwd:(Sys.getcwd ()) name
-    |> Option.value ~default:(if Sys.win32 then "" else "/dev/null/unavailable")
+    |> Result.value ~default:(if Sys.win32 then "" else "/dev/null/unavailable")
+
+  let launch_failure launch =
+    let exit_code,stderr = match launch with
+      | Missing -> 127,"Executable not found"
+      | Exec_failed -> 126,"Executable unavailable"
+      | _ -> invalid_arg "expected a program lookup failure" in
+    {launch;exit_code;stderr;timed_out=false;truncated=false;stdout_omitted=0;
+     stderr_omitted=0;capture_error=false;cleanup_observed=true;stdout=""}
+
+  let preflight ~cwd name =
+    match resolve ~cwd name with
+    | Error reason -> Error (launch_failure reason)
+    | Ok program ->
+        let path = if Filename.is_relative program then Filename.concat cwd program else program in
+        try
+          Unix.access path [Unix.X_OK];
+          if (Unix.stat path).st_kind=Unix.S_REG then Ok program else Error (launch_failure Exec_failed)
+        with
+        | Unix.Unix_error ((ENOENT|ENOTDIR),_,_) -> Error (launch_failure Missing)
+        | Unix.Unix_error _ -> Error (launch_failure Exec_failed)
 
   let environment () =
     let windows_base =
@@ -242,25 +292,60 @@ module Proc = struct
     Array.of_list (["PATH=" ^ String.concat (String.make 1 separator) (search_path ()); "LANG=C";
       "CI=1"; "NO_COLOR=1"; "GIT_PAGER=cat"; "GIT_TERMINAL_PROMPT=0"; "TERM=dumb"] @ windows_base)
 
-  let run_mode lock_fd pty should_cancel ~cwd ~argv ~timeout_ms ~max_output_bytes =
+  let run_mode ?report lock_fd pty should_cancel ~cwd ~argv ~timeout_ms ~max_output_bytes =
     if Array.length argv = 0 || max_output_bytes < 0 || timeout_ms <= 0 || timeout_ms > 0x7fffffff
        || String.contains cwd '\000' || Array.exists (fun s -> String.contains s '\000') argv
     then Error Invalid_path
     else
       match resolve ~cwd argv.(0) with
-      | None when Sys.win32 -> Error Not_found
-      | program ->
+      | Error reason -> Ok (launch_failure reason,false)
+      | Ok program ->
       let argv = Array.copy argv in
-      argv.(0) <- Option.value ~default:"/dev/null/unavailable" program;
+      argv.(0) <- program;
       let env = environment () in
-      let rc, exit_code, timed_out, truncated, cleanup_observed, stdout, stderr, cancelled =
-        raw_run cwd argv timeout_ms max_output_bytes (pty, env, lock_fd, should_cancel)
+      let rc, exit_code, timed_out, truncated, cleanup_observed, stdout, stderr, cancelled, launch,
+          stdout_omitted, stderr_omitted, capture_error =
+        raw_run cwd argv timeout_ms max_output_bytes (pty, env, lock_fd, should_cancel, report)
       in
       if rc = 0 then
-        Ok ({exit_code; timed_out; truncated; cleanup_observed; stdout; stderr}, cancelled)
+        let launch = match launch with
+          | 1 -> Executed | 2 -> Setup_failed | 3 -> Exec_failed | 4 -> Missing | _ -> Unknown in
+        Ok ({launch; exit_code; timed_out; truncated; cleanup_observed; stdout; stderr;
+             stdout_omitted; stderr_omitted; capture_error}, cancelled)
       else Error (decode_err rc)
 
   let run_cancellable ~should_cancel = run_mode (-1) false (Some should_cancel)
+
+  let relay_image = Relay_image.contents
+
+  (* The outer status pipe only observes the wrapper. A dedicated descriptor
+     survives that exec but closes when the relay execs the checker. Read it
+     after joining the wrapper, without ever waiting for a leaked writer. *)
+  let run_relay ~should_cancel ~cwd ~argv ~timeout_ms ~max_output_bytes =
+    if Option.is_none relay_image then Error Unavailable else
+    match Unix.pipe ~cloexec:true () with
+    | exception Unix.Unix_error _ -> Error Unavailable
+    | reader,writer ->
+      Fun.protect ~finally:(fun () -> Unix.close reader) @@ fun () ->
+      let result = Fun.protect ~finally:(fun () -> Unix.close writer) (fun () ->
+        run_mode ~report:writer (-1) false (Some should_cancel) ~cwd ~argv ~timeout_ms ~max_output_bytes) in
+      match result with
+      | Ok (({launch=Executed; _} as out),false) ->
+          let launch =
+            try
+              Unix.set_nonblock reader;
+              let bytes = Bytes.create 3 in
+              let rec read n =
+                if n=3 then Unknown else match Unix.read reader bytes n (3-n) with
+                | 0 -> (match Bytes.sub_string bytes 0 n with
+                    | "R" -> Executed | "RM" -> Missing | "RE" -> Exec_failed
+                    | "" -> Setup_failed | _ -> Unknown)
+                | count -> read (n+count) in
+              read 0
+            with Unix.Unix_error _ -> Unknown in
+          Ok ({out with launch},false)
+      | _ -> result
+
   let run_pty_cancellable ~should_cancel = run_mode (-1) true (Some should_cancel)
   let run_uninterrupted fd pty ~cwd ~argv ~timeout_ms ~max_output_bytes =
     Result.map fst (run_mode fd pty None ~cwd ~argv ~timeout_ms ~max_output_bytes)
@@ -274,23 +359,28 @@ end
 
 module Sqlite = struct
   type db
+  type value = Null | Text of string | Blob of string | Integer of int64 | Real of float
 
   external raw_open : string -> db = "caml_laccolith_sqlite_open"
   external close_db : db -> unit = "caml_laccolith_sqlite_close"
 
-  external raw_exec :
-    db -> string -> string array -> unit = "caml_laccolith_sqlite_exec"
-
-  external raw_query :
-    db -> string -> string array -> string array list
+  external raw_exec_many : db -> string -> value array array -> unit
+    = "caml_laccolith_sqlite_exec_many"
+  external raw_query : db -> string -> value array -> string array list
     = "caml_laccolith_sqlite_query"
+  external raw_query_typed : db -> string -> value array -> value array list
+    = "caml_laccolith_sqlite_query_typed"
 
   let statement sql =
     if String.contains sql '\000' then invalid_arg "invalid SQLite statement";
     sql
 
-  let exec db ~sql ~params = raw_exec db (statement sql) params
-  let query db ~sql ~params = List.rev (raw_query db (statement sql) params)
+  let exec_many db ~sql ~rows = raw_exec_many db (statement sql) rows
+  let exec_typed db ~sql ~params = exec_many db ~sql ~rows:[|params|]
+  let query_typed db ~sql ~params = List.rev (raw_query_typed db (statement sql) params)
+  let text params = Array.map (fun s -> Text s) params
+  let exec db ~sql ~params = exec_typed db ~sql ~params:(text params)
+  let query db ~sql ~params = List.rev (raw_query db (statement sql) (text params))
 
   let require db name allowed =
     match query db ~sql:("PRAGMA " ^ name) ~params:[||] with
@@ -328,6 +418,8 @@ end
 module Http = struct
   type stream_result = {
     http_status : int;
+    content_type : string option;
+    http_version : string option;
     curl_code : int;
     cancelled : bool;
     error_message : string;
@@ -335,13 +427,15 @@ module Http = struct
 
   type get_result = {
     http_status : int;
+    content_type : string option;
+    http_version : string option;
     curl_code : int;
     body : string;
     error_message : string;
   }
 
   external raw_get :
-    string -> string array -> int -> (unit -> bool) -> int * int * string * string * bool
+    string -> string array -> int -> (unit -> bool) -> int * int * string * string * bool * string * string
     = "caml_laccolith_http_get"
 
   external raw_post_stream :
@@ -349,29 +443,41 @@ module Http = struct
     string array ->
     string ->
     int ->
-    ((string -> bool) * (unit -> bool)) ->
-    int * int * bool * string = "caml_laccolith_http_post_stream"
+    ((int -> string -> string -> bool) * (unit -> bool)) ->
+    int * int * bool * string * string * string = "caml_laccolith_http_post_stream"
 
   let check_lines url headers =
     let invalid line = String.exists (function '\000' | '\r' | '\n' -> true | _ -> false) line in
     if invalid url || Array.exists invalid headers then invalid_arg "invalid HTTP URL or header"
 
+  let nonempty = function "" -> None | value -> Some value
+  let media_type raw =
+    let base = match String.index_opt raw ';' with
+      | None -> raw | Some n -> String.sub raw 0 n in
+    let base = String.trim base |> String.lowercase_ascii in
+    if String.for_all (function 'a'..'z' | '0'..'9' | '-' | '+' | '.' | '/' -> true | _ -> false) base
+    then nonempty base else None
+
   let get_cancellable ~should_cancel ~url ~headers ~timeout_ms =
     check_lines url headers;
-    let http_status, curl_code, body, error_message, cancelled =
+    let http_status, curl_code, body, error_message, cancelled, media, version =
       raw_get url headers timeout_ms should_cancel
     in
-    { http_status; curl_code; body; error_message }, cancelled
+    { http_status; curl_code; body; error_message; content_type=media_type media; http_version=nonempty version }, cancelled
 
   let get ~url ~headers ~timeout_ms =
     fst (get_cancellable ~should_cancel:(fun () -> false) ~url ~headers ~timeout_ms)
 
-  let post_stream_cancellable ~should_cancel ~url ~headers ~body ~timeout_ms ~on_chunk =
+  let post_observed ~should_cancel ~url ~headers ~body ~timeout_ms ~on_chunk =
     check_lines url headers;
-    let http_status, curl_code, cancelled, error_message =
-      raw_post_stream url headers body timeout_ms (on_chunk, should_cancel)
+    let deliver status media chunk = on_chunk ~status ~content_type:(media_type media) chunk in
+    let http_status, curl_code, cancelled, error_message, media, version =
+      raw_post_stream url headers body timeout_ms (deliver, should_cancel)
     in
-    { http_status; curl_code; cancelled; error_message }
+    { http_status; curl_code; cancelled; error_message; content_type=media_type media; http_version=nonempty version }
+
+  let post_stream_cancellable ~should_cancel ~url ~headers ~body ~timeout_ms ~on_chunk =
+    post_observed ~should_cancel ~url ~headers ~body ~timeout_ms ~on_chunk:(fun ~status:_ ~content_type:_ -> on_chunk)
 
   let post_stream = post_stream_cancellable ~should_cancel:(fun () -> false)
 end

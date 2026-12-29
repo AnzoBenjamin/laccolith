@@ -55,7 +55,7 @@ function New-Fixture($Release, $Reported = $Release, $Extra = '', $Omit = '') {
 class Fixture {
     static int Main(string[] args) {
         if (args.Length != 1 || args[0] != "--version") return 1;
-        System.Console.WriteLine("laccolith $Reported (sys-abi 5)");
+        System.Console.WriteLine("laccolith $Reported (sys-abi 6)");
         return 0;
     }
 }
@@ -63,7 +63,7 @@ class Fixture {
         & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$exe" $source
         if ($LASTEXITCODE) { throw 'Failed to compile the fixture' }
     } else {
-        [IO.File]::WriteAllText($exe, "#!/bin/sh`necho 'laccolith $Reported (sys-abi 5)'`n")
+        [IO.File]::WriteAllText($exe, "#!/bin/sh`necho 'laccolith $Reported (sys-abi 6)'`n")
     }
     foreach ($file in 'README.md', 'BUILD.json', 'libcurl-x64.dll', 'libstdc++-6.dll', 'THIRD_PARTY.txt') {
         [IO.File]::WriteAllText((Join-Path $dir $file), 'fixture')
@@ -108,7 +108,7 @@ function Test-BuiltPackage($Folder) {
             Assert-True ((Get-Item -LiteralPath (Join-Path $installed $file)).Length -gt 0) "Missing installed $file"
         }
         $caps = & (Join-Path $installed 'laccolith.exe') --capabilities --json | ConvertFrom-Json
-        Assert-True ($LASTEXITCODE -eq 0 -and $caps.version -ceq $release -and $caps.sys_abi_version -eq 5) 'Wrong CLI'
+        Assert-True ($LASTEXITCODE -eq 0 -and $caps.version -ceq $release -and $caps.sys_abi_version -eq 6) 'Wrong CLI'
         Write-Host "Installed and ran $($archive.Name) with a clean PATH"
     } finally {
         Pop-Location

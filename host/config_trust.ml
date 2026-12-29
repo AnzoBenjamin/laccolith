@@ -105,9 +105,11 @@ let validate_route route =
     Error (Parse_error "invalid route field")
   else if not (valid_reference route.credential_ref) then
     Error (Raw_secret_in_config "credential_ref")
-  else if not ((route.dialect = "supervised_cli" && valid_cli_endpoint route.base_url)
-               || valid_endpoint route.base_url) then
+  else if not (if route.dialect = "supervised_cli" then valid_cli_endpoint route.base_url
+               else valid_endpoint route.base_url) then
     Error (Parse_error "expected HTTPS, loopback HTTP, or supervised cli:/// executable endpoint")
+  else if route.dialect="supervised_cli" && route.credential_ref<>"none" then
+    Error (Parse_error "supervised bridges manage their own authentication")
   else if not (List.mem route.dialect
   ["openai_responses"; "openai_chat_completions"; "anthropic_messages"; "google_gemini";
    "vertex_gemini"; "lmstudio_native"; "bedrock_converse"; "supervised_cli"]) then
@@ -266,6 +268,7 @@ let snapshot dir path =
 let routes_of_snapshot = function None -> Ok [] | Some text -> parse_registry text
 
 let load_routes ?path () =
+  Native_worker.observe ~label:"read provider registry" @@ fun () ->
   match config_path path with
   | None -> Ok []
   | Some p when not (Sys.file_exists (Filename.dirname p)) -> Ok []
@@ -310,6 +313,7 @@ tls_verify = true
   "registry_version = 1\n" ^ String.concat "\n" (List.map render routes)
 
 let update_registry ?path transform =
+  Native_worker.run ~label:"update provider registry" @@ fun () ->
   match config_path path with
   | None -> Error (Parse_error "no absolute user config directory")
   | Some path ->
@@ -386,6 +390,7 @@ let remove_route ?path name =
         if routes = keep then Error (Parse_error "unknown route") else Ok keep)
 
 let read_workspace_file ~workspace_root ~rel_path ~max_bytes =
+  Native_worker.observe ~label:"read project configuration" @@ fun () ->
   match Laccolith_sys.open_workspace workspace_root with
   | Error e -> Error e
   | Ok handle ->
@@ -395,22 +400,12 @@ let read_workspace_file ~workspace_root ~rel_path ~max_bytes =
 
 let load_project_config_file ~workspace_root =
   match read_workspace_file ~workspace_root ~rel_path:"laccolith.toml"
-          ~max_bytes:(64 * 1024) with
+          ~max_bytes:Policy_snapshot.max_bytes with
   | Error Not_found -> Ok None
   | Error e -> Error (Parse_error (Laccolith_sys.error_to_string e))
   | Ok text -> Result.map Option.some (parse_project_config text)
 
+let applicable_instructions = Policy_snapshot.applicable
+
 let discover_instructions ~workspace_root =
-  let candidates =
-    [
-      "AGENTS.md";
-      "CLAUDE.md";
-      ".laccolith/AGENTS.md";
-    ]
-  in
-  List.filter_map
-    (fun rel ->
-      match read_workspace_file ~workspace_root ~rel_path:rel ~max_bytes:(32 * 1024) with
-      | Ok text when String.trim text <> "" -> Some (rel, text)
-      | _ -> None)
-    candidates
+  (Workspace_state.snapshot ~workspace_root).instructions |> applicable_instructions ~paths:[]

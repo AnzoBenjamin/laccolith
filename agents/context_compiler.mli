@@ -45,3 +45,9 @@ val compile_with_budget :
 val compile :
   prefix:session_prefix -> transcript:transcript_item list -> suffix:volatile_suffix ->
   token_budget:int -> compiled_prompt
+
+(** Measure the encoded body, compacting only at complete user turns. The
+    caller refuses an over-budget mandatory turn before transport admission. *)
+val fit_wire : encode:(compiled_prompt -> string) -> token_budget:int option ->
+  prefix:session_prefix -> suffix:volatile_suffix -> transcript:transcript_item list ->
+  compiled_prompt * string

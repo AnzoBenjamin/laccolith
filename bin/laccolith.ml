@@ -81,9 +81,12 @@ let main domain_mgr () =
       print_endline "Local configuration ready.";
       (match fetch_catalog route with
        | Ok models -> Printf.printf "Provider discovery available (%d model records).\n" (List.length models)
-       | Error ("http_401" | "http_403") -> print_endline "Authentication failed at provider catalog."
+       | Error ("http_401" as reason) ->
+           Printf.printf "Authentication failed at provider catalog. %s\n" (catalog_diagnostic route reason)
+       | Error "http_403" -> print_endline "Access denied at provider catalog (http_403)."
        | Error ("http_429" | "http_402") -> print_endline "Provider quota or billing rejected catalog access."
-       | Error reason -> Printf.printf "Local config ready; metadata discovery unavailable (%s).\n" (plain reason));
+       | Error reason -> Printf.printf "Local config ready; metadata discovery unavailable (%s).\n"
+           (plain (catalog_diagnostic route reason)));
   | [ "provider"; "presets" ] -> run_provider_presets ()
   | [ "provider"; "models" ] -> run_provider_models ()
   | [ "provider"; "models"; name ] -> run_provider_models ~name ()
@@ -168,19 +171,24 @@ let main domain_mgr () =
   | [ "-p"; prompt; "--json" ] | [ "--json"; "-p"; prompt ] ->
       run_headless ~prompt ~json:true ()
   | _ ->
+      if List.mem "--json" args then json_failure ~status:"configuration_error" ~reason:"invalid command arguments" ~code:2;
       prerr_endline "agent options for tui, -p, resume and reexecute: [--provider NAME] [--model-timeout-ms N] [--command-timeout-ms N]";
       prerr_endline
         "usage: laccolith [tui | init --provider P [--model M] [--output F] | trust [inspect|grant DIGEST|revoke] | inspect ID | recover ID --confirm --json | resolve ID OP --acknowledge-unknown --json | reexecute ID --confirm --json | resume [id [-p PROMPT --json [--review]]] | sessions | replay [id] [--json] | doctor | provider <list|set-default|show|capabilities|presets|models [route]|cache-probe ROUTE --model MODEL --allow-billable --json|probe [route] [--allow-billable]|add|rotate|remove> | verify [compare BASE CAND [--implementation PATH]...] [--sandbox] [--json] [cmd...] | -p <prompt|-> [--json [--review]] | --version | --capabilities [--json]]";
       exit 2
 
 let () =
-  try Eio_main.run (fun env -> Laccolith_store.with_runtime env#domain_mgr (main env#domain_mgr))
+  try Eio_main.run (fun env -> Laccolith_host.Native_worker.with_pool ~capacity:4 (fun () ->
+    Laccolith_store.with_runtime env#domain_mgr (main env#domain_mgr)))
   with
   | Exit_status status -> Stdlib.exit status
-  | Laccolith_store.Initialization_error reason ->
+  | (Laccolith_store.Initialization_error _ | Laccolith_store.Storage_error) as cause ->
     if Array.mem "--json" Sys.argv then
       print_endline {|{"schema_version":1,"event":"storage_unavailable","status":"incomplete","exit_code":6}|}
-    else Printf.eprintf "Storage unavailable. SQLite initialization failed (%s).\n" (plain reason);
+    else (match cause with
+      | Laccolith_store.Initialization_error reason ->
+          Printf.eprintf "Storage unavailable. SQLite initialization failed (%s).\n" (plain (Disclosure_policy.text reason))
+      | _ -> prerr_endline "Storage unavailable. Journal operation could not be confirmed.");
     Stdlib.exit 6
   | Session_owner.Busy _ ->
     if Array.mem "--json" Sys.argv then
@@ -188,5 +196,6 @@ let () =
     else prerr_endline "Session already active in another process";
     Stdlib.exit 6
   | Configuration_error msg | Workspace_state.Unsafe_state msg ->
+    if Array.mem "--json" Sys.argv then json_failure ~status:"configuration_error" ~reason:msg ~code:2;
     Printf.eprintf "configuration error: %s\n" (plain (Disclosure_policy.text msg));
     Stdlib.exit 2

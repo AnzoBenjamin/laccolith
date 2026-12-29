@@ -6,6 +6,11 @@ let version = Build_version.value
 
 exception Configuration_error of string
 
+let json_failure ~status ~reason ~code =
+  print_endline (Yojson.Basic.to_string (`Assoc ["schema_version",`Int 1;
+    "event",`String "turn_incomplete"; "status",`String status;
+    "reason",`String (Disclosure_policy.text reason); "exit_code",`Int code]))
+
 let saved_routes () =
   match Laccolith_host.Config_trust.load_routes () with
   | Ok routes -> routes
@@ -46,17 +51,10 @@ let project_status ~workspace_root =
           (Option.value ~default:"default" cfg.verify_profile)
     | Error e -> "blocked: " ^ Config_trust.error_to_string e
 
-let build_session_prefix ~workspace_root :
-    Laccolith_agents.Context_compiler.session_prefix * string list =
-  let trusted = Workspace_state.trusted ~workspace_root in
-  let discovered = if trusted then
-    Laccolith_host.Config_trust.discover_instructions ~workspace_root else [] in
-  let files = List.map fst discovered in
-  let instrs =
-    List.map
-      (fun (rel, body) -> Printf.sprintf "--- %s ---\n%s" rel (Disclosure_policy.text body))
-      discovered
-  in
+let build_session_prefix ~workspace_root =
+  let instructions = Instruction_context.capture ~workspace_root in
+  let trusted = Instruction_context.trusted instructions in
+  let open Laccolith_agents.Context_compiler in
   ( {
       system_prompt =
         if trusted then
@@ -67,9 +65,9 @@ let build_session_prefix ~workspace_root :
           "You are Laccolith, an evidence-first local coding assistant. Workspace tools are unavailable until the user reviews and grants trust for this workspace. Do not claim to have inspected or changed workspace files or run checks.";
       role_name = "implementer";
       tool_schemas = [];
-      trusted_instructions = instrs;
+      trusted_instructions = [];
     },
-    files )
+    instructions )
 
 type model_resolution = {
   route : Laccolith_provider.Request_builder.resolved_route;
@@ -81,6 +79,17 @@ type model_resolution = {
 
 let fetch_catalog route =
   Runtime_io.blocking (fun () -> Laccolith_provider.Request_builder.fetch_model_catalog route)
+
+(* Keep machine-readable discovery reasons stable. Render only local hints,
+   never a gateway's free-form error body or libcurl's error buffer. *)
+let catalog_diagnostic (route : Laccolith_provider.Request_builder.resolved_route) reason =
+  let hint = match reason with
+    | "transport_error(curl=7)" -> "Check that the service is running and the host and port are correct"
+    | "http_401" when not route.requires_auth ->
+        "No credential sent. Set a credential reference with provider rotate"
+    | "http_401" -> "Check the configured credential"
+    | _ -> "" in
+  if hint = "" then reason else reason ^ " · " ^ hint
 
 let resolve_model ?(fetch=fetch_catalog) (route : Laccolith_provider.Request_builder.resolved_route) =
   let open Laccolith_provider.Request_builder in

@@ -120,7 +120,7 @@ param(
         Expand-Laccolith $archive $prefix $stage
         $cli = Join-Path $stage 'laccolith.exe'
         $reported = & $cli --version
-        if ($LASTEXITCODE -ne 0 -or "$reported" -cne "laccolith $Version (sys-abi 5)") {
+        if ($LASTEXITCODE -ne 0 -or "$reported" -cne "laccolith $Version (sys-abi 6)") {
             throw "Cannot run Laccolith $Version. Check the package and runtime libraries."
         }
 

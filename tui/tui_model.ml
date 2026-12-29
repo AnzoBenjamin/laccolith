@@ -62,6 +62,14 @@ let execute_slash_command m cmd =
   else if String.starts_with ~prefix:"/provider " cmd then
     select_provider m (String.sub cmd 10 (String.length cmd - 10) |> String.trim)
   else if cmd="/provider" then {m with pending_action=Some Action_open_providers}
+  else if String.starts_with ~prefix:"/verify " cmd then
+    let rec paths acc = function
+      | [] when acc<>[] -> {m with pending_action=Some (Action_verify (List.rev acc))}
+      | "--implementation"::path::rest when
+          Result.is_ok (Laccolith_core.Types.Rel_path.of_string path) &&
+          String.is_valid_utf_8 path && Laccolith_core.Disclosure.redact path=path -> paths (path::acc) rest
+      | _ -> {m with status_flash=Some "Use /verify --implementation relative/path [--implementation ...]"} in
+    paths [] (String.split_on_char ' ' cmd |> List.tl |> List.filter ((<>) ""))
   else if cmd="/plan review" then plan_action m Tasks.Review
   else if cmd="/plan clear" then plan_action m Tasks.Clear
   else if String.starts_with ~prefix:"/plan add " cmd then
@@ -77,7 +85,7 @@ let execute_slash_command m cmd =
 let before_action m = function
   | Action_open_providers | Action_switch_provider _
   | Action_show _ | Action_plan _ | Action_open_models | Action_trust | Action_untrust | Action_revoke -> m
-  | Action_undo | Action_verify | Action_rewind | Action_fork | Action_worktree
+  | Action_undo | Action_verify _ | Action_rewind | Action_fork | Action_worktree
   | Action_publish | Action_discard | Action_shell_escape _ -> {m with evidence=None}
 
 let filter_history m query =
@@ -342,7 +350,8 @@ let handle_event m (ev : Input_parser.event) =
               | Some (name,_) -> name | None -> "") in
         let cmd = if String.starts_with ~prefix:"/" query then query else "/" ^ query in
         if String.starts_with ~prefix:"/" query || List.mem_assoc cmd commands ||
-           String.starts_with ~prefix:"/model " cmd || String.starts_with ~prefix:"/provider " cmd then
+           String.starts_with ~prefix:"/model " cmd || String.starts_with ~prefix:"/provider " cmd ||
+           String.starts_with ~prefix:"/verify " cmd then
           execute_slash_command m cmd
         else (match filter_commands query with
           | [one, _] -> execute_slash_command m one

@@ -1,9 +1,13 @@
-(** The session owns CPU-heavy verification jobs. Leaving the scope requests
-    cancellation and waits for every worker before returning to the caller. *)
+(** The session owns a lazily started one-domain executor. Leaving the scope
+    requests cancellation and joins every submitted worker. A job cancelled
+    before dispatch resolves with [Eio.Cancel.Cancelled]. Running work polls
+    [should_cancel] and retains its result for the owner's settlement. *)
 type jobs
 type 'a job
 
 val with_jobs : _ Eio.Domain_manager.t -> (jobs -> 'a) -> 'a
+val start_owner : jobs -> (should_cancel:(unit -> bool) -> 'a) -> 'a job
+val compute : jobs -> (unit -> 'a) -> 'a
 val start : jobs -> (should_cancel:(unit -> bool) -> 'a) -> 'a job
 val start_io : jobs -> (should_cancel:(unit -> bool) -> 'a) -> 'a job
 val cancel : 'a job -> unit

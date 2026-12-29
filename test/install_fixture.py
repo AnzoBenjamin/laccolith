@@ -57,7 +57,7 @@ class Installer(unittest.TestCase):
     def release(self, version="1.2.3", target="linux-x86_64", *, extra=False, reported=None, link=False):
         prefix = f"laccolith-{version}-{target}"
         self.archive = self.root / f"{prefix}.tar.gz"
-        binary = f'#!/bin/sh\n[ "$1" = --version ] || exit 1\necho "laccolith {reported or version} (sys-abi 5)"\n'
+        binary = f'#!/bin/sh\n[ "$1" = --version ] || exit 1\necho "laccolith {reported or version} (sys-abi 6)"\n'
         files = {"laccolith": binary.encode(), "BUILD.json": b"{}", "README.md": b"docs"}
         if extra:
             files["../escape"] = b"wrong"
@@ -168,7 +168,7 @@ class Installer(unittest.TestCase):
                                 env=self.env, cwd=self.root, capture_output=True, text=True, check=True, timeout=15)
         capabilities = json.loads(result.stdout)
         self.assertEqual(capabilities["version"], version)
-        self.assertEqual(capabilities["sys_abi_version"], 5)
+        self.assertEqual(capabilities["sys_abi_version"], 6)
         print(f"Installed and ran {archive.name} from PATH")
 
     def test_bad_inputs_do_not_download(self):

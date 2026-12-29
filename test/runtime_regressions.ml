@@ -292,7 +292,7 @@ let plan_context () =
 let check_attempts root =
   let open Verification_job in
   let module Plan = Laccolith_core.Plan in
-  let profile = ok (Check.profile_of_args ["/bin/true"]) in
+  let profile = ok (Check.profile_of_args ["/usr/bin/true"]) in
   let request ctx id = ok (Attempt.request ctx ~side:Single ~comparison:None
     ~paths:[] ~receipt_id:(Id.receipt id) ~cwd:root ~profile ~require_sandbox:false
     ~postimage_digest:(Check.workspace_tree_digest ~root)) in
@@ -318,7 +318,7 @@ let check_attempts root =
     let grant = ok (Attempt.admit token) in
     once "admission alias accepted" (fun () -> Attempt.admit token);
     check "new check dispatched with a pending effect" (Result.is_error (Attempt.admit (request ctx "next")));
-    profile.argv.(0) <- "/bin/false";
+    profile.argv.(0) <- "/usr/bin/false";
     let execution,r = ok (execute grant) in
     check "execution arguments changed after admission" (r.exit_code=0);
     once "admitted check executed twice" (fun () -> execute grant);
@@ -336,7 +336,7 @@ let check_attempts root =
 
 let cancelled_comparison side root =
   let open Verification_job in
-  let profile = ok (Check.profile_of_args ["/bin/true"]) in
+  let profile = ok (Check.profile_of_args ["/usr/bin/true"]) in
   let stopped = Atomic.make false in
   let id = Check.new_receipt_id () in
   let result = session root (fun ctx ->

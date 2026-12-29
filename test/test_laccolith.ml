@@ -259,7 +259,7 @@ let test_laccolith_sys () =
   check "missing command on PATH" (launch "/tmp" "laccolith-missing-command" [] Missing);
   check "failed exec" (launch "/tmp" "/tmp" [] Exec_failed);
   check "missing absolute executable" (launch "/tmp" "/laccolith/missing" [] Missing);
-  check "failed child chdir" (launch "/laccolith/absent" "/bin/true" [] Setup_failed);
+  check "failed child chdir" (launch "/laccolith/absent" "/usr/bin/true" [] Setup_failed);
   let previous = Sys.getenv "PATH" in
   let dir = Filename.temp_dir "lac-launch-" "" in
   let tool = Filename.concat dir "true" in
@@ -270,7 +270,7 @@ let test_laccolith_sys () =
     check "a nonexecutable PATH candidate is distinct from a missing program"
       (launch dir "true" [] Exec_failed && match Laccolith_sys.Proc.preflight ~cwd:dir "true" with
          | Error result -> result.launch=Exec_failed | Ok _ -> false);
-    Unix.putenv "PATH" (dir ^ ":/bin");
+    Unix.putenv "PATH" (dir ^ ":/usr/bin");
     check "search continues past an unusable PATH entry" (launch dir "true" [] Executed);
     Unix.chmod tool 0o700;
     check "existing program with absent interpreter failed to exec" (launch dir tool [] Exec_failed));

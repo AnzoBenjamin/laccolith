@@ -33,14 +33,14 @@ let sandbox_checks root =
      | Sandbox.Unavailable _ -> true
      | backend -> Printf.eprintf "Injected backend result: %s\n%!" (Sandbox.backend_to_string backend); false);
   check "run_sandboxed independently rejects an unqualified injected backend"
-    (match Sandbox.run_sandboxed ~backend:injected ~policy ~argv:[| "/bin/true" |]
+    (match Sandbox.run_sandboxed ~backend:injected ~policy ~argv:[| "/usr/bin/true" |]
              ~timeout_ms:1000 ~max_output_bytes:1024 () with
      | Error (`Unavailable _) -> true
      | Ok _ | Error (`Sys _) | Error `Cancelled | Error (`Cleanup_unconfirmed _) -> false);
   check "immutable execution rejects a substitute wrapper"
     (match Sandbox.run_dune ~should_cancel:(fun () -> false)
              ~bin:"/usr/bin/true" ~source:workspace_root ~image:workspace_root ~scratch:workspace_root
-             ~argv:["/bin/true"] ~timeout_ms:1000 ~max_output_bytes:1024 with
+             ~argv:["/usr/bin/true"] ~timeout_ms:1000 ~max_output_bytes:1024 with
      | Error (`Unavailable _) -> true
      | Ok _ | Error (`Sys _) | Error `Cancelled | Error (`Cleanup_unconfirmed _) -> false);
   let backend = Sandbox.detect () in
@@ -447,6 +447,13 @@ let comparison root =
       check "unfinished sandbox qualification cannot prove an improvement"
         (match cmp.verdict with Inconclusive _ -> true | _ -> false)
   | Bwrap _ ->
+      if cmp.verdict <> Improved then (
+        let report side result =
+          Printf.eprintf "%s: %s (exit %d) %s\n%!" side
+            (Evidence.status_to_string result.decision.status) result.exit_code result.stderr in
+        Printf.eprintf "Dune comparison: %s\n%!" (comparison_verdict_to_string cmp.verdict);
+        report "baseline" cmp.baseline;
+        Option.iter (report "candidate") cmp.candidate);
       check "actual dune test run on declared implementation change"
         (cmp.same_scope && cmp.verdict = Improved
          && replay_matches cmp.baseline.receipt cmp.baseline.replay

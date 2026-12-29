@@ -440,7 +440,9 @@ let comparison root =
   both (fun dir -> write (dir / "dune") "(rule (alias runtest) (enabled_if false) (action (run true)))\n");
   let disabled = compare dune in
   check "disabled aliases cannot preserve a pass" (match disabled.verdict with Inconclusive _ -> true | _ -> false);
-  both (fun dir -> write (dir / "dune") "(rule (alias runtest) (deps check.sh main.ml) (action (run sh check.sh)))\n");
+  both (fun dir ->
+      write (dir / "dune") "(rule (alias runtest) (deps check.sh main.ml) (action (run sh check.sh)))\n";
+      write (dir / "check.sh") "ocamlmklib -version && grep -qx pass main.ml\n");
   let cmp = compare dune in
   (match Sandbox.detect () with
   | Cleanup_unconfirmed _ ->

@@ -73,7 +73,7 @@ let capture ~native_build ~zig ~python ~checker ~launcher = guard (fun () ->
       if macos then macho bytes
       else if String.starts_with ~prefix:"#!" bytes then (
         let exe = String.sub bytes 2 (String.index bytes '\n'-2) |> String.trim in
-        require (List.mem exe ["/bin/sh";"/bin/bash";"/usr/bin/env"] ||
+        require (List.mem exe ["/bin/sh";"/usr/bin/sh";"/bin/bash";"/usr/bin/env"] ||
           (Filename.dirname exe=Filename.dirname launcher &&
            String.starts_with ~prefix:"ocamlrun" (Filename.basename exe))) "unsupported interpreter";
         require (exe<>target) "recursive interpreter";
@@ -151,10 +151,13 @@ let capture ~native_build ~zig ~python ~checker ~launcher = guard (fun () ->
   if not macos && native_build then (
     List.iter (fun name -> tree (stdlib / name) ("/usr/lib/ocaml" / name))
       ["caml";"stublibs";"threads";"unix";"str";"dynlink";"runtime_events";"compiler-libs"];
+    (* opam's OCaml 5.5 bytecode launchers use the system sh and look
+       beside the script for the versioned runtime before trying PATH. *)
+    tool "dirname";
     List.iter (fun name ->
       let path = bin / name in
       if Sys.file_exists path then binary path ("/tools" / name))
-      ["ocamlmklib";"ocamlobjinfo";"ocamldep.opt";"ocamlmklib.opt";"ocamlobjinfo.opt"];
+      ["ocamlrun-a100";"ocamlmklib";"ocamlobjinfo";"ocamldep.opt";"ocamlmklib.opt";"ocamlobjinfo.opt"];
     (* Only installed package data from the switch containing Dune is in
        scope. Never mount the switch, the caller's PATH or a home directory. *)
     let packages = Filename.dirname (Filename.dirname (Unix.realpath checker)) / "lib" in

@@ -2,6 +2,12 @@
 
 Research date: 2026-12-26
 
+Boundary descriptions refreshed 2026-12-28. The
+[orchestration contract](../architecture/orchestration.md) and later ADRs take
+precedence over this research review. The full product below includes targets;
+consult the [implementation audit](../roadmap/implementation-audit.md) for
+implemented and qualified scope.
+
 This review examines the complete Laccolith product. It keeps the feature set
 from Openbuff, the toolchain verification program, and the strongest coding CLI
 patterns, then checks whether each feature has a clear boundary, authority
@@ -15,7 +21,7 @@ worktrees, plugins, or the full role model from the product.
 
 | Decision | Review | Clarified decision |
 |---|---|---|
-| OCaml 5 as the host language | Fits the typed domain model, pure reducers, and protocol state machines, but pure OCaml carries heavy FFI/ecosystem risk for OS primitives, HTTP/TLS/proxies, and cross-platform TUIs. | Use **OCaml 5 + Zig (`laccolith-sys`)** linked into one native binary (ADR-001, ADR-009). OCaml owns ~85% (domain/policy/reducer/agents); Zig owns ~15% (OS syscalls, PTY/sandbox, VT cell buffer, `zig cc` `sqlite3`/`libcurl`/`tree-sitter`). |
+| OCaml 5 as the host language | Fits typed domain models, pure reducers and protocol state machines; native I/O still needs explicit lifetime and blocking contracts. | Use OCaml for domain/policy/scheduling and Zig/C inside `laccolith-sys` for native operations, runtime glue and library/platform bindings. No language ratio is a goal (ADR-027/030/037). |
 | Custom OCaml effects as the main agent protocol | Process-local continuations cannot survive crashes or binary upgrades cleanly. | Commit to an **explicit pure state machine** (`run_state -> event -> run_state * command list`) over versioned commands and events (ADR-010). Reserve OCaml 5 effects for Eio at the host edge. |
 | GADTs for every tool and event | Strong for internal request/result coupling, awkward for external codecs and schema migration. | Use ordinary versioned ADTs for commands, results, events, and plugin messages. Use small internal GADTs where they remove a real class of mistakes. |
 | Abstract capabilities | Correct boundary, but OCaml cannot enforce affine or single use capabilities. | Capabilities are opaque host issued leases with scope, basis, owner, expiry, and revocation. Every side effect rechecks them. |
@@ -31,7 +37,7 @@ worktrees, plugins, or the full role model from the product.
 | Repository graph index | Needed for large repositories, impact analysis, retrieval, and reverse consumer lookup. A graph must not be trusted before its producer coverage is known. | Build a path and metadata baseline, then structural outlines, imports, symbols, graph relations, incremental generations, language producers, and freshness reporting. Partial graphs remain partial. |
 | Toolchain verification | The complete assurance program is part of the product. It is larger than ordinary test execution and must retain honest maturity states. | Keep versioned plans, candidate staging, baseline/candidate comparison, bounded investigation, witness replay, formal adapters, polyglot profiles, and evidence reduction. Each profile earns planned, scaffolding, working, accepted, and shipped status independently. |
 | MCP, browser, and plugins | These expand useful reach and external target risk. A native plugin can escape the host policy. | Keep all extension families. Use supervised processes and explicit grants first. Add MCP, browser, and WASM through qualified adapters. Treat Dynlink as trusted in process loading only. |
-| TUI | The TUI is a core product surface and must show the same truth as headless mode. `Notty` is POSIX-oriented and `Lambda-term` couples to Lwt. | Build `laccolith-tui` as pure OCaml layout/diff state rendered through a thin Zig VT/ConPTY cell buffer in `laccolith-sys` (supporting resize, bracketed paste, Unicode width, synchronized output, and Kitty keyboard protocol). |
+| TUI | The TUI must show the same truth as headless mode and keep its native boundary qualified. | Current layout/row comparison is OCaml and synchronized output is C. A Zig VT/ConPTY cell buffer remains a separate target (ADR-027/030). |
 | Linux, macOS, and Windows | Full support is a long-term goal, but Windows + Eio/ConPTY/Job Objects lags POSIX. Platform capability cannot be inferred from another host. | Tier platforms honestly: **Linux and macOS are Tier 1**; **Windows uses WSL2 first**, with native Windows promoted to Tier 1 only after an independent qualification spike passes. |
 | No public SDK | Correct for a BYOK coding CLI while internal protocols are still changing. | Expose stable headless JSON commands and versioned event schemas. Keep OCaml libraries internal until a concrete extension consumer justifies a public package. |
 
@@ -51,6 +57,11 @@ reviewer evaluates current postimages and evidence. The archivist proposes
 memory records through an extraction outbox. These are separate responsibilities
 with different authority, but they share the same run, command, journal, and
 recovery contracts.
+The orchestration contract makes that target compositional: small core task
+reducers, one session owner, explicit child lifecycle/join events, shared
+resource admission and child allocations carved from the parent's budget.
+Concurrent reads and exclusive mutations follow declared workspace access
+rules. Report receipt cannot establish cleanup or verification by itself.
 
 ### Semantic memory
 

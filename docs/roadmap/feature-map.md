@@ -27,6 +27,14 @@ paths from outstanding qualification work through Phase 6.
   shell escape, `@file` fuzzy completion, image attachments, and stdin piping.
 - Plan, inspect, run, verify, investigate, review, replay, context, provider,
   trust, worktree, and session controls.
+- [Planned session discovery](production-workplan.md#before-phase-7) with
+  searchable local and global views, meaningful titles, rename, new session,
+  last active conversation and confirmed reopening of the original workspace.
+- Editable follow-up queue, steering at safe boundaries, pause and resume,
+  and structured questions kept separate from approvals.
+- [Later terminal controls](production-workplan.md#later-milestone-deliverables)
+  for searchable help, prompt history, drafts, external editing, attachment
+  review, copying, themes, notifications and reusable slash commands.
 - Risk-based policy with argv-only execution or shell AST permission validation
   for reads, writes, process execution, remote targets, credential use,
   publication, and extension installation.
@@ -36,20 +44,36 @@ paths from outstanding qualification work through Phase 6.
 
 ## Agent runtime
 
+This is target scope. [Orchestration](../architecture/orchestration.md) defines
+scheduling and task contracts; the [audit](implementation-audit.md) identifies
+implemented behavior. Concurrent dispatch and subagents have separate gates.
+
 - Explicit multi-step run hierarchy (`Session -> Turn -> Step -> Command / Attempt`) over
   a pure state machine with mixed-approval parallel tool batch handling.
 - Stable call correlation and dependency order, bounded concurrency, shared
   request and token budgets, and explicit outcomes on budget exhaustion.
+- Small task/supervisor reducers with durable admission, report, cleanup,
+  settlement and join; stale-generation and duplicate reports cannot reopen work.
+- Explicit read/write/command conflict rules, separate worktrees for parallel
+  edits, provider-ordered results and fair bounded resource queues.
 - Core built-in toolset: `read_file`, `edit_file` (structured search/replace
   and anchored patches), `create_file`, `delete_file`, `move_file`, `glob`,
   `list_dir`, `grep`, `run_command` (PTY/pipe + spill-to-CAS), `ask_user`, and
   `web_fetch`.
+- Multi-range and symbol reads, scoped search with pagination, and bounded
+  retrieval of retained command output. Managed development processes expose
+  readiness, logs, interactive input, cancellation and cleanup.
+- Offline `/context` inspection, pinned requirements and decisions, selective
+  tool-result exclusion and manual or automatic semantic compaction.
 - Scout, planner, implementer, verifier, investigator, reviewer, and archivist
   roles interpreted by one run engine.
 - Prompt and programmatic roles with declared tools, context budgets, evidence
   obligations, and authority limits.
-- Authenticated subagents with bounded context, independent budgets, parent
-  owned cancellation, typed reports, and no authority minting.
+- Authenticated subagents with bounded context, parent-budget suballocations,
+  parent-owned cancellation, typed reports and no authority minting.
+- Atomic reservations and once-per-attempt usage settlement; unresolved
+  liability survives cancelled or abandoned continuations. Execution permits
+  are separate from durable budgets, and approval waits hold no worker slot.
 - Prefix-stable context compiler (immutable session prefix, append-only
   transcript, volatile suffix) with hierarchical `AGENTS.md` / `CLAUDE.md`
   discovery, pre-dispatch token counting, semantic compaction preserving
@@ -62,6 +86,11 @@ paths from outstanding qualification work through Phase 6.
 
 ## Workspace and change authority
 
+- [Turn checkpoints and selective review](production-workplan.md#alongside-phase-7)
+  for restoring files or conversation, inspecting cumulative and per-turn
+  diffs, and reviewing individual files, hunks and revised proposals.
+- Git status, history, branching, review and explicitly approved commits.
+  Multiple workspace roots retain independent trust and execution scopes.
 - Workspace identity, trust inspection, digest-pinned grants, revocation,
   dirty state, expiring leases and worktree ownership.
 - Private host state outside repository control, protected paths and
@@ -80,6 +109,9 @@ paths from outstanding qualification work through Phase 6.
 
 ## Repository intelligence
 
+- [Impact analysis and retrieval evaluation](production-workplan.md#repository-impact-and-retrieval-quality)
+  across callers, related tests, Git changes, build targets, generated sources
+  and diagnostics. Explain ranking and expose indexing resource limits.
 - Ignored path discovery, file metadata and language classification, text,
   documentation and script search, structural outlines, import resolution,
   symbol definitions and references, call and dependency graphs, and language
@@ -91,7 +123,7 @@ paths from outstanding qualification work through Phase 6.
 - Incremental updates for edits, creates, deletes, renames, branch changes and
   ignore-rule changes, with watcher invalidation, overflow recovery, and a
   full-scan comparison path.
-- A durable index namespace with file metadata, symbols, relations, producer
+- A rebuildable workspace index database with file metadata, symbols, relations, producer
   receipts, codemap projections, and generation-scoped retrieval cache entries.
   Exact source bodies use a separate private retention policy from redacted
   observation artifacts.
@@ -108,6 +140,8 @@ paths from outstanding qualification work through Phase 6.
 
 ## Verification and toolchains
 
+- Agent requests for host-admitted project verification, receipt inspection
+  and comparable baseline/candidate results.
 - Versioned verification plans, typed DAGs, input manifests, tool profiles,
   attempts, artifacts, claims, witnesses, comparisons, decisions, and receipts.
 - Native project profiles for tests, builds, linters, formatters, compilers,
@@ -125,6 +159,16 @@ paths from outstanding qualification work through Phase 6.
 
 ## Providers and BYOK
 
+- [Planned reasoning effort](provider-and-setup-plan.md#reasoning-effort)
+  with route/model preferences, session and CLI overrides, supported-level
+  selection, HUD feedback and explicit unavailable states.
+- [Planned manual model limits](provider-and-setup-plan.md#manual-model-limits)
+  for the context window, maximum output, local working budget and automatic
+  compaction threshold. Show which limits came from the user or provider
+  and which are estimates or unknown.
+- [Provider management](provider-and-setup-plan.md#provider-management-and-handoff)
+  with saved compatibility profiles, route editing, health measurements,
+  reviewed context handoff, usage reporting and configurable spending limits.
 - Native OpenAI Responses and Chat Completions routes.
 - Native Anthropic Messages route and explicitly declared Anthropic OpenAI
   compatibility route.
@@ -143,11 +187,14 @@ paths from outstanding qualification work through Phase 6.
   deletion, and headless CI setup.
 - One named route registry, per-purpose defaults,
   distinct metadata and billable probes, and explicit destination changes.
-  Four native wire dialects are implemented: OpenAI Responses, OpenAI Chat
-  Completions, Anthropic Messages and Gemini. Azure, OpenRouter and Anthropic
-  compatibility reuse those dialects with narrower route-specific
-  qualification. Bedrock signing, Vertex identity, native LM Studio and
-  supervised CLI bridges are unavailable. See the
+  Eight paths have local fixtures. They cover OpenAI Responses, OpenAI Chat
+  Completions, Anthropic Messages, Gemini, Vertex Gemini, Bedrock ConverseStream,
+  supervised CLI bridges and LM Studio REST v1. The native LM Studio path
+  accepts one text message with `store=false` and no client tools. Bridge
+  discovery checks executable availability without generation. See the
+  [local A12 and A13 controls](phase-6-remediation.md#high-priority-findings).
+  Azure, OpenRouter and compatibility routes share dialects with narrower
+  route-specific qualification. See the
   [route qualification matrix](provider-and-setup-plan.md#route-qualification-matrix).
 
 ## External tools and extensions
@@ -166,9 +213,10 @@ paths from outstanding qualification work through Phase 6.
 - SQLite journal on a dedicated single-writer Eio domain (WAL mode) with schema
   migrations, projections, snapshots, retention, orphan cleanup, idempotency,
   and recovery receipts.
-- Separate durable namespaces for sessions/effects, repository index facts,
-  codemap projections, retrieval caches, and governed memory. Index and memory
-  writes use the same host-owned writer but keep their domain models separate.
+- [Independent databases](../architecture/decisions.md#adr-046--session-discovery-and-independent-databases)
+  for global discovery, workspace journals, source-derived indexes, project
+  memory and user memory. Share the host-owned writer and keep tool payloads
+  out of discovery and indexing.
 - Content-addressed bounded artifacts (CAS) with private selectors, large tool
   output spilling, and redacted persistence. Repository source artifacts are
   governed by an explicit private retention and disclosure policy; redacted
@@ -178,11 +226,17 @@ paths from outstanding qualification work through Phase 6.
 - Exclusive session resumption, crash reconciliation, rejection of unsupported
   state, storage exhaustion handling and a release-time upgrade policy.
 - Separate `resume`, `replay`, `reexecute`, and `inspect` operations.
+- Session archiving, deletion, redacted Markdown and JSON export, disk
+  usage inspection, selective cleanup and reviewable diagnostic bundles.
 - Local structured diagnostics, timing, resource counters, cleanup outcomes,
   and explicit user export. No hidden telemetry.
 
 ## Release qualification
 
+- [Baseline agent evaluations](production-workplan.md#9-baseline-agent-evaluations)
+  before indexing, paired retrieval comparisons in Phase 7 and an expanded
+  release corpus. User-facing version and compatibility checks cover updates
+  and rollback.
 - Tiered platform qualification: Linux and macOS as Tier 1; Windows via WSL2
   first, with native Windows promoted to Tier 1 only after passing its
   independent qualification suite.

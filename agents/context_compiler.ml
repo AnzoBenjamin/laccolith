@@ -33,7 +33,7 @@ type compiled_prompt = {
   compacted_count : int;
 }
 
-(* Conservative ~4 chars/token estimator for pre-dispatch budget checks *)
+(* Local four-byte heuristic, never a provider token count. *)
 let estimate_tokens s = (String.length s + 3) / 4
 
 let render_prefix p =
@@ -49,12 +49,6 @@ let render_prefix p =
       Buffer.add_string buf instr;
       Buffer.add_char buf '\n')
     p.trusted_instructions;
-  List.iter
-    (fun schema ->
-      Buffer.add_string buf "[TOOL] ";
-      Buffer.add_string buf schema;
-      Buffer.add_char buf '\n')
-    p.tool_schemas;
   Buffer.contents buf
 
 let item_tokens = function
@@ -94,7 +88,12 @@ let compact_to_budget ~budget ~fixed_tokens transcript =
 
 let compile_with_budget ~token_budget ~prefix ~transcript ~suffix =
   let prefix_text = render_prefix prefix in
-  let p_digest = Content_digest.of_string prefix_text in
+  (* Length framing binds schema bytes without copying the declarations into
+     the system message. The provider serializes its native tools separately. *)
+  let framed = Buffer.create 512 in
+  List.iter (fun s -> Printf.bprintf framed "%d:%s" (String.length s) s)
+    (prefix_text :: prefix.tool_schemas);
+  let p_digest = Content_digest.of_string (Buffer.contents framed) in
   let suffix_text = render_suffix suffix in
   let fixed_tokens = estimate_tokens prefix_text + estimate_tokens suffix_text in
   let total = fixed_tokens + List.fold_left (fun n item -> n + item_tokens item) 0 transcript in
@@ -112,3 +111,34 @@ let compile_with_budget ~token_budget ~prefix ~transcript ~suffix =
 
 let compile ~prefix ~transcript ~suffix ~token_budget =
   compile_with_budget ~token_budget:(Some token_budget) ~prefix ~transcript ~suffix
+
+(* For live requests, measure the actual serialization, including escaped
+   strings, tool schemas and protocol envelopes. Only a user-turn boundary
+   can be a candidate. Find the longest fitting suffix without rebuilding the
+   request once for every dropped item. Never drop the mandatory last turn. *)
+let fit_wire ~encode ~token_budget ~prefix ~suffix ~transcript =
+  let initial = compile_with_budget ~token_budget:None ~prefix ~suffix ~transcript in
+  let measure (compacted_count, transcript) =
+    let candidate = {initial with compacted_count; transcript} in
+    let body = encode candidate in
+    {candidate with estimated_tokens=estimate_tokens body},body in
+  let fits (candidate,body) = String.length body <= 8*1024*1024 &&
+    Option.fold ~none:true ~some:(fun n -> candidate.estimated_tokens <= n) token_budget in
+  let rec boundaries count acc = function
+    | [] -> Array.of_list (List.rev acc)
+    | item::tail as all ->
+        let acc = match item with
+          | User_msg _ when count>0 -> (count,all)::acc
+          | _ -> acc in
+        boundaries (count+1) acc tail in
+  let turns = boundaries 0 [0,transcript] transcript in
+  let rec search low high best =
+    if low>=high then best else
+    let mid = low+(high-low)/2 in
+    let candidate = measure turns.(mid) in
+    if fits candidate then search low mid candidate else search (mid+1) high best in
+  let last = Array.length turns-1 in
+  let mandatory = measure turns.(last) in
+  if last=0 || not (fits mandatory) then mandatory else
+  let full = measure turns.(0) in
+  if fits full then full else search 1 last mandatory

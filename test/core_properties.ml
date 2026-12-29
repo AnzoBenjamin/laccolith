@@ -10,6 +10,7 @@ let current = Content_digest.of_string "current"
 let stale = Content_digest.of_string "stale"
 let receipt : Evidence.receipt =
   { id = Id.receipt "r1"; engine = "compiler"; scope = "project";
+    binding=Some {claim=Id.claim "build";purpose=Build;covered=["target"]}; coverage=Not_applicable;
     level = Verified; verdict = Passed; postimage_digest = current;
     skipped_inputs = 0; revoked = false; cleanup_observed = true }
 
@@ -72,11 +73,48 @@ let evidence_table () =
 let scoped_claim () =
   let open Evidence in
   let claim = {claim_id = Id.claim "build"; required_level = Verified;
+               required_purpose=Build; required_obligations=["target"];
                required_engine = "compiler"; required_scope = "project"} in
   let status receipts =
     (reduce_claim ~claim ~current_postimage_digest:current ~receipts).status
   in
   check "matching scope and engine" (status [receipt] = Satisfied);
+  let binding = Option.get receipt.binding in
+  check "claim identity is mandatory" (status [{receipt with binding=Some {binding with claim=Id.claim "other"}}] = Incomplete);
+  let review = {receipt with id=Id.receipt "review"; binding=Some {binding with purpose=Review}; level=Reviewed} in
+  check "a review cannot validate a build" (status [review] = Incomplete);
+  List.iter (fun other ->
+    check "filtering by purpose cannot hide two bodies for the same receipt ID"
+      (status [receipt;other]=Incomplete && status [other;receipt]=Incomplete);
+    check "unrelated receipts remain independent"
+      (status [receipt;{other with id=Id.receipt "elsewhere"}]=Satisfied))
+    [{review with id=receipt.id}; {receipt with scope="other"}; {receipt with engine="unrelated"};
+     {receipt with binding=None}; {receipt with binding=Some {binding with claim=Id.claim "other"}}];
+  List.iter (fun rows -> check "review cannot contradict failed build" (status rows = Blocked))
+    [[{receipt with verdict=Failed};review];[review;{receipt with verdict=Failed}]];
+  check "missing obligations cannot pass" (status [{receipt with binding=Some {binding with covered=["other"]}}]=Incomplete);
+  check "legacy receipts stay readable and unbound"
+    (let old = {receipt with binding=None} in
+     Journal_codec.decode_receipt (Journal_codec.encode_receipt old)=Ok old && status [old]=Incomplete);
+  let full = {claim with required_obligations=["target";"lint"]} in
+  let second = {receipt with id=Id.receipt "r2";binding=Some {binding with covered=["lint"]}} in
+  let decide receipts = reduce_claim ~claim:full ~current_postimage_digest:current ~receipts in
+  check "obligations require independent fresh links"
+    ((decide [receipt]).status=Incomplete && (decide [receipt;second]).status=Satisfied &&
+     (decide [second;receipt])=(decide [receipt;second]) &&
+     (decide [receipt;{second with postimage_digest=stale}]).status=Incomplete);
+  let reused = {second with id=receipt.id} in
+  List.iter (fun receipts -> check "one ID cannot represent two different receipts"
+    ((decide receipts).status=Incomplete && (decide receipts).supporting_receipts=[]))
+    [[receipt;reused]; [reused;receipt]; [receipt;receipt;reused]];
+  let cases = {claim with required_purpose=Test;required_level=Validated} in
+  let test coverage = reduce_claim ~claim:cases ~current_postimage_digest:current
+    ~receipts:[{receipt with level=Validated;binding=Some {binding with purpose=Test};coverage}] in
+  List.iter (fun coverage -> check "unproven tests stay incomplete" ((test coverage).status=Incomplete))
+    [Unknown;Empty;Not_applicable;Partial ["missed"];Coverage_unavailable "no trace";
+     Complete {selected=0;executed=0;passed=0;selection="empty"};
+     Complete {selected=1;executed=1;passed=0;selection="case"}];
+  check "one identified passing case" ((test (Complete {selected=1;executed=1;passed=1;selection="case"})).status=Satisfied);
   check "wrong engine" (status [{receipt with engine = "formatter"}] = Incomplete);
   check "wrong scope" (status [{receipt with scope = "other"}] = Incomplete);
   check "revocation invalidates old row"
@@ -85,6 +123,50 @@ let scoped_claim () =
     (status [{receipt with id = Id.receipt ""}] = Incomplete);
   check "missing engine is unavailable"
     (status [{receipt with verdict = Unavailable}] = Unavailable)
+
+let comparison_properties () =
+  let open Evidence in
+  let complete ?(count=2) ?(selection="actions") passed =
+    Complete {selected=count;executed=count;passed;selection} in
+  let side id verdict = {receipt with id=Id.receipt id;level=Validated;verdict;
+    binding=Some {claim=Id.claim id;purpose=Test;covered=["@runtest"]};
+    coverage=complete (if verdict=Passed then 2 else 1)} in
+  let decide baseline candidate = snd (compare_receipts ~baseline ~candidate:(Some candidate)) in
+  let before = side "base" Passed and after = side "candidate" Passed in
+  let failed = side "base" Failed and broken = side "candidate" Failed in
+  List.iter (fun (b,c,result) -> check "matching complete cases determine comparison"
+    (decide b c = result)) [before,after,Preserved_pass;before,broken,Regressed;
+                           failed,after,Improved;failed,broken,Both_failing];
+  let inconclusive = function Inconclusive _ -> true | _ -> false in
+  check "unexecuted candidate is not a second pass"
+    (inconclusive (snd (compare_receipts ~baseline:before ~candidate:None)));
+  check "cancelled baseline does not need a candidate receipt"
+    (compare_receipts ~baseline:{before with verdict=Cancelled} ~candidate:None = (false,Cancelled));
+  List.iter (fun (baseline,candidate) ->
+    let binding = Option.get candidate.binding in
+    let wrong fields = {candidate with binding=Some fields} in
+    let bad = [ {candidate with id=baseline.id}; {candidate with id=Id.receipt ""};
+      {candidate with binding=None}; wrong {binding with purpose=Build};
+      wrong {binding with covered=[]}; wrong {binding with covered=["@all"]};
+      wrong {binding with claim=Id.claim " "}; {candidate with engine="other"};
+      {candidate with scope="different"}; {candidate with level=Reviewed};
+      {candidate with cleanup_observed=false}; {candidate with revoked=true};
+      {candidate with skipped_inputs=1}; {candidate with verdict=Unavailable};
+      {candidate with verdict=Uncertain}; {candidate with verdict=Skipped} ] in
+    let coverage = [Empty;Unknown;Not_applicable;Partial ["interrupted"];
+      Coverage_unavailable "missing";complete ~selection:"other" 2;complete ~count:1 1;
+      complete ~count:3 3;complete ~count:0 0;complete ~selection:" " 2;
+      Complete {selected=2;executed=1;passed=1;selection="actions"}] in
+    List.iter (fun invalid ->
+      check "invalid side cannot prove a forward result" (inconclusive (decide baseline invalid));
+      check "invalid side cannot prove a reverse result" (inconclusive (decide invalid baseline)))
+      (bad @ List.map (fun coverage -> {candidate with coverage}) coverage);
+    let cancelled = {candidate with verdict=Cancelled} in
+    check "cancellation is independent of side" (decide baseline cancelled=Cancelled &&
+      decide cancelled baseline=Cancelled);
+    check "uncertain cleanup survives cancellation"
+      (inconclusive (decide baseline {cancelled with cleanup_observed=false})))
+    [before,after;before,broken;failed,after;failed,broken]
 
 let check_codec encode decode value =
   let encoded = encode value in
@@ -318,13 +400,18 @@ let plans () =
   reject "model cannot reopen cancelled work" p (Update [b;a]);
   let p = advance (advance (advance p Review) Clear) (Add "New work") in
   check "clear preserves review and never reuses ids" (p.review && (List.hd p.tasks).id=3);
-  check "explicit acceptance" (not (advance p Accept).review)
+  check "review preserves inspection" (permits p Inspect);
+  List.iter (fun operation ->
+    check "review denies execution" (not (permits p operation));
+    check "explicit acceptance" (permits (advance p Accept) operation))
+    [Mutate; Execute; Verify; Reexecute]
 
 let () =
   plans ();
   tool_registry ();
   evidence_table ();
   scoped_claim ();
+  comparison_properties ();
   codec ();
   transitions ();
   shell_and_patch ();

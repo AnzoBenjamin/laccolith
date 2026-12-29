@@ -1,3 +1,4 @@
+module Substring = Substring
 module Types = Types
 module Disclosure = Disclosure
 module Shell_policy = Shell_policy

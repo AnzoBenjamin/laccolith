@@ -35,7 +35,8 @@ let merge_usage dialect prior u =
     | Anthropic_messages -> "input_tokens", "output_tokens", count "cache_read_input_tokens" u,
         count "cache_creation_input_tokens" u
     | Google_gemini | Vertex_gemini -> "promptTokenCount", "candidatesTokenCount", count "cachedContentTokenCount" u, None
-    | Lmstudio_native | Bedrock_converse | Supervised_cli ->
+    | Lmstudio_native -> "input_tokens", "total_output_tokens", None, None
+    | Bedrock_converse | Supervised_cli ->
         "prompt_tokens", "completion_tokens", cached "prompt_tokens_details", None
   in
   Some {
@@ -64,7 +65,7 @@ type protocol =
   | Messages of { started : bool; index : int; block : block option; reason : string option }
   | Chat of (int * chat_call) list * string option
   | Gemini
-  | Lmstudio of { response_id : string option; started : bool }
+  | Lmstudio of Lmstudio_stream.t
 
 type terminal = Pending | Complete | Complete_with_done | Complete_with_trailer | Invalid
 
@@ -87,7 +88,7 @@ let create_decoder dialect =
   | Anthropic_messages -> sse (Messages {started=false; index=0; block=None; reason=None})
   | Openai_chat_completions -> sse (Chat ([], None))
   | Google_gemini | Vertex_gemini -> sse Gemini
-  | Lmstudio_native -> sse (Lmstudio {response_id=None; started=false})
+  | Lmstudio_native -> sse (Lmstudio Lmstudio_stream.Initial)
   | Bedrock_converse -> Bedrock Bedrock_stream.empty
   | Supervised_cli -> invalid_arg "supervised bridges use the process transport"
 
@@ -105,7 +106,8 @@ let error_reason obj =
   let code = try str "code" obj with Malformed -> "" in
   match code with
   | "upstream_error" -> Some "upstream error"
-  | "insufficient_quota" -> Some "insufficient quota"
+  | "insufficient_quota" | "insufficient_user_quota" -> Some "insufficient quota"
+  | "content-blocked" -> Some "provider blocked the request (content-blocked)"
   | "model_not_found" -> Some "model not found"
   | "invalid_request" | "invalid_request_error" -> Some "invalid request"
   | "rate_limit_exceeded" -> Some "rate limited"
@@ -182,37 +184,15 @@ let decode_one dec (ev : Sse_parser.sse_event) =
           require (n = i);
           tool ~name:c.fn c.id (String.concat "" (List.rev c.fragments)));
         complete reason
-    | Lmstudio {response_id; started} ->
-        let response_id_value = match field "response_id" j, field "id" j with
-          | `String id, _ | `Null, `String id -> id
-          | _ -> Option.value ~default:"" response_id in
-        (match kind with
-        | "message.start" ->
-            require (not started);
-            let model = match field "model" j with `String s -> s | _ -> raise Malformed in
-            emit (Started {response_id=response_id_value; model});
-            advance (Lmstudio {response_id=Some response_id_value; started=true})
-        | "message.delta" ->
-            require started;
-            text (match field "content" j, field "delta" j with
-              | `String s, _ -> s | _, `String s -> s | _ -> raise Malformed)
-        | "tool_call.start" ->
-            require started;
-            let call_id = identifier "tool_call_id" j in
-            let name = match field "name" j with `String s -> s | _ -> raise Malformed in
-            register call_id; tool ~name call_id ""
-        | "tool_call.delta" ->
-            require started;
-            let call_id = identifier "tool_call_id" j in
-            let args = match field "arguments" j, field "delta" j with
-              | `String s, _ -> s | _, `String s -> s | _ -> raise Malformed in
-            tool call_id args
-        | "message.end" ->
-            require started;
-            usage (field "usage" j);
-            complete (match field "stop_reason" j with `String s -> s | _ -> "stop");
-            advance (Lmstudio {response_id; started})
-        | _ -> ())
+    | Lmstudio previous ->
+        let next, event = try Lmstudio_stream.step previous kind j with
+          Lmstudio_stream.Unsupported_integration -> raise (Stream_error "LM Studio server tools are unavailable") in
+        advance (Lmstudio next);
+        (match event with
+         | Start model -> emit (Started {model;response_id=""})
+         | Delta chunk -> text chunk
+         | Progress -> ()
+         | Finish stats -> usage stats; complete "chat.end")
     | _ when done_marker -> raise Malformed
     | Responses (response_id, outputs) ->
         let response = match field "response" j with `Null -> j | r -> r in
@@ -460,7 +440,7 @@ let stream_bridge ~should_cancel ~url ~body ~timeout_ms ~on_event : Laccolith_sy
             ~timeout_ms ~max_output_bytes:(8 * 1024 * 1024) with
     | Error e ->
         ignore (on_event (Provider_error ("bridge unavailable: " ^ Laccolith_sys.error_to_string e)));
-        {Laccolith_sys.Http.http_status=0; curl_code=1; cancelled=false; error_message="bridge unavailable"}
+        {Laccolith_sys.Http.content_type=None;http_version=None;http_status=0; curl_code=1; cancelled=false; error_message="bridge unavailable"}
     | Ok (out, cancelled) ->
         let terminal = ref None and invalid = ref false and usage = ref None in
         let interrupted = cancelled || out.timed_out || out.truncated || not out.cleanup_observed in
@@ -490,10 +470,12 @@ let stream_bridge ~should_cancel ~url ~body ~timeout_ms ~on_event : Laccolith_sy
         else if out.timed_out then ignore (on_event (Uncertain_disconnect
           (Printf.sprintf "bridge timed out after %d ms" timeout_ms)))
         else if cancelled then ()
+        else if out.launch<>Executed then ignore (on_event (Provider_error
+          ("bridge unavailable: " ^ Laccolith_sys.Proc.launch_name out.launch)))
         else if out.exit_code <> 0 then ignore (on_event (Provider_error (Printf.sprintf "bridge exited %d" out.exit_code)))
         else if !invalid then ignore (on_event (Provider_error "invalid bridge response"))
         else emit (Option.value ~default:(Uncertain_disconnect "bridge ended before completed event") !terminal);
-        {Laccolith_sys.Http.http_status=(if out.exit_code = 0 then 200 else 502); curl_code=0;
+        {Laccolith_sys.Http.content_type=None;http_version=None;http_status=(if out.exit_code = 0 then 200 else 502); curl_code=0;
          cancelled=cancelled && out.cleanup_observed; error_message=out.stderr})
 
 let transport_interruption ~timeout_ms = function
@@ -515,6 +497,7 @@ let http_failure status body =
 let stream_live_cancellable ~should_cancel ~dialect ~url ~headers ~body ~timeout_ms ~on_event =
   if dialect = Supervised_cli then stream_bridge ~should_cancel ~url ~body ~timeout_ms ~on_event
   else
+  let expected = if dialect=Bedrock_converse then "application/vnd.amazon.eventstream" else "text/event-stream" in
   let dec = ref (create_decoder dialect) in
   let terminal = ref None in
   (* Never publish a successful terminal before the entire HTTP response has
@@ -525,15 +508,19 @@ let stream_live_cancellable ~should_cancel ~dialect ~url ~headers ~body ~timeout
     | (Completed _ | Provider_error _ | Uncertain_disconnect _) as ev -> terminal := Some ev; true
     | event -> on_event event in
   let bytes = ref 0 and error_body = Buffer.create 256 in
-  let res = Laccolith_sys.Http.post_stream_cancellable ~should_cancel ~url ~headers ~body ~timeout_ms
-    ~on_chunk:(fun chunk ->
+  let res = Laccolith_sys.Http.post_observed ~should_cancel ~url ~headers ~body ~timeout_ms
+    ~on_chunk:(fun ~status ~content_type chunk ->
       bytes := !bytes + String.length chunk;
       if !bytes <= 8192 then Buffer.add_string error_body chunk;
       if !bytes > 8 * 1024 * 1024 then false else
+      if content_type <> Some expected then true else
       let dec', events = feed_chunk !dec chunk in
       dec := dec';
-      List.for_all emit events) in
-  if not res.cancelled && res.curl_code = 0 then
+      (* Usage may still be observed on a rejected request. No text or
+         tool event is deliverable from an HTTP error page. *)
+      status<200 || status>=300 || List.for_all emit events) in
+  if not res.cancelled && res.curl_code = 0 && res.http_status>=200 && res.http_status<300 &&
+     res.content_type=Some expected then
     List.iter (fun ev -> ignore (emit ev)) (finish_stream !dec);
   ignore (on_event (Usage (Option.value ~default:unknown (decoder_usage !dec))));
   if res.cancelled then ()
@@ -542,6 +529,8 @@ let stream_live_cancellable ~should_cancel ~dialect ~url ~headers ~body ~timeout
   else if res.http_status < 200 || res.http_status >= 300 then
     let body = if !bytes <= 8192 then Buffer.contents error_body else "" in
     ignore (on_event (Provider_error (http_failure res.http_status body)))
+  else if res.content_type <> Some expected then
+    ignore (on_event (Provider_error ("inference_media_type_unavailable: expected " ^ expected)))
   else Option.iter (fun event -> ignore (on_event event)) !terminal;
   res
 

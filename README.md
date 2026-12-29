@@ -30,8 +30,10 @@ Drafts and publication require a successful CI run on the selected `main` commit
 
 ## Run the development build
 
-With the [build dependencies](docs/roadmap/implementation-audit.md#reproduce)
-installed, run these commands from the repository root:
+The package requires OCaml 5.5.2 or newer. The qualified local toolchain uses
+Dune 3.25.0, Eio 1.7 and Zig 0.17.1. With the
+[build dependencies](docs/roadmap/implementation-audit.md#reproduce)
+installed, run these commands from the repository root.
 
 ```sh
 dune build @all
@@ -60,6 +62,15 @@ The generation probe uses the model timeout, including any
 may be unavailable even when other models work. To test one directly, run
 `LACCOLITH_MODEL=ID laccolith provider probe NAME --allow-billable`.
 
+For a local HTTP proxy, use a loopback address such as
+`http://127.0.0.1:8317/v1` and the exact model ID from the proxy, including
+any provider prefix. Run `laccolith doctor provider NAME` to check discovery.
+If the connection fails with `curl=7`, check the listener and port. If the
+proxy requires a key, set the environment variable and run
+`laccolith provider rotate NAME --credential-ref env:PROXY_API_KEY`.
+The proxy may accept that key for discovery while an upstream account
+lacks quota for generation.
+
 Launching Laccolith in a new workspace trusts its current policy by default.
 Run it only in workspaces you intend to share with the selected provider:
 trust enables model-initiated reads, project instructions, and explicit `@file`
@@ -71,6 +82,13 @@ pinned policy requires a new grant. Historical context is
 scoped to the same workspace, trust epoch, route, endpoint, model and resolved
 credential fingerprint. Common credential patterns are redacted before output
 and persistence as defense in depth; redaction never authorizes disclosure.
+
+The trust snapshot includes root and nested `AGENTS.md` and `CLAUDE.md`.
+Explicit attachments and tool paths select applicable ancestor instructions.
+If a proposed change first introduces a new scope, the model must see those
+instructions before proposing the change again. Policy files must be readable
+UTF-8 without NUL bytes and at most 65,536 bytes each. Oversized or unreadable
+instructions block loading. Resume explains changes to the instruction set.
 
 ### Following a long turn
 
@@ -128,6 +146,12 @@ inspector log. Older sessions can show shorter model results. Missing,
 damaged and evicted bodies are labeled unavailable. Opening a result
 never reruns a tool or sends the capture to a provider.
 
+`laccolith inspect ID --json` includes `command_outputs`. Native omission
+counts cover bytes drained beyond the retained prefix. Preview counts cover
+additional redacted bytes shortened for the model. A capture error can leave
+further loss unknown. The inspector reports whether a referenced redacted
+spill is available. A shorter preview never authorizes a whole-file edit.
+
 By default each workspace keeps up to 500 captures and 32 MiB of distinct
 encoded bodies. Set `LACCOLITH_HISTORY_ENTRIES` and
 `LACCOLITH_HISTORY_BYTES` to nonnegative integers. Either limit at zero
@@ -155,6 +179,13 @@ Bedrock ConverseStream and supervised CLI bridges. Vertex binds the project
 and location in the route. Native LM Studio and bridges require explicit
 route configuration.
 
+Native LM Studio uses REST v1 with a single text input and `store=false`.
+The native route refuses history and client tool calls. Select a separate
+compatibility route explicitly if those features are needed. A supervised
+bridge uses a `cli:///absolute/path` endpoint and `--credential-ref none`.
+Its ordinary probe checks the executable without launching it. Only a
+generation probe with an explicit model and `--allow-billable` starts it.
+
 The `bedrock_converse` dialect uses the regional Bedrock Runtime endpoint
 and an explicit model ID. The credential reference supplies the access key
 ID. Set `AWS_SECRET_ACCESS_KEY` and, when needed, `AWS_SESSION_TOKEN`.
@@ -179,12 +210,15 @@ Headless `turn_started` JSON separates `context_window_tokens`, `max_input_token
 `max_output_tokens` and `input_budget_tokens`. When `metadata_status` is
 `estimated`, the context and any missing output limit use reference values.
 `limits_unknown` means no usable context or input limit was found. Missing
-values are `null`. The `tool_calling` field always reflects the provider.
+values are `null`. The `tool_calling` field combines adapter restrictions and
+reported capabilities. Unknown support stays `null`.
 
 Laccolith reserves output space only in a combined window, then keeps 10%
-headroom on the tighter known input bound. It estimates tokens from bytes,
-compacts whole prior turns, and refuses an oversized current turn rather than
-truncating it. With no known input bound, only the local 8 MiB request cap applies. A
+headroom on the tighter known input bound. It estimates tokens from the
+serialized body, including instructions, schemas, history, attachments, tool
+exchanges and request fields. Compaction removes whole prior turns. An
+oversized current turn is refused before generation. With no known input
+bound, only the local 8 MiB request cap applies. A
 reported output maximum is sent using the selected dialect’s request field;
 Anthropic retains a default cap of 4,096, reduced by a lower reported maximum
 or half the combined window. Catalog prices are not measured costs.
@@ -247,7 +281,10 @@ switch. Shell syntax, publication and discard always require separate review.
 Multi-file edits require a fresh approval. The basis and result digests cover
 every file in order, including its path, contents and permissions. If one file
 changes before admission, the entire proposal expires. Each file installs
-separately, so another process can see intermediate states.
+separately, so another process can see intermediate states. Rollback is
+conditional on the installed images still matching. Undo of a created file
+checks both content and installed permissions and refuses an older receipt
+without mode proof.
 
 `/undo` compensates the latest eligible file change; `/rewind` removes a
 conversation turn, not files or audit history. `/fork` branches history.
@@ -264,12 +301,22 @@ needed. Add `--review` to read decisions from stdin: `approve DIGEST`,
 `cancel`. `-p -` instead reserves stdin for the prompt. Review rules do not
 carry into another CLI invocation.
 
+Safe text arrives incrementally. A `text_buffered` event explains a delay for
+redaction or stream validation. The terminal event reports the CLI exit code.
+For verification, `cli_exit_code` is separate from the program's `exit_code`.
+Exit 0 indicates success, 1 a runtime or invocation failure, 2 invalid or
+missing configuration, 3 required approval, 4 an unsatisfied check, 5 local
+cancellation and 6 uncertain effects, contested ownership or unavailable storage.
+
 A persistent session requires SQLite WAL, FULL synchronization and foreign
-key enforcement. When storage cannot initialize, the CLI exits with code 6
-and JSON mode reports `storage_unavailable`. Once the competing writer
-releases its lock or storage becomes available, reopen the session.
+key enforcement. When initialization or a journal write cannot be confirmed,
+the CLI reports `storage_unavailable` in JSON mode and exits with code 6.
+An admission failure prevents launch. If a settlement failed, inspect the
+session before taking further action because the command may already have run.
 
 Use `sessions`, `inspect ID` and `replay ID --json` to examine prior work.
+The list shows durable phase and current ownership separately. Verification
+sessions use their first receipt ID as the standalone session ID.
 When a file change is visible but a directory sync fails, the operation
 stays pending. Avoid repeating it. Recovery checks the affected paths and
 syncs their directories before settlement. An interrupted creation can stay
@@ -295,14 +342,25 @@ laccolith resolve ID OP --acknowledge-unknown --json
 laccolith resume ID
 ```
 
-`verify --json` runs the built-in Dune test profile with read-only source
-and private scratch space on qualified Linux hosts. It reports unavailable
-when that boundary is missing. For arbitrary commands, `--sandbox` requires
-a platform backend that passes the local probes. The result stays at the
-observation level. Use `doctor` to see the backend or the reason it failed.
-For comparisons, declare the eligible implementation files that may differ:
-`verify compare BASE CAND --json --implementation src/main.ml --profile test`.
+`verify --json` runs the built-in Dune test profile with read-only source,
+a checked runtime image and private scratch space on qualified Linux hosts.
+It reports unavailable if the boundary or required runtime is missing. Use
+`--profile build`, `compile`, `format` or `lint` for the corresponding Dune
+target. Test coverage counts completed Dune actions. Empty, unsupported and
+partial selections cannot establish a pass. For example, a test depending
+on another alias reports unknown coverage. For arbitrary commands, `--sandbox`
+requires a platform backend that passes the local probes. The result stays
+at the observation level. Use `doctor` to see the backend or the reason it
+failed. On Linux, the launch report distinguishes a missing interpreter from
+an executed program returning 126 or 127.
+
+For comparisons, declare the eligible implementation files that may differ
+with `verify compare BASE CAND --json --implementation src/main.ml --profile test`.
 Changed checkers or undeclared inputs can make a comparison inconclusive.
+In an isolated TUI worktree, use `/verify --implementation src/main.ml`.
+Repeat `--implementation` for additional eligible files. Without a declaration
+all input bytes remain in scope. Both sides retain separate receipts. A
+candidate that never started is shown as `not_run`.
 
 ## Repository map
 
@@ -323,8 +381,11 @@ Changed checkers or undeclared inputs can make a comparison inconclusive.
 - `AGENTS.md` contains repository-level working rules for agents.
 
 Key starting points:
+
 - [Architecture overview](docs/architecture/overview.md) and [Decisions](docs/architecture/decisions.md)
+- [Orchestration contract](docs/architecture/orchestration.md), including target/current scope and acceptance scenarios
 - [Production workplan](docs/roadmap/production-workplan.md)
+- [Phase 6 remediation and qualification](docs/roadmap/phase-6-remediation.md)
 - [Provider and setup plan](docs/roadmap/provider-and-setup-plan.md)
 - [Feature set review](docs/research/feature-set-review.md)
 - [UI and UX review](docs/research/ui-ux-review.md)

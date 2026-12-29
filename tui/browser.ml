@@ -28,6 +28,21 @@ let details m ~full card =
   let stream name color text =
     rows color (if text="" then name ^ "  (empty)" else name) @
     (if text="" then [] else literal text) in
+  let capture_details truncated = function
+    | None -> rows p.muted "Launch details unavailable" @
+        (if truncated then rows p.warn "Capture truncated" else [])
+    | Some info ->
+        let omissions label out err = rows p.warn (Laccolith_core.Disclosure.omissions label out err) in
+        let digest = Laccolith_core.Types.Content_digest.to_hex in
+        rows p.muted ("launch=" ^ info.launch ^ if info.cancelled then " · cancelled" else "") @
+        (if truncated then omissions "native capture truncated" info.stdout_omitted info.stderr_omitted else []) @
+        (if info.capture_error then rows p.warn "Capture error, additional missing bytes unknown" else []) @
+        (match info.spill with
+         | Inline -> []
+         | Retained d | Lost d ->
+             omissions "inline preview" info.preview_stdout_omitted info.preview_stderr_omitted @
+             if info.spill=Lost d then rows p.warn ("Stored output unavailable  " ^ digest d)
+             else if full then rows p.muted ("Stored output  " ^ digest d) else []) in
   let body = match card.result with
     | Unavailable -> rows p.warn "Output unavailable"
     | File "" -> rows p.muted "(empty file)"
@@ -46,11 +61,11 @@ let details m ~full card =
           else if String.starts_with ~prefix:"Historical receipts" card.detail then
             rows p.muted "Receipt replay consistent" else [] in
         origin @ literal report
-    | Process {stdout; stderr; pty; truncated; exit_code; duration_ms; timed_out; cleanup} ->
+    | Process {stdout; stderr; pty; truncated; exit_code; duration_ms; timed_out; cleanup; metadata} ->
         rows (if card.failed then p.err else p.muted)
           (Printf.sprintf "exit=%d · %d ms%s%s" exit_code duration_ms
             (if timed_out then " · timed out" else "") (if cleanup then "" else " · cleanup uncertain")) @
-        (if truncated then rows p.warn "Capture truncated" else []) @
+        capture_details truncated metadata @
         stream (if pty then "PTY · merged output" else "stdout") p.accent stdout @
         (if pty && stderr="" then [] else stream "stderr" p.warn stderr)
     | Patch lines ->

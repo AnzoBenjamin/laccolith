@@ -188,14 +188,25 @@ let encode_receipt ?(redact = Fun.id) (r : Evidence.receipt) =
     | Cancelled -> "cancelled"
     | Uncertain -> "uncertain"
   in
-  frame "receipt"
-    [ text redact (Id.to_string r.id); text redact r.engine;
+  let strings items = string_of_int (List.length items) :: List.map (text redact) items in
+  let coverage = match r.coverage with
+    | Not_applicable -> ["na"] | Unknown -> ["unknown"] | Empty -> ["empty"]
+    | Partial reasons -> "partial" :: strings reasons
+    | Coverage_unavailable reason -> ["unavailable";text redact reason]
+    | Complete {selected;executed;passed;selection} ->
+        ["complete";string_of_int selected;string_of_int executed;string_of_int passed;text redact selection] in
+  let binding = match r.binding with
+    | None -> []
+    | Some b -> text redact (Id.to_string b.claim) :: Evidence.purpose_name b.purpose :: (strings b.covered @ coverage) in
+  frame (if r.binding=None then "receipt" else "receipt.v2")
+    ([ text redact (Id.to_string r.id); text redact r.engine;
       Evidence.level_to_string r.level; verdict; text redact r.scope;
       Content_digest.to_hex r.postimage_digest; string_of_int r.skipped_inputs;
-      string_of_bool r.revoked; string_of_bool r.cleanup_observed ]
+      string_of_bool r.revoked ] @ binding @ [string_of_bool r.cleanup_observed])
 
-let decode_receipt =
-  decode "receipt" (fun next ->
+let decode_receipt input =
+  let legacy = String.starts_with ~prefix:"lc1|receipt|" input in
+  decode (if legacy then "receipt" else "receipt.v2") (fun next ->
       let id = Id.receipt (string next) in
       let engine = string next in
       let level : Evidence.level =
@@ -225,6 +236,27 @@ let decode_receipt =
       in
       let skipped_inputs = number next in
       let revoked = boolean next in
+      let strings () =
+        let n = number next in
+        if n>4096 then raise Malformed;
+        List.init n (fun _ -> string next) in
+      let binding,coverage = if legacy then None,Evidence.Not_applicable else
+        let claim = Id.claim (string next) in
+        let purpose = match Evidence.purpose_of_string (next ()) with
+          | None -> raise Malformed | Some p -> p in
+        let covered = strings () in
+        let coverage : Evidence.coverage = match next () with
+          | "na" -> Not_applicable | "unknown" -> Unknown | "empty" -> Empty
+          | "unavailable" -> Coverage_unavailable (string next)
+          | "partial" -> Partial (strings ())
+          | "complete" ->
+              let selected = number next in
+              let executed = number next in
+              let passed = number next in
+              let selection = string next in
+              Complete {selected;executed;passed;selection}
+          | _ -> raise Malformed in
+        Some Evidence.{claim;purpose;covered},coverage in
       let cleanup_observed = boolean next in
-      { Evidence.id; engine; level; verdict; scope; postimage_digest;
-        skipped_inputs; revoked; cleanup_observed })
+      { Evidence.id; binding; coverage; engine; level; verdict; scope; postimage_digest;
+        skipped_inputs; revoked; cleanup_observed }) input

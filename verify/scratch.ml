@@ -19,12 +19,16 @@ let cleanup dir =
   try owned dir && remove dir.path 0
   with Unix.Unix_error _ | Sys_error _ -> false
 
-let with_directory prefix ~cleanup_failed f =
-  let path = Filename.temp_dir ~perms:0o700 prefix "" |> Unix.realpath in
-  let fd = Unix.openfile path [Unix.O_RDONLY; Unix.O_CLOEXEC] 0 in
+let with_directory ?(worker=Laccolith_sys.inline) prefix ~cleanup_failed f =
+  let dir,fd = worker.run (fun () ->
+    let path = Filename.temp_dir ~perms:0o700 prefix "" |> Unix.realpath in
+    let fd = Unix.openfile path [Unix.O_RDONLY; Unix.O_CLOEXEC] 0 in
+    try
+      let st = Unix.fstat fd in
+      {path; dev=st.st_dev; ino=st.st_ino}, fd
+    with exn -> Unix.close fd; raise exn) in
   let cleaned = ref false in
-  let result = Fun.protect ~finally:(fun () -> Unix.close fd) (fun () ->
-    let st = Unix.fstat fd in
-    let dir = {path; dev=st.st_dev; ino=st.st_ino} in
-    Fun.protect ~finally:(fun () -> cleaned := cleanup dir) (fun () -> f dir)) in
+  let finish () = worker.cleanup (fun () ->
+    Fun.protect ~finally:(fun () -> Unix.close fd) (fun () -> cleaned := cleanup dir)) in
+  let result = Fun.protect ~finally:finish (fun () -> f dir) in
   if !cleaned then result else cleanup_failed result

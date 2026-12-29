@@ -8,7 +8,7 @@ trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 typecheck() {
   ocamlc -color never -error-style short -i -I "$build/host/.laccolith_host.objs/byte" \
-    -I "$build/lib/.laccolith_core.objs/byte" "$1.ml" >/dev/null
+    -I "$build/bin/.laccolith_runtime.objs/byte" -I "$build/lib/.laccolith_core.objs/byte" "$1.ml" >/dev/null
 }
 reject() {
   if typecheck "$1" 2>"$1.err"; then
@@ -81,3 +81,23 @@ let invalid ctx : (proposal,string) result =
 ML
 reject mixed dispatch_outcome proposal
 echo "Tool request and result type checks passed"
+cat > verification.ml <<'ML'
+open Verification_job
+let permit (requested : Attempt.requested Attempt.t) = Attempt.admit requested
+let run (admitted : Attempt.admitted Attempt.t) =
+  Attempt.execute ~worker:local ~should_cancel:(fun () -> false) ~on_progress:ignore admitted
+ML
+typecheck verification
+cat verification.ml - > unadmitted_check.ml <<'ML'
+let invalid (requested : Attempt.requested Attempt.t) = run requested
+ML
+reject unadmitted_check requested admitted
+cat verification.ml - > early_settlement.ml <<'ML'
+let invalid (admitted : Attempt.admitted Attempt.t) result = Attempt.settle admitted result
+ML
+reject early_settlement admitted executing
+cat verification.ml - > repeated_check.ml <<'ML'
+let invalid (settled : Attempt.settled Attempt.t) = run settled
+ML
+reject repeated_check settled admitted
+echo "Verification admission, execution and settlement stage checks passed"

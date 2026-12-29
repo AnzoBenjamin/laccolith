@@ -11,7 +11,8 @@ let print_doctor ?provider ~(timeouts : Laccolith_host.Agent_timeouts.t) (c : La
   let mark b = if b then "✓" else "✗" in
   let cwd = Sys.getcwd () in
   let route = active_route ?name:provider () and proj_status = project_status ~workspace_root:cwd in
-  let _, instr_files = build_session_prefix ~workspace_root:cwd in
+  let _, instructions = build_session_prefix ~workspace_root:cwd in
+  let instr_files = Instruction_context.names instructions in
   Printf.printf "◆ laccolith %s (OCaml 5 + %s laccolith-sys ABI v%d)\n"
     version (if Sys.win32 then "Win32" else "Zig") c.abi_version;
   if Sys.win32 then print_endline "  · Windows handle-relative workspace access · reparse points refused"
@@ -39,7 +40,7 @@ let print_doctor ?provider ~(timeouts : Laccolith_host.Agent_timeouts.t) (c : La
 let print_capability_report (route : Laccolith_provider.Request_builder.resolved_route) =
   let cap = Laccolith_provider.Request_builder.capabilities_of_route route in
   Printf.printf
-    "  · capabilities: prompt_caching=%b tool_calling=%b remote_store_off=%b requires_auth=%b\n"
+    "  · declared adapter capabilities: prompt_caching=%b tool_calling=%b remote_store_off=%b requires_auth=%b\n"
     cap.supports_prompt_caching cap.supports_tool_calling
     cap.supports_remote_store_off cap.requires_auth;
   List.iter
@@ -69,29 +70,39 @@ let run_provider_probe ?name ~allow_billable () =
   let route = active_route ?name () in
   Printf.printf "◆ probing provider %s (%s)\n" route.name route.base_url;
   print_capability_report route;
-  let catalog = match fetch_catalog route with
-    | Error "bedrock_catalog_unavailable"
+  let catalog = match Runtime_io.blocking (fun () -> Request_builder.discover route) with
+    | Bridge_ready ->
+        print_endline "  · Observed a local executable. Catalog discovery is unsupported for this bridge.";
+        if allow_billable && route.model="auto" then (
+          prerr_endline "A bridge requires an explicit model."; exit 1);
+        []
+    | Discovery_unavailable "bedrock_catalog_unavailable"
       when route.dialect = Bedrock_converse && allow_billable &&
            route.model <> "auto" && Request_builder.route_is_ready route ->
         Printf.printf "  · Bedrock discovery unavailable, using the explicit model\n";
         []
-    | Error msg ->
-        Printf.eprintf "  ✗ metadata probe (GET /models) failed: %s\n" (plain msg);
+    | Discovery_unavailable msg ->
+        let label = match msg with
+          | "http_401" | "route_unconfigured" -> "catalog authentication"
+          | "http_403" -> "catalog access"
+          | "bridge_executable_unavailable" -> "executable check"
+          | _ -> "metadata probe" in
+        Printf.eprintf "  ✗ %s failed (%s)\n" label (plain (catalog_diagnostic route msg));
         exit 1
-    | Ok catalog ->
-        Printf.printf "  ✓ metadata probe (non-billable): %d model(s) discovered\n"
-          (List.length catalog);
-        catalog
+    | Catalog {models;media_type;version} ->
+        Printf.printf "  ✓ Observed %d model(s) via %s (%s).\n"
+          (List.length models) (Option.value ~default:"unknown HTTP version" version) media_type;
+        models
   in
+  let eff_route = match route.model, catalog with
+    | "auto", first :: _ ->
+        Printf.printf "  · auto selects the first listed model (%s)\n" (plain first.id);
+        Request_builder.with_model route first.id
+    | _ -> route in
   if not allow_billable then
     Printf.printf
       "  · billable probe skipped (pass --allow-billable to send a minimal live completion)\n"
   else
-    let eff_route =
-      match (route.model, catalog) with
-      | "auto", first :: _ -> Request_builder.with_model route first.id
-      | _ -> route
-    in
     let timeout_ms = match Laccolith_host.Agent_timeouts.resolve
         ~model_ms:(Sys.getenv_opt "LACCOLITH_MODEL_TIMEOUT_MS") ~command_ms:None with
       | Ok t -> t.model_ms
@@ -99,8 +110,8 @@ let run_provider_probe ?name ~allow_billable () =
     Printf.printf "  · testing model %s (timeout %d ms)\n%!" (plain eff_route.model) timeout_ms;
     let metadata = Request_builder.find_model_metadata catalog eff_route.model in
     let token_budget = Request_builder.request_input_budget_tokens eff_route metadata in
-    let compiled =
-      Laccolith_agents.Context_compiler.compile_with_budget ~token_budget
+    let compiled,body =
+      Request_builder.compile_request eff_route ~metadata ~include_tools:false ~token_budget
         ~prefix:
           {
             system_prompt = "Reply with OK.";
@@ -108,20 +119,17 @@ let run_provider_probe ?name ~allow_billable () =
             tool_schemas = [];
             trusted_instructions = [];
           }
-        ~transcript:[ User_msg "ping" ]
+        ~transcript:[ User_msg "Reply with exactly OK and nothing else." ]
         ~suffix:
           {
             dirty_paths = [];
             index_freshness = "probe";
             evidence_note = None;
-          }
+          } |> Result.get_ok
     in
     if Option.fold ~none:false ~some:(fun n -> compiled.estimated_tokens > n) token_budget then (
       prerr_endline "billable probe skipped: selected model input budget exceeded";
       exit 1);
-    let body =
-      Request_builder.build_request_body ~include_tools:false ?metadata eff_route ~compiled
-    in
     let stream = Request_builder.prepare_stream eff_route ~body in
     let answer = Buffer.create 8 and completed = ref false and tool_call = ref false in
     let err = ref None in
@@ -136,6 +144,8 @@ let run_provider_probe ?name ~allow_billable () =
           | _ -> ());
           true)
     in
+    Option.iter (fun version -> Printf.printf "  · Inference transport %s (%s)\n"
+      version (Option.value ~default:"missing media type" res.content_type)) res.http_version;
     (match !err with
     | Some m ->
         Printf.eprintf "  ✗ billable probe failed: %s\n" (plain m);
@@ -144,9 +154,14 @@ let run_provider_probe ?name ~allow_billable () =
         Printf.eprintf "  ✗ billable probe HTTP %d (curl=%d)\n"
           res.http_status res.curl_code;
         exit 1
-    | None when res.cancelled || not !completed || !tool_call
-                || String.trim (Buffer.contents answer) <> "OK" ->
-        prerr_endline "billable probe failed: expected a complete OK response without tool calls";
+    | None when res.cancelled || not !completed ->
+        prerr_endline "billable probe failed: incomplete response";
+        exit 1
+    | None when !tool_call ->
+        prerr_endline "billable probe failed: unexpected tool call";
+        exit 1
+    | None when String.trim (Buffer.contents answer) <> "OK" ->
+        prerr_endline "billable probe failed: stream completed but the reply did not match OK";
         exit 1
     | None ->
         Printf.printf "  ✓ billable probe succeeded (model=%s, text=OK)\n" eff_route.model)
@@ -194,7 +209,7 @@ let run_init args =
           exit 0);
         let choices = match category with
           | "direct" -> ["openai";"anthropic";"gemini";"azure"]
-          | "local" -> ["ollama";"lmstudio";"vllm"]
+          | "local" -> ["ollama";"lmstudio";"lmstudio-native";"vllm"]
           | "router" -> ["commandcode";"openrouter"]
           | _ -> raise (Configuration_error "invalid setup category") in
         Printf.printf "Routes in this category: %s\n" (String.concat ", " choices);
@@ -265,7 +280,8 @@ let run_provider_models ?name () =
   let route = active_route ?name () in
   match fetch_catalog route with
   | Error msg ->
-      Printf.eprintf "✗ model discovery failed (%s): %s\n" (plain route.name) (plain msg);
+      Printf.eprintf "✗ model discovery failed (%s): %s\n" (plain route.name)
+        (plain (catalog_diagnostic route msg));
       exit 1
   | Ok models ->
       let show = function None -> "unknown" | Some s -> s in

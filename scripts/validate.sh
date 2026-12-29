@@ -48,15 +48,15 @@ fi
 version=${LACCOLITH_BUILD_VERSION:-0.1.0-dev}
 
 native_fixtures=(
-  test_laccolith core_properties outline_regressions tui_regressions disclosure_regressions
+  test_laccolith core_properties search_regressions outline_regressions tui_regressions disclosure_regressions
   publication_regressions registry_regressions projection_regressions
   runtime_regressions mutation_regressions capability_regressions verification_regressions
-  sqlite_regressions streaming_regressions bedrock_regressions runtime_io_regressions
+  sqlite_regressions provider_contracts streaming_regressions bedrock_regressions runtime_io_regressions
 )
 expected_fixtures=(
   native_abi capability_types source_manifest validation_helper release_helper
   "${native_fixtures[@]}"
-  cli_smoke verification_evidence session_pty provider_loopback provider_switch installer macos_signing
+  cli_smoke headless_contracts verification_evidence session_pty provider_loopback provider_switch installer macos_signing
 )
 
 # Write one structured result even when a profile exits before all fixtures run.
@@ -147,7 +147,7 @@ for profile in "${profiles[@]}"; do
   run opam list --installed --short --columns=package | tee "$packages"
   # Check the portable direct set, not the Linux switch's compiler package
   # and transitive dependency graph. Record the full platform resolution.
-  for package in ocaml.5.5.2 dune.3.25.0 eio.1.7 eio_main.1.7 angstrom.0.16.1 yojson.3.0.0; do
+  for package in ocaml.5.5.2 dune.3.25.0 eio.1.7 eio_main.1.7 angstrom.0.16.1 csexp.1.6.0 qcheck-core.0.91 yojson.3.0.0; do
     run grep -Fx "$package" "$packages"
   done
   run ocamlopt -config
@@ -239,6 +239,7 @@ C
     fixture "$name" 300 "$build/default/test/$name.exe"
   done
   fixture cli_smoke 120 sh test/cli_smoke.sh "$cli"
+  fixture headless_contracts 90 python3 test/headless_contracts.py "$cli"
   fixture verification_evidence 120 python3 test/evidence_fixture.py "$cli"
   fixture session_pty 180 python3 test/session_fixture.py "$cli"
   fixture provider_loopback 180 python3 test/provider_fixture.py "$cli"

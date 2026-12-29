@@ -49,6 +49,7 @@ val remove_route : ?path:string -> string -> (string, config_error) result
 val load_project_config_file :
   workspace_root:string ->
   (project_config option, config_error) result
+val applicable_instructions : paths:string list -> (string * string) list -> (string * string) list
 val discover_instructions : workspace_root:string -> (string * string) list
 
 val error_to_string : config_error -> string

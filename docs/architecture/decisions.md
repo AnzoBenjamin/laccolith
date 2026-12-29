@@ -1,18 +1,27 @@
 # Architecture decisions
 
+ADRs record decisions and amendments, not completion claims. Later numbered
+decisions qualify earlier text where they overlap. ADR-038 through ADR-045
+record the current stabilization changes, including ABI v6. ADR-037 and the
+[orchestration contract](orchestration.md) define the additional scheduling
+target. See the [implementation audit](../roadmap/implementation-audit.md) for
+qualified scope.
+
 ## ADR-001 — OCaml 5 + Zig (`laccolith-sys`) is the product stack
 
 **Decision**
 
-Use **OCaml 5** (~85% of the codebase) for the pure domain core, policy and
+Use **OCaml 5** for the pure domain core, policy and
 capability engine, explicit run state machine, evidence reducer, verification
 DAG planner, provider protocol codecs, repository intelligence, and Eio
 orchestration.
 
-Pair it with **Zig** (~15% of the codebase) compiled into a small, versioned
-static library (`liblaccolith_sys.a`, module `laccolith-sys`) linked directly
-into the single Dune-built native executable. Keep external compilers, test
-runners, and formal engines in their native languages and access them through
+Pair it with **Zig** compiled into a small, versioned static library
+(`liblaccolith_sys.a`, module `laccolith-sys`) and **C** for OCaml runtime glue,
+C-library bindings and platform adapters, linked into the single Dune-built
+native executable. Language proportions follow responsibility, not quotas.
+Keep external compilers, test runners, and formal engines in their native
+languages and access them through
 admitted subprocess or qualified WASM profiles.
 
 **Drivers**
@@ -25,9 +34,9 @@ admitted subprocess or qualified WASM profiles.
   allocators, bounds checking, first-class OS syscall access, and `zig cc` for
   vendoring C dependencies (`sqlite3`, `libcurl`, `tree-sitter`) without
   introducing a second heavy runtime or competing domain model.
-- Unlike a Rust + OCaml split (where both languages compete for high-level
-  domain modeling and incur a heavy Cargo + Dune dual-toolchain tax), OCaml 5 +
-  Zig is a stable, complementary equilibrium with zero layer overlap.
+- Keeping native operations in Zig/C and domain decisions in OCaml makes the
+  intended ownership boundary explicit. ABI, lifetime and blocking behavior
+  still require the contracts and qualification in ADR-027 and ADR-037.
 
 **Alternatives considered**
 
@@ -387,6 +396,10 @@ select **isolated worktree** mode.
 ## ADR-015 — Craft-grade TUI design system (single-column + drawer, custom glyphs, mouse + keyboard)
 
 **Decision**
+
+This original rendering target is qualified by ADR-027/030: current layout and
+row comparison are in OCaml and synchronized output is written by C. A Zig
+cell buffer and native grapheme-width engine remain separate targets.
 
 Build `laccolith-tui` as a pure OCaml layout/diff engine rendered through
 `laccolith-sys`'s synchronized-output (`CSI ? 2026`) Zig VT cell buffer with:
@@ -964,3 +977,317 @@ release profile and verify all five archives against one source digest.
 Bind the write job to the assembly's immutable artifact ID and manifest
 digest. Verify the staged draft's uploaded bytes before publishing. Keep
 manual dispatch, explicit publication and read-only build jobs.
+
+## ADR-037 — Compose task supervision and admit bounded work
+
+**Decision — 2026-12-28; target contract, implementation gates open**
+
+Adopt [orchestration.md](orchestration.md) as the canonical orchestration
+contract. It extends ADR-005/010/014/029 with task supervision, explicit
+conflict scheduling, shared resource admission, failure propagation and native
+worker behavior. It does not mark concurrent tool dispatch, subagents or a
+hierarchical budget ledger as implemented.
+
+- Compose small pure task and supervisor reducers in `laccolith-core` over the
+  same versioned command/event algebra. Roles and context policies live in
+  `laccolith-agents`; they cannot add private schedulers or admission paths.
+  One session owner orders parent/child events in a common authoritative store.
+  Admission, report acceptance, cleanup, settlement and join are separate
+  transitions. Scope worker messages by task, attempt and owner generation.
+- Distinguish task ownership from dependency readiness. Begin with required-child
+  joins and explicit optional-child outcomes. Expected child failures are typed
+  results; fail-fast cancellation requires a captured policy and still drains
+  and accounts for siblings. Missing reports never justify automatic respawn.
+- Define parallelism through workspace access sets. Independent bounded reads
+  may overlap; direct reads versus writes serialize. Mutations, publication and
+  arbitrary shell commands require exclusive access. Parallel edits use
+  separate managed worktrees. Journal completion order separately from the
+  provider's original call/result order. Shared read locking is additional work.
+- Use one process-wide host resource governor for bounded provider, process,
+  worker and CPU capacity, with fair bounded queues and interactive service
+  capacity. Waiting for approval holds no execution permit or workspace lock.
+  There is no new fixed turn step count or overall timer.
+- Keep durable allowances separate from temporary permits. Child budgets are
+  suballocations of parent budgets. Commit reservation and admission together;
+  settle usage once per attempt with its receipts and result. Retain unresolved
+  liability after ambiguous outcomes or abandoned continuations. Qualify hard
+  token/spend bounds; estimates cannot establish a hard guarantee.
+- Place blocking native filesystem operations in bounded workers alongside
+  provider/process waits. Preserve workspace locks, approved inputs and owner-only
+  settlement. Retain the dedicated SQLite writer and use a shared executor for
+  measured CPU work. C remains an appropriate binding and platform language;
+  no additional Zig hop or language ratio is required.
+- Extend native ABI layout checks with per-operation contracts for blocking,
+  thread ownership, buffers/allocators, GC roots/runtime locks, callbacks,
+  cancellation, partial effects and failure containment. Runtime-lock release
+  alone is insufficient for Eio scheduling. Fatal native failures rely on the
+  journal's existing uncertain-outcome recovery protocol.
+
+**Consequences and qualification**
+
+Phases 0/2 close native behavioral and slow-I/O gaps before broader
+responsiveness claims. Phases 1/2/3 qualify conflict scheduling, shared admission
+and accounting before concurrent batches. Phase 8 depends on those foundations
+and adds lifecycle, join, parent-death and report-provenance gates. Current
+sequential dispatch remains available until its replacement is qualified.
+
+Require the orchestration scenario matrix, deterministic event-order and
+replay checks, crash boundaries and independent native fault cases. Each gate
+needs a positive case, a planted negative and an honest unavailable result.
+Adding this ADR or a schema does not satisfy a gate.
+
+## ADR-038 — Qualify the OCaml 5.5.2 baseline
+
+**Decision, 2026-12-29.** Use the previously pinned OCaml 5.5.2 compiler as
+both the package minimum and the development and release control. Keep Dune
+3.25.0, Eio 1.7, Angstrom 0.16.1, Csexp 1.6.0, Yojson 3.0.0 and Zig 0.17.1
+in the qualification set. QCheck Core 0.91 is a test dependency. The earlier
+5.3 minimum could not resolve the selected Eio release. A separate matcher
+would have left the package claim inaccurate.
+
+`Substring` uses the standard library's non-overlapping `String.find_all` and
+`String.includes`. Patch resolution still rejects an empty target. The search
+fixture compares against the previous behavior and checks cumulative allocation
+on increasing inputs. Keep the measured cases and results in the
+[remediation ledger](../roadmap/phase-6-remediation.md#measurements).
+
+## ADR-039 — Version the native observations as ABI v6
+
+**Decision, 2026-12-29.** Require the same ABI version in the header, compiled
+library, OCaml bridge, installer and release manifest. The v6 entry points add
+created-mode observation and process metadata. Retain v3/v4 process wrappers
+for callers that use the earlier result layout. Mixing different library and
+bridge versions is unsupported. Check signatures, callback convention, field
+types, offsets, widths, alignment and numeric outcomes at compile time. Check
+the scalar version before reading capabilities.
+
+Zig distinguishes an error before installation from a visible change with
+unconfirmed synchronization. A whole-file observation requires the expected
+length and matching descriptor and directory-entry metadata. A mode-bearing
+POSIX observation refuses special bits outside the supported rwx contract.
+Creation records the installed descriptor's actual mode after umask. Undo
+requires a proven creation and matching mode and contents. A legacy creation
+without that proof stays ineligible for automatic compensation.
+
+On POSIX, start the execution deadline before spawning and retain a separate,
+bounded cleanup allowance. A close-on-exec report pipe distinguishes child
+setup, executable lookup and exec failures from a real program exit. A clock
+failure before spawn refuses launch. A failure while waiting ends observation
+and triggers cleanup without assigning a successful exit. Confirm cleanup only
+when the leader was reaped and the group probe establishes absence. Reap
+adopted descendants only within that group. A permission error or unobserved
+reap leaves cleanup uncertain. An OS call already in progress can overrun a
+userspace deadline. See the [native ownership table](orchestration.md#native-operations-in-abi-v6).
+
+On Linux, the outer exec only establishes that Bubblewrap started. Embed a
+small [exec relay](../../sys/exec_relay.c) in the CLI and stage it read-only.
+The relay marks its borrowed report pipe close-on-exec before calling the
+checker directly. It reports an absent program separately from an existing
+program with a missing interpreter. Neither stderr nor an exit of 126 or
+127 determines launch. The host binds the relay identity to the scope.
+The private OCaml bridge reuses the v6 descriptor slot exclusively for the
+report pipe or an installer lock. The exported ABI and layouts stay fixed.
+
+## ADR-040 — Admit verification through the owning session
+
+**Decision, 2026-12-29.** CLI and TUI use `Verification_job`. A GADT separates
+single and paired requests. An abstract attempt moves from requested to
+admitted, executing and settled. Each advance consumes the live token. Check
+the owner generation and the persisted session, including its review flag,
+unresolved effects and last sequence, before admitting. The pure `Plan.permits`
+policy allows inspection during review and pauses mutation, execution,
+verification and reexecution. Accepting a plan does not grant tool authority.
+
+Commit `verification_admitted.v1` before the checker or sandbox probes. Bind
+workspace, source, session, requested argv digest, postimage, paths, side,
+comparison, timeout and sandbox requirement. Each side has a fresh receipt.
+Atomically write the redacted streams, `verification_receipt.v2`, execution,
+bundle and settlement. A crash or storage failure can leave an open admission.
+An explicit acknowledgement records an unknown outcome. Replay and recovery
+never retry it. A candidate that was never started has no receipt. A comparison
+row binds both available results in order and any revocation from the final
+source recheck. Offline inspection recomputes the verdict and leaves missing
+or contradictory pairs incomplete.
+
+## ADR-041 — Bind validation to an image, a purpose and an action set
+
+**Decision, 2026-12-29.** Only exact built-in Dune profiles can request
+validation. On qualified Linux hosts, build a finite checked image, verify
+its contents again while copying, mount the image and staged source read-only,
+use private writable scratch and clear the ambient environment. Record the
+checker, wrapper, dependency targets, invocation, limits, environment and
+manifest in `laccolith.check-scope.v4`. Refuse unavailable runtime identity.
+Replay checks target uniqueness, declared dependency links and the same
+`Dune_profile` invocation without resolving current host tools. This provides
+consistency of local evidence. It cannot attest a mutable database or host.
+
+A claim names a purpose, producer, scope, postimage and obligations. Select
+matching receipt identities before checking conflicts and revocations. A
+review cannot satisfy validation. Legacy unbound rows are readable but supply
+no support. An arbitrary program, even `dune runtest` supplied as a command,
+produces a command observation. Comparison reports preserve that distinction.
+
+For `test`, independently enumerate supported static Dune actions before
+execution and match the process-finish trace after a forced run, including
+multiplicity, directory, program and argument identity. Require a nonempty
+selection, complete execution, consistent pass counts and equivalent cases
+on both sides. Empty, unknown, unsupported, missing and partial results cannot
+establish preservation or improvement. The unit is a Dune action process.
+The adapter makes no claim about assertions inside it. Direct file
+dependencies are supported. An indirect alias, named group or dynamic
+dependency can add unseen actions, so these forms leave the selection
+unknown. A build, compile, format or lint result applies only to its
+declared target.
+
+## ADR-042 — Confirm writer transactions and bound native work
+
+**Decision, 2026-12-29.** The single writer for each open store owns its SQLite
+connection. C binds text, BLOB, int64, real and NULL distinctly. Use transient
+copies and clear bindings on statement reuse. Reuse is scoped to contiguous
+identical statements within a transaction. Do not reorder events or retain a
+statement across jobs. Private undo bytes remain BLOBs outside the public CAS.
+
+A successful SQLite step alone cannot prove that a row was inserted. Read back
+the session root and exact journal suffix in the transaction. Compare display
+rows after redaction and refuse lossy authority records. Check referenced
+artifacts, recovery pins, receipt and undo projections and inspection pins.
+Failure rolls back the batch. A failed settlement leaves prior admissions
+available for reconciliation. Surface storage failure without arbitrary driver
+or trigger text. Cancellation cannot detach an accepted store submission.
+
+The CLI shares four permits for blocking system threads. Join a submitted
+operation before releasing its inputs or workspace lock. Discard cancelled
+reads before issuing capabilities. Preserve mutation observations for owner
+settlement. The TUI lazily starts a single reusable CPU domain for verification
+work. Its lifetime encloses submitted jobs. Standalone checks use a joined
+blocking worker. Neither arrangement authorizes concurrent tool batches.
+
+## ADR-043 — Budget the encoded request and pin applicable instructions
+
+**Decision, 2026-12-29.** Measure the exact encoded body for each model step.
+The local estimate is the byte count divided by four, rounded up. Use the
+tighter input limit after reserving output on a combined window, apply 10%
+headroom and enforce the independent 8 MiB body cap. Drop only whole earlier
+turns. If the current turn cannot fit, refuse generation. Fingerprint the
+selected dialect, stable system text and actual tool declarations. Keep
+volatile metadata outside that fingerprint and out of prior user messages.
+
+Pin and load from the same bounded, no-follow policy snapshot. Nested
+`AGENTS.md` and `CLAUDE.md` apply in ancestor order for explicit attachments
+and typed path-bearing calls. A proposal targeting unseen instructions is
+returned for reconsideration before approval. Content from tools cannot add
+instructions. A changed policy invalidates prior trust. Retain the instruction
+digest and explain a change on resume without disclosing the old contents.
+
+## ADR-044 — Separate transport observations from declared capabilities
+
+**Decision, 2026-12-29.** One first-class adapter binds discovery, URL, auth,
+encoding and decoding. Reject dialect and endpoint type mismatches during
+registration. HTTP probes require a JSON media type. Generation checks the
+selected stream media type before forwarding bytes. Copy libcurl metadata
+before handle cleanup. Report the negotiated HTTP version separately from
+route capabilities. A supervised executable has no implicit HTTP catalog.
+Ordinary probes perform no generation. A billable probe needs an explicit
+request and a usable model.
+
+Qualify the LM Studio REST v1 fixture separately from Chat Completions. Send
+single-message text with `store=false`, suppress reasoning, and wait for
+`chat.end` with matching aggregate output and accounting. Reject server tool
+events as unsupported. Do not silently substitute a compatibility dialect,
+forward client tools or infer remote retention from the request.
+
+## ADR-045 — Report observations without inventing completeness
+
+**Decision, 2026-12-29.** Separate native bytes discarded while draining from
+redacted preview bytes omitted. Capture faults can leave additional loss
+unknown. Clip valid UTF-8 at a character boundary. A missing or corrupt spill
+or expired inspection body stays unavailable. Inspection never recovers raw
+argv or reruns a process. Incremental headless output delays uncertain text
+for redaction and emits one terminal event for each turn or verification
+outcome. Report session phase independently of the current advisory lock.
+
+Discovery applies a bounded subset of Git-style patterns and nested ignore
+rules. Refuse unsupported globs and mark unknown subtrees partial. Strict
+verification discovery remains separate. Transaction schemas describe ordered
+preflight, individually visible installs and conditional rollback. An external
+reader may observe a prefix of the transaction, and conflicts during rollback
+remain visible to recovery.
+
+## ADR-046 — Session discovery and independent databases
+
+**Decision**
+
+Amend ADR-026's storage layout. Keep one host-owned SQLite writer on the
+dedicated Eio domain and give each data set a separate lifecycle. This is a
+[planned change](../roadmap/production-workplan.md#before-phase-7).
+
+| Target under private user state | Responsibility |
+|---|---|
+| `sessions.db` | Rebuildable directory of session IDs, workspace identities and locations, redacted titles, activity times, route/model labels and status hints |
+| `<workspace-id>/journal.db` | Authoritative session events, tool exchanges, plans, approvals, evidence, recovery and undo records |
+| `<workspace-id>/artifacts/` | Bounded, content-addressed retained output with journal references and separate protection for required recovery material |
+| `<workspace-id>/index.db` | Disposable source-derived generations, symbols, relations, codemaps and retrieval caches |
+| `<workspace-id>/memory.db` | Governed project knowledge with provenance, expiry and deletion controls |
+| `user-memory.db` | Separately governed user preferences and learning across projects |
+
+Preserve existing workspace directory names and journal locations. Commit
+session activity and explicit titles to the journal first. Refresh the directory
+idempotently from committed records. A crash between writes can leave a stale
+listing. Reconcile it on restart without requiring a transaction across files.
+Keep local listing and explicit local resume available during directory repair.
+
+**Why**
+
+Users need to find work from any directory. Only the owning workspace can
+authorize execution. Indexing session transcripts or tool captures duplicates
+potentially sensitive content and makes repository facts depend on what a
+previous agent happened to read.
+
+**Consequences**
+
+- Treat directory entries as hints. Store no transcript, raw tool payload,
+  credential or grant in the directory. Validate the original workspace and
+  journal and acquire exclusive session ownership before resuming. Never
+  inherit live approvals, silently redirect history or execute a pending effect.
+- Refresh the index from current workspace inputs. Tool mutations can trigger
+  invalidation. Tool output cannot supply index facts. Rebuilding the index
+  leaves sessions, evidence, recovery data and governed memory intact.
+- Keep large captures out of the global directory and index. Deduplicate
+  retained bodies and preserve the bounded tool exchange needed for replay.
+  Report missing captures explicitly. Cache eviction cannot remove a required
+  preimage or invalidate an otherwise retained recovery record.
+
+## ADR-047 — Review context handoffs
+
+**Planned decision.** Extend ADR-033 with an explicit way to continue a task
+after changing providers or models. Automatic replay stays scoped to the
+current destination. The local transcript may contain more than the next
+provider is allowed to receive.
+
+The user can prepare a redacted summary, choose turns or review all eligible
+history. The host checks disclosure rules and protocol completeness, shows
+the destination and outgoing content, then binds confirmation to that
+content, workspace, trust epoch, route, model and credential scope. A change
+invalidates the preview. Cancelling or declining leaves prior history private.
+
+Record the approved material as new context at the destination. Preserve
+the original journal and scope boundaries. Exclude private reasoning,
+credentials, recovery images and authority. Historical tool results retain
+their status as observations. Clear reusable approvals on every switch.
+Resume and replay cannot repeat a transfer or turn a prior confirmation into
+permission to share additional history.
+
+## ADR-048 — Resolve model limits per route
+
+**Planned decision.** Extend ADR-034 and ADR-043. Gateways can expose a
+namespaced model without limits or impose a smaller window than the base
+model. Bind user settings to the selected route and exact resolved model ID.
+Preserve the provider record and wire ID. A configured value can fill a
+gap or lower a limit. It cannot raise a known hard ceiling or establish
+provider support.
+
+Resolve limits once per request and share the values and their sources
+across the UI, headless metadata and request builder. Keep local prompt
+budgets and compaction thresholds separate from provider parameters.
+Record the effective limits with the attempt so later configuration changes
+cannot alter the explanation of a past budgeting decision.

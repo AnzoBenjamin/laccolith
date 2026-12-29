@@ -74,7 +74,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:RUNNER_ARCH -ne 'X64') { throw 'Expected Windows x64' }
-          opam install -y dune.3.25.0 eio.1.7 eio_main.1.7 angstrom.0.16.1 yojson.3.0.0
+          opam install -y dune.3.25.0 eio.1.7 eio_main.1.7 angstrom.0.16.1 csexp.1.6.0 qcheck-core.0.91 yojson.3.0.0
       - name: Capture sources and toolchain
         id: before
         run: python -B scripts/ci/windows-validate.py before --root "$env:RUNNER_TEMP/laccolith-ci" --profile $env:PROFILE --version $env:LACCOLITH_BUILD_VERSION

@@ -30,6 +30,7 @@ let bind t (ctx : Workspace_tools.host_ctx) (route : Request_builder.resolved_ro
   binding
 
 let executable root exe =
+  Native_worker.run ~label:"command identity" @@ fun () ->
   try
     let path = Unix.realpath (Laccolith_sys.Proc.executable exe) in
     let stat = Unix.stat path in
@@ -41,7 +42,7 @@ let executable root exe =
 let scope (ctx : Workspace_tools.host_ctx) (proposal : Tool_dispatch.proposal) =
   match proposal.repeat with
   | Further_edits path ->
-      if List.mem path Workspace_state.policy_files then None
+      if Workspace_state.is_policy_file path then None
       else Some {key=Edit path; before=proposal.preimage; after=proposal.postimage;
                  label=Printf.sprintf "Further edits to %S on top of the last result" path}
   | Exact_argv _ when Sys.win32 -> None

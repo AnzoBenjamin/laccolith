@@ -1,6 +1,11 @@
 opam-version: "2.0"
 name: "laccolith"
 version: "dev"
+maintainer: "https://github.com/AnzoBenjamin/laccolith/issues"
+authors: "Laccolith contributors"
+homepage: "https://github.com/AnzoBenjamin/laccolith"
+bug-reports: "https://github.com/AnzoBenjamin/laccolith/issues"
+dev-repo: "git+https://github.com/AnzoBenjamin/laccolith.git"
 synopsis:
   "Laccolith: local-first, BYOK coding CLI built with OCaml 5 and Zig"
 depends: [
@@ -33,6 +38,7 @@ depends: [
   "ocamlfind" {= "1.9.9~preview"}
   "optint" {= "0.3.1"}
   "psq" {= "0.2.1"}
+  "qcheck-core" {with-test & = "0.91"}
   "seq" {= "base"}
   "thread-table" {= "1.0.0"}
   "topkg" {= "1.1.1"}

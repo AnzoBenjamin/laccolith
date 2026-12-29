@@ -217,6 +217,8 @@ let capabilities_of_route (r : resolved_route) =
     losses :=
       "Local OpenAI-compatible runtime may omit server-side prompt cache accounting"
       :: !losses;
+  if r.dialect = Providers.Lmstudio_native then
+    losses := "LM Studio REST v1 accepts a single user input. Custom tools and transcript history are unavailable." :: !losses;
   if r.dialect = Providers.Openai_chat_completions then
     losses :=
       "Chat Completions dialect does not support Responses store:false flag"
@@ -226,10 +228,10 @@ let capabilities_of_route (r : resolved_route) =
       r.dialect = Providers.Anthropic_messages
       || r.dialect = Providers.Openai_responses
       || r.dialect = Providers.Google_gemini
-      || r.dialect = Providers.Vertex_gemini
-      || r.dialect = Providers.Lmstudio_native;
-    supports_tool_calling = true;
-    supports_remote_store_off = r.dialect = Providers.Openai_responses && profile <> Openrouter;
+      || r.dialect = Providers.Vertex_gemini;
+    supports_tool_calling = r.dialect <> Providers.Lmstudio_native;
+    supports_remote_store_off = r.dialect = Providers.Lmstudio_native ||
+      (r.dialect = Providers.Openai_responses && profile <> Openrouter);
     requires_auth = r.requires_auth;
     feature_losses = List.rev !losses;
   }
@@ -338,15 +340,30 @@ let metadata_of_model ~gemini_names obj =
         tool_calling;
       }
 
+let lmstudio_model row =
+  match model_field "type" row, model_field "key" row with
+  | `String "llm", `String key ->
+      let loaded = match model_field "loaded_instances" row with
+        | `List instances -> List.map (fun entry ->
+            model_field "config" entry |> model_field "context_length") instances
+        | _ -> [] in
+      let limits = List.filter_map (fun value -> first_int [value])
+        (model_field "max_context_length" row :: loaded) in
+      let limit = match limits with [] -> None | h::t -> Some (List.fold_left min h t) in
+      Option.map (fun m -> {m with tool_calling=Some false; context_window_tokens=limit})
+        (metadata_of_model ~gemini_names:false (`Assoc ["id",`String key]))
+  | _ -> None
+
 let extract_model_catalog ?dialect json =
   let open Yojson.Basic.Util in
   try
     let obj = Stream_json.parse json in
-    let gemini_names, rows = match member "data" obj with
+    if dialect=Some Lmstudio_native then List.filter_map lmstudio_model (member "models" obj |> to_list)
+    else let gemini_names, rows = match member "data" obj with
       | `List rows -> false, rows
       | _ -> true, (member "models" obj |> to_list) in
     let gemini_names = match dialect with
-      | Some d -> d = Providers.Google_gemini
+      | Some d -> d = Providers.Google_gemini || d = Providers.Vertex_gemini
       | None -> gemini_names in
     List.filter_map (metadata_of_model ~gemini_names) rows
   with Stream_json.Malformed | Type_error _ -> []
@@ -386,7 +403,9 @@ let output_allowance ?dialect metadata =
     | Some Providers.Anthropic_messages ->
         Some (min anthropic_default_output
                 (Option.value ~default:anthropic_default_output metadata.max_output_tokens))
-    | _ -> metadata.max_output_tokens in
+    | _ -> (match metadata.max_output_tokens, metadata.context_window_tokens with
+        | None,Some _ -> Some 4096
+        | explicit,_ -> explicit) in
   match output, metadata.context_window_tokens with
   | Some n, Some window -> Some (min n (max 1 (window / 2)))
   | _ -> output
@@ -422,14 +441,14 @@ let native_tools (dialect : Providers.dialect) =
         ["type", `String "array"; "items", `Assoc (
           ["type", `String "object";
            "properties", `Assoc (List.map (fun f -> f.key, `Assoc (property_schema f.kind)) fields)]
-          @ (if dialect = Google_gemini then [] else ["additionalProperties", `Bool false])
+          @ (if dialect = Google_gemini || dialect = Vertex_gemini then [] else ["additionalProperties", `Bool false])
           @ (if required=[] then [] else ["required", strings required]))] in
   let property field = field.key, `Assoc (property_schema field.kind) in
   let declaration schema =
     let required = List.filter_map (fun f -> if f.required then Some f.key else None) schema.fields in
     (* Gemini's parameters use a subset of OpenAPI, not full JSON Schema.
        The host enforces closed objects regardless of wire support. *)
-    let closed = if dialect = Google_gemini then [] else ["additionalProperties", `Bool false] in
+    let closed = if dialect = Google_gemini || dialect = Vertex_gemini then [] else ["additionalProperties", `Bool false] in
     let params = `Assoc (["type", `String "object";
       "properties", `Assoc (List.map property schema.fields)] @ closed @
       (if required = [] then [] else ["required", strings required])) in
@@ -504,7 +523,6 @@ let native_history dialect compiled =
         in batch @ history remaining
   and history = function
     | [] -> []
-    | [User_msg text] -> [plain "user" (text ^ "\n\n" ^ compiled.suffix_text)]
     | User_msg text :: tail -> plain "user" text :: history tail
     | Assistant_msg text :: Step_boundary :: (Tool_exchange _ :: _ as batch)
     | Assistant_msg text :: (Tool_exchange _ :: _ as batch) -> group (Some text) [] [] batch
@@ -518,7 +536,9 @@ let encode ?(include_tools=false) ?store_remote ?(max_tokens=anthropic_default_o
   let open Yojson.Basic in
   let history = native_history dialect compiled in
   let model = "model",`String model and stream = "stream",`Bool true in
-  let system = `String compiled.prefix_text in
+  (* Ephemeral host metadata belongs after the stable system instructions.
+     Appending it to the last user turn rewrites history on continuation. *)
+  let system = `String (compiled.prefix_text ^ "\n" ^ compiled.suffix_text) in
   let fields = match dialect with
     | Openai_responses ->
         let fields = [model;stream;"instructions",system;"input",`List history] in
@@ -537,7 +557,10 @@ let encode ?(include_tools=false) ?store_remote ?(max_tokens=anthropic_default_o
          "contents",`List history] in
         Option.fold ~none:fields ~some:(fun n -> fields @ ["generationConfig",`Assoc ["maxOutputTokens",`Int n]]) max_output_tokens
     | Lmstudio_native ->
-        let fields = [model;stream;"input",`List history;"system_prompt",system] in
+        let input = match compiled.transcript with
+          | [User_msg text] -> `String text
+          | _ -> invalid_arg "LM Studio native history unavailable" in
+        let fields = [model;stream;"input",input;"system_prompt",system;"store",`Bool false] in
         Option.fold ~none:fields ~some:(fun n -> fields @ ["max_output_tokens",`Int n]) max_output_tokens
     | Bedrock_converse ->
         let fields = ["messages",`List history; "system",`List [`Assoc ["text",system]]] in
@@ -547,7 +570,7 @@ let encode ?(include_tools=false) ?store_remote ?(max_tokens=anthropic_default_o
         let fields = [model;stream;"messages",`List (sys::history)] in
         Option.fold ~none:fields ~some:(fun n -> fields @ ["max_tokens",`Int n]) max_output_tokens
   in
-  let fields = if not include_tools then fields else
+  let fields = if not include_tools || dialect=Lmstudio_native then fields else
       let tools = "tools", native_tools dialect in
       match dialect with
       | Bedrock_converse -> ("toolConfig", `Assoc [tools]) :: fields
@@ -568,7 +591,15 @@ let build_gemini_body ~compiled = encode ~model:"" ~compiled Google_gemini
 (* A single selection binds a dialect's endpoint, authentication, payload and
    transport decoder. Generation and discovery share authentication, but only
    generation signs a body and negotiates a stream. *)
+type discovery = Http_catalog of string | Executable | No_catalog
+
+type catalog_observation =
+  | Catalog of {models:model_metadata list; media_type:string; version:string option}
+  | Bridge_ready
+  | Discovery_unavailable of string
+
 module type Adapter = sig
+  val discovery : discovery
   val url : base_url:string -> model:string -> string
   val headers : ?body:string -> resolved_route -> string array
   val catalog_headers : resolved_route -> string array
@@ -592,8 +623,9 @@ let bedrock_auth (route : resolved_route) body access_key =
   | _ -> []
 
 let adapter dialect =
-  let bind ?(extra=[]) ?(accept="text/event-stream") url auth =
+  let bind ?(discovery=Http_catalog "/models") ?(extra=[]) ?(accept="text/event-stream") url auth =
     (module struct
+      let discovery = discovery
       let url ~base_url ~model = url (strip_trailing_slash base_url) model
       let auth ?body (r : resolved_route) =
         match r.requires_auth, r.api_key with
@@ -624,17 +656,31 @@ let adapter dialect =
       (fun _ _ key -> ["x-api-key: " ^ key])
   | Google_gemini -> bind gemini (fun _ _ key -> ["x-goog-api-key: " ^ key])
   | Vertex_gemini -> bind gemini bearer
-  | Lmstudio_native -> bind (suffix "/api/v1/chat") bearer
+  | Lmstudio_native -> bind ~discovery:(Http_catalog "/api/v1/models") (suffix "/api/v1/chat") bearer
   | Bedrock_converse ->
-      bind ~accept:"application/vnd.amazon.eventstream" (fun base model ->
+      bind ~discovery:No_catalog ~accept:"application/vnd.amazon.eventstream" (fun base model ->
         Printf.sprintf "%s/model/%s/converse-stream" base (Sigv4.encode_label model)) bedrock_auth
-  | Supervised_cli -> bind (suffix "") (fun _ _ _ -> [])
+  | Supervised_cli -> bind ~discovery:Executable (suffix "") (fun _ _ _ -> [])
 
 let endpoint_url ~dialect =
   let module A = (val adapter dialect) in A.url
 
 let build_request_body ?include_tools ?metadata (r : resolved_route) ~compiled =
   let module A = (val adapter r.dialect) in A.body ?include_tools ?metadata r ~compiled
+
+let effective_tools (r:resolved_route) metadata =
+  if not (capabilities_of_route r).supports_tool_calling then Some false
+  else Option.bind metadata (fun m -> m.tool_calling)
+
+let compile_request (r:resolved_route) ~metadata ~include_tools ~prefix ~suffix ~transcript ~token_budget =
+  if r.dialect=Lmstudio_native && (match transcript with [User_msg _] -> false | _ -> true)
+  then Error "LM Studio native history unavailable. Start a new single-message session or explicitly select a compatible route."
+  else if include_tools && effective_tools r metadata=Some false then Error "selected_model_tool_calling_unavailable"
+  else
+    let schemas = if include_tools then [Yojson.Basic.to_string (native_tools r.dialect)] else [] in
+    let prefix = {prefix with tool_schemas=dialect_to_string r.dialect :: prefix.tool_schemas @ schemas} in
+    let encode compiled = build_request_body ~include_tools ?metadata r ~compiled in
+    Ok (fit_wire ~encode ~token_budget ~prefix ~suffix ~transcript)
 
 let build_headers ?body (r : resolved_route) =
   let module A = (val adapter r.dialect) in A.headers ?body r
@@ -690,26 +736,41 @@ let route_of_user_config ~name ~dialect ~base_url ~model ~credential_ref =
     store_remote = false;
   }
 
-let catalog_url (r : resolved_route) =
-  match r.dialect with
-  | Providers.Lmstudio_native -> strip_trailing_slash r.base_url ^ "/api/v1/models"
-  | Providers.Supervised_cli -> r.base_url
-  | _ -> r.base_url ^ "/models"
-
-let fetch_model_catalog ?(should_cancel=fun () -> false) (r : resolved_route) =
-  if not (route_is_ready r) then Error "route_unconfigured"
-  else if r.dialect = Bedrock_converse then Error "bedrock_catalog_unavailable"
-  else
-    let module A = (val adapter r.dialect) in
+let discover ?(should_cancel=fun () -> false) (r : resolved_route) =
+  let module A = (val adapter r.dialect) in
+  if should_cancel () then Discovery_unavailable "cancelled"
+  else if not (route_is_ready r) then Discovery_unavailable "route_unconfigured"
+  else match A.discovery with
+  | No_catalog -> Discovery_unavailable "bedrock_catalog_unavailable"
+  | Executable ->
+      (* Inspect the selected executable without launching it or issuing an
+         HTTP request. A bridge has no implicit catalog protocol. *)
+      (try
+         let path = Providers.bridge_path r.url in
+         Unix.access path [Unix.X_OK];
+         if (Unix.stat path).st_kind = Unix.S_REG then Bridge_ready
+         else Discovery_unavailable "bridge_executable_unavailable"
+       with Unix.Unix_error _ | Stream_json.Malformed -> Discovery_unavailable "bridge_executable_unavailable")
+  | Http_catalog path ->
     let headers = A.catalog_headers r in
     let res, cancelled = Laccolith_sys.Http.get_cancellable ~should_cancel
-        ~url:(catalog_url r) ~headers ~timeout_ms:15000 in
-    if cancelled then Error "cancelled"
-    else if res.curl_code <> 0 then Error (Printf.sprintf "transport_error(curl=%d)" res.curl_code)
+        ~url:(r.base_url ^ path) ~headers ~timeout_ms:15000 in
+    if cancelled then Discovery_unavailable "cancelled"
+    else if res.curl_code <> 0 then Discovery_unavailable (Printf.sprintf "transport_error(curl=%d)" res.curl_code)
     else if res.http_status < 200 || res.http_status >= 300 then
-      Error (Printf.sprintf "http_%d" res.http_status)
-    else match extract_model_catalog ~dialect:r.dialect res.body with
-      | [] -> Error "empty_or_invalid_catalog"
-      | models -> Ok models
+      Discovery_unavailable (Printf.sprintf "http_%d" res.http_status)
+    else match res.content_type with
+    | Some media_type when media_type="application/json" ||
+        (String.starts_with ~prefix:"application/" media_type && String.ends_with ~suffix:"+json" media_type) ->
+        (match extract_model_catalog ~dialect:r.dialect res.body with
+         | [] -> Discovery_unavailable "empty_or_invalid_catalog"
+         | models -> Catalog {models; media_type; version=res.http_version})
+    | _ -> Discovery_unavailable "catalog_media_type_unavailable"
+
+let fetch_model_catalog ?should_cancel r =
+  match discover ?should_cancel r with
+  | Catalog {models;_} -> Ok models
+  | Bridge_ready -> Error "bridge_catalog_unsupported"
+  | Discovery_unavailable reason -> Error reason
 
 let fetch_models route = Result.map (List.map (fun m -> m.id)) (fetch_model_catalog route)

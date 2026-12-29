@@ -12,7 +12,7 @@ let enter {base;active_worktree;switch_session;_} (m:Tui_model.model) =
   match !active_worktree with
   | Some lease ->
       let changed =
-        match Laccolith_verify.Worktree.status lease with
+        match Publication.IO.status lease with
         | Ok xs -> Printf.sprintf "%d changed" (List.length xs)
         | Error _ -> "status unavailable"
       in
@@ -29,7 +29,7 @@ let enter {base;active_worktree;switch_session;_} (m:Tui_model.model) =
       let target = Filename.concat (Filename.get_temp_dir_name ())
           (Workspace_state.fresh_session "laccolith-wt") in
       match
-        Laccolith_verify.Worktree.create
+        Publication.IO.create
           ~repo_root:base.ctx.workspace_root ~target_dir:target
       with
       | Error msg ->
@@ -42,7 +42,7 @@ let enter {base;active_worktree;switch_session;_} (m:Tui_model.model) =
           match Session_owner.open_session ~workspace_root:lease.path
                   ~session_id:(Workspace_state.fresh_session "isolated") with
           | exception Workspace_state.Unsafe_state error ->
-              let cleanup = match Laccolith_verify.Worktree.remove lease with
+              let cleanup = match Publication.IO.remove lease with
                 | Ok () -> ""
                 | Error msg -> "; retained " ^ lease.path ^ ": " ^ msg in
               {m with pending_action=None;
@@ -65,7 +65,7 @@ let publish {base;active_worktree;switch_session;wait_for_approval} (m:Tui_model
           Some "Not in an isolated worktree (run /worktree first)";
       }
   | Some lease -> (
-      match Laccolith_verify.Worktree.diff lease with
+      match Publication.IO.diff lease with
       | Error msg ->
           {
             m with
@@ -140,7 +140,7 @@ let discard {base;active_worktree;switch_session;wait_for_approval} (m:Tui_model
   | Some lease ->
       let blocked msg = {m with pending_action=None;
         status_flash=Some ("Discard blocked; retained " ^ lease.path ^ ": " ^ msg)} in
-      match Laccolith_verify.Worktree.diff lease with
+      match Publication.IO.diff lease with
       | Error msg -> blocked msg
       | Ok approved_patch ->
           let prompt : Tui_model.approval_prompt = {
@@ -153,7 +153,7 @@ let discard {base;active_worktree;switch_session;wait_for_approval} (m:Tui_model
           | Decision_always | Decision_cancel | Decision_deny _ ->
               {reviewed with status_flash=Some "Discard cancelled; retained worktree"}
           | Decision_allow ->
-              match Laccolith_verify.Worktree.discard lease ~approved_patch with
+              match Publication.IO.discard lease ~approved_patch with
               | Error msg -> blocked msg
               | Ok () ->
                   active_worktree := None;

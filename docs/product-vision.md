@@ -128,6 +128,13 @@ Roles are ordinary definitions interpreted by one pure run state machine. Each
 role declares its tools, context policy, evidence obligations, and authority
 limits. Prompt text never creates authority. Subagents use the same roles with
 bounded child context, authenticated task identity, and typed result handoff.
+The target [orchestration contract](architecture/orchestration.md) composes
+small task reducers under a supervisor. Child admission, report receipt, cleanup,
+settlement and parent join are distinct. Child budgets are allocations from the
+parent; unresolved effects and spending survive cancellation. Independent reads
+may overlap after qualification, while direct writes and arbitrary commands
+serialize against workspace access. Concurrent editing uses separate worktrees
+with independently reviewed publication.
 
 ## Product principles
 

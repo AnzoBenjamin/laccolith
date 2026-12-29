@@ -27,7 +27,7 @@ if [[ $(uname -s) == Darwin ]]; then
 fi
 test -s "$dir/BUILD.json"
 test -s "$dir/README.md"
-test "$("$dir/laccolith" --version)" = "laccolith $version (sys-abi 5)"
+test "$("$dir/laccolith" --version)" = "laccolith $version (sys-abi 6)"
 "$dir/laccolith" --capabilities --json
 sh "$here/cli_smoke.sh" "$dir/laccolith"
 if [[ ${3:-} == --providers ]]; then

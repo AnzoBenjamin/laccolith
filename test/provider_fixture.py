@@ -9,6 +9,7 @@ from pathlib import Path
 import pty
 import select
 import signal
+import socket
 import sqlite3
 import struct
 import zlib
@@ -63,6 +64,9 @@ def check_tools(dialect, tools):
         name = fn["name"]
         seen.add(name)
         assert fn["description"]
+        if name == "edit_files_transaction":
+            assert all(word in fn["description"] for word in ("ordered", "visible", "conditional rollback"))
+            assert "atomic" not in fn["description"]
         if dialect == BEDROCK:
             assert set(fn) == {"name", "description", "inputSchema"}
             schema = fn["inputSchema"]["json"]
@@ -234,11 +238,16 @@ def stream(dialect, calls=(), text="", fault=None):
     return s + terminal * (2 if fault == "duplicate" else 1)
 
 
-def native_stream(text="OK"):
-    return (frame({"response_id": "lm-resp", "model": "fixture"}, "message.start") +
-            frame({"content": text}, "message.delta") +
-            frame({"usage": {"prompt_tokens": 20, "completion_tokens": 1},
-                   "stop_reason": "stop"}, "message.end"))
+def native_stream(text="OK", finish=True):
+    # LM Studio 0.4.0 REST v1. The final envelope repeats the generated output.
+    model = {"model_instance_id": "fixture"}
+    rendered = (anthropic("chat.start", **model) + anthropic("prompt_processing.start") +
+                anthropic("prompt_processing.end") + anthropic("message.start") +
+                anthropic("message.delta", content=text) + anthropic("message.end"))
+    if not finish:
+        return rendered
+    return rendered + anthropic("chat.end", result=dict(**model,
+        output=[dict(type="message", content=text)], stats=dict(input_tokens=20, total_output_tokens=1)))
 
 
 # Bedrock Runtime 2023-09-30, REST/JSON ConverseStream. The event name
@@ -372,26 +381,38 @@ def cache_stream():
 
 class Fixture(http.server.BaseHTTPRequestHandler):
     catalog_available = True
+    catalog_type = "Application/JSON; charset=utf-8"
+    stream_type = "text/event-stream; charset=utf-8"
+    catalog_status = 200
 
     def log_message(self, *args):
         pass
 
     def do_GET(self):
+        if self.path == "/proxy/v1/models":
+            if self.headers.get("Authorization") != "Bearer fixture-token":
+                self.send_error(401)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"other"},{"id":"gateway/fixture"}]}')
+            return
         if self.path.endswith("/api/v1/models"):
             if not self.catalog_available:
                 self.send_error(503)
                 return
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", self.catalog_type)
             self.end_headers()
-            self.wfile.write(b'{"data":[{"id":"fixture","context_length":8192}]}')
+            self.wfile.write(b'{"models":[{"type":"llm","key":"fixture","max_context_length":8192,"capabilities":{"trained_for_tool_use":true}}]}')
             return
         if self.path == "/azure/v1/models":
             assert self.headers["Authorization"] == "Bearer fixture-key" and "api-key" not in self.headers
         elif self.path.startswith("/v1/projects/"):
             assert self.headers["Authorization"] == "Bearer fixture-token"
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", self.catalog_type)
             self.end_headers()
             self.wfile.write(b'{"data":[{"id":"fixture","context_length":8192,"max_output_tokens":2048}]}')
             return
@@ -407,8 +428,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         if not self.catalog_available:
             self.send_error(503)
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_response(self.catalog_status)
+        self.send_header("Content-Type", self.catalog_type)
         self.end_headers()
         if dialect == GEMINI:
             model = {"name": "models/fixture", "inputTokenLimit": 8192, "outputTokenLimit": 2048}
@@ -424,6 +445,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             {"id": "gpt-6.1-sol", "object": "model", "owned_by": "gateway"},
             {"id": "large-output", "max_output_tokens": 8192},
             {"id": "small-window", "context_length": 4096},
+            {"id": "tight", "input_token_limit": 512},
             {"id": "too-small", "input_token_limit": 1}]}).encode())
 
     def do_POST(self):
@@ -440,7 +462,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                   "vertex_gemini": "/v1/projects/proj/locations/us-central1/publishers/google/models/fixture:streamGenerateContent?alt=sse",
                   BEDROCK: "/bedrock/model/fixture%3A0/converse-stream",
                   "lmstudio_native": "/api/v1/chat"}
-        assert self.path == routes[route], (self.path, routes[route], route)
+        if self.path == "/proxy/v1/responses":
+            assert self.headers.get("Authorization") == "Bearer fixture-token"
+        else:
+            assert self.path == routes[route], (self.path, routes[route], route)
         if route == BEDROCK:
             data = self.rfile.read(int(self.headers["Content-Length"]))
             check_bedrock_request(self, data)
@@ -476,7 +501,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 return
             status, response = responses.pop(0)
             self.send_response(status)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Type", self.stream_type)
             self.end_headers()
             data = response.encode()
             for i in range(0, len(data), 7):
@@ -495,7 +520,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             release.wait(10)
             return
         self.send_response(status)
-        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Type", self.stream_type)
         self.end_headers()
         data = response.encode()
         for i in range(0, len(data), 7):
@@ -570,10 +595,12 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     env["VERTEX_TOKEN"] = "fixture-token"
     opts = dict(env=env, cwd=workspace, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def run(*args, code=0):
+    def run(*args, code=0, error=None):
         p = subprocess.run([cli, *args], timeout=12, **opts)
         assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
         assert "fixture-private-error" not in p.stdout + p.stderr
+        if error is not None:
+            assert error in p.stderr, (args, p.stderr)
         return p.stdout
 
     def rows(*args, code=0):
@@ -581,6 +608,14 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
 
     def journal(sid, kind):
         return [json.loads(e["payload"]) for e in rows("replay", sid) if e.get("kind") == kind]
+
+    def check_transport(events, steps=1, media='text/event-stream'):
+        sid = events[0]['session_id']
+        observed = journal(sid, 'transport.v1')
+        expected = [dict(attempt=f'{sid}/1/{step}', transport='http' if media else 'bridge',
+                         http_status=200 if media else None, http_version='HTTP/1.0' if media else None,
+                         content_type=media, curl_code=0 if media else None) for step in range(1, steps + 1)]
+        assert observed == expected, (observed, expected)
 
     url = f"http://127.0.0.1:{server.server_port}/v1"
 
@@ -628,6 +663,46 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
               GEMINI: ["blocked", "bad_part"], CHAT: ["missing_finish", "premature_finish", "incomplete"]}
     counts = {ANTHROPIC: (20, 7, 12, 3), RESPONSES: (20, None, 0, None),
               GEMINI: (20, 7, None, None), CHAT: (20, None, None, None)}
+    # A stopped listener, a missing local key and an upstream quota refusal
+    # require different fixes. No automatic retry or change of model.
+    dialect = RESPONSES
+    # Probing a bind-only socket can time out on macOS instead of getting ECONNREFUSED.
+    # A connected client's local port stays reserved without a listener.
+    with socket.create_connection(server.server_address, timeout=5) as client:
+        add("stopped", RESPONSES, f"http://127.0.0.1:{client.getsockname()[1]}/v1")
+        diagnostic = run("doctor", "provider", "stopped")
+        assert "transport_error(curl=7)" in diagnostic and "service is running" in diagnostic, diagnostic
+        run("provider", "remove", "stopped")
+    run("provider", "add", "gateway", "--dialect", RESPONSES,
+        "--base-url", url.replace("/v1", "/proxy/v1"), "--model", "gateway/fixture",
+        "--credential-ref", "none")
+    assert "No credential sent" in run("doctor", "provider", "gateway")
+    run("provider", "probe", "gateway", "--allow-billable", code=1, error="No credential sent")
+    assert not requests
+    run("provider", "rotate", "gateway", "--credential-ref", "env:VERTEX_TOKEN")
+    env["LACCOLITH_MODEL"] = "auto"
+    assert "first listed model (other)" in run("provider", "probe", "gateway")
+    assert not requests
+    env.pop("LACCOLITH_MODEL")
+    expect(stream(RESPONSES, text="OK"))
+    run("provider", "probe", "gateway", "--allow-billable")
+    assert len(requests) == 1 and requests[0]["model"] == "gateway/fixture"
+    assert requests[0]["input"] == [{"role": "user", "content": "Reply with exactly OK and nothing else."}]
+    expect(stream(RESPONSES, text="fixture-private-error"))
+    run("provider", "probe", "gateway", "--allow-billable", code=1, error="reply did not match OK")
+    expect(json.dumps({"error": {"code": "insufficient_user_quota",
+                                 "message": "fixture-private-error"}}), status=403)
+    rejected = rows("-p", "limited", code=1)
+    assert len(requests) == 1 and "HTTP 403 · insufficient quota" in rejected[-1]["status"]
+    assert not any(e["event"] == "tool_executed" for e in rejected)
+    expect(json.dumps({"error": {"code": "content-blocked", "type": "agent_router_api_error",
+                                 "message": "fixture-private-error"}}), status=400)
+    rejected = rows("-p", "Hello!", code=1)
+    assert len(requests) == 1 and requests[0]["input"] == [{"role": "user", "content": "Hello!"}]
+    assert "[INDEX]" in requests[0]["instructions"]
+    assert "HTTP 400 · provider blocked the request (content-blocked)" in rejected[-1]["status"]
+    assert not any(e["event"] == "tool_executed" for e in rejected)
+    run("provider", "remove", "gateway")
     for dialect in (RESPONSES, ANTHROPIC, GEMINI, CHAT):
         add(dialect, dialect)
         run("provider", "set-default", dialect)
@@ -677,6 +752,16 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         assert events[0]["input_budget_tokens"] == (7372 if dialect == GEMINI else 5529)
         assert events[0]["max_output_tokens"] == 2048
         assert events[-1]["status"] == "completed"
+        first_input, offset = {GEMINI: ("contents", 0), RESPONSES: ("input", 0),
+                               CHAT: ("messages", 1), ANTHROPIC: ("messages", 0)}[dialect]
+        assert all(body[first_input][offset] == requests[0][first_input][offset] for body in requests)
+        costs = journal(events[0]["session_id"], "request_budget.v1")
+        check_transport(events, steps=3)
+        assert len(costs) == 3 and costs[0]["estimated_tokens"] == events[0]["estimated_tokens"]
+        for cost, body in zip(costs, requests):
+            actual = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
+            assert cost["bytes"] == actual and cost["estimated_tokens"] == (actual + 3) // 4
+            assert cost["prefix"] == events[0]["prefix_digest"]
         expected = continuation(dialect, first, read_outputs)
         assert history(dialect, requests[1]) == expected, requests[1]
         expected += continuation(dialect, following, read_outputs[:1])
@@ -694,6 +779,28 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         rows("resume", sid, "-p", "next")
         assert history(dialect, requests[0])[:-2] == expected, requests[0]
         assert json.loads(run("inspect", sid))["turn"] == 2
+
+        env["LACCOLITH_MODEL"] = "tight"
+        expect()
+        tight = rows("-p", "ping", code=1)
+        assert tight[0]["input_budget_tokens"] == 460 < tight[0]["estimated_tokens"]
+        assert not requests and "input budget exceeded" in tight[-1]["status"]
+        env.pop("LACCOLITH_MODEL")
+        if dialect == CHAT:
+            Fixture.catalog_type = "text/html"
+            run("provider", "probe", CHAT, code=1)
+            assert "media_type" in run("doctor", "provider", CHAT) and not requests
+            Fixture.catalog_type = "application/json; charset=UTF-8"
+            Fixture.catalog_status = 401
+            assert "Authentication failed" in run("doctor", "provider", CHAT) and not requests
+            Fixture.catalog_status = 200
+            assert "HTTP/1.0" in run("provider", "probe", CHAT)
+            Fixture.stream_type = "text/html"
+            expect(stream(dialect, first, text="wrong media type"))
+            bad = rows("-p", "wrong media", code=1)
+            assert "media_type" in bad[-1]["status"] and not any(
+                e["event"] in ("text_delta", "tool_executed") for e in bad)
+            Fixture.stream_type = "text/event-stream"
 
         # The model can request more than eight successive tool batches in one
         # turn. Check the actual wire transcript, attempt IDs and replay state.
@@ -858,8 +965,19 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     run("provider", "set-default", "lmstudio-native")
     expect(native_stream())
     native_events = rows("-p", "native lm studio")
+    check_transport(native_events)
     assert native_events[-1]["status"] == "completed" and len(requests) == 1
-    assert requests[0]["model"] == "fixture" and "input" in requests[0]
+    assert native_events[0]["tool_calling"] is False and native_events[0]["context_window_tokens"] == 8192
+    assert requests[0]["model"] == "fixture" and requests[0]["input"] == "native lm studio"
+    assert "tools" not in requests[0] and requests[0]["store"] is False and "integrations" not in requests[0]
+    assert "Custom tools" in run("provider", "capabilities", "lmstudio-native")
+    expect()
+    run("resume", native_events[0]["session_id"], "-p", "again", "--json", code=2)
+    assert not requests
+    expect(native_stream(finish=False))
+    assert rows("-p", "incomplete", code=6)[-1]["status"] == "uncertain"
+    expect(native_stream() + anthropic("message.start"))
+    assert "invalid stream" in rows("-p", "late", code=1)[-1]["status"]
     run("provider", "set-default", CHAT)
     run("provider", "remove", "lmstudio-native")
 
@@ -869,7 +987,9 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     run("provider", "set-default", "vertex")
     expect(stream(GEMINI, text="vertex-ok"))
     vertex_events = rows("-p", "vertex request")
+    check_transport(vertex_events)
     assert vertex_events[-1]["status"] == "completed" and requests[0]["contents"]
+    check_tools(GEMINI, requests[0]["tools"])
     run("provider", "set-default", CHAT)
     run("provider", "remove", "vertex")
 
@@ -890,6 +1010,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     bedrock_following = [("read:next.3", "read_file", {"path": source.name})]
     expect(bedrock_stream(first, "Reading λ"), bedrock_stream(bedrock_following, ""), bedrock_stream())
     bedrock_events = rows("-p", "bedrock converse")
+    check_transport(bedrock_events, steps=3, media='application/vnd.amazon.eventstream')
     assert bedrock_events[-1]["status"] == "completed" and "bedrock-ok" in json.dumps(bedrock_events)
     assert bedrock_events[0]["metadata_status"] == "bedrock_catalog_unavailable"
     assert len(requests) == 3
@@ -949,13 +1070,23 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
 import json, pathlib, sys
 request = json.loads(pathlib.Path(sys.argv[2]).read_text())
 print(json.dumps({\"type\":\"started\",\"response_id\":\"bridge-1\",\"model\":request[\"model\"]}))
-print(json.dumps({\"type\":\"text_delta\",\"text\":\"bridge-ok\"}))
+pathlib.Path("bridge-ran").touch()
+reply = "OK" if request["messages"][-1]["content"] == "Reply with exactly OK and nothing else." else "bridge-ok"
+print(json.dumps({"type":"text_delta","text":reply}))
 print(json.dumps({\"type\":\"completed\",\"stop_reason\":\"stop\"}))
 """)
     bridge.chmod(0o700)
     add("bridge", "supervised_cli", f"cli://{bridge}")
     run("provider", "set-default", "bridge")
+    assert "catalog" in run("provider", "probe", "bridge").lower()
+    assert not (workspace / "bridge-ran").exists()
+    assert "succeeded" in run("provider", "probe", "bridge", "--allow-billable")
+    assert (workspace / "bridge-ran").exists()
+    add("missing-bridge", "supervised_cli", f"cli://{workspace}/absent-bridge")
+    run("provider", "probe", "missing-bridge", "--allow-billable", code=1)
+    run("provider", "remove", "missing-bridge")
     bridge_events = rows("-p", "supervised bridge")
+    check_transport(bridge_events, media=None)
     assert bridge_events[-1]["status"] == "completed"
     # The first 8 MiB form a complete-looking response. A discarded suffix
     # must invalidate completion even with exit 0 and observed process cleanup.
@@ -1063,7 +1194,8 @@ print(json.dumps({\"type\":\"completed\",\"stop_reason\":\"stop\"}))
         finally:
             if proc.poll() is None:
                 proc.kill(); proc.wait()
-        assert exit_code != 0 and source.read_text() == "transaction-value" \
+        assert exit_code == 6 and seen[-1]["event"] == "storage_unavailable" and seen[-1]["exit_code"] == 6, seen
+        assert source.read_text() == "transaction-value" \
             and second.read_text() == "transaction-second", (exit_code, seen, proc.stderr.read())
     finally:
         with sqlite3.connect(state_db) as db:

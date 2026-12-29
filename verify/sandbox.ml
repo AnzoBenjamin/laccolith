@@ -35,21 +35,24 @@ let linux_base bin =
   [bin; "--unshare-pid"; "--unshare-ipc"; "--unshare-uts"; "--die-with-parent"]
   @ linux_runtime @ ["--dev";"/dev";"--proc";"/proc";"--tmpfs";"/tmp"]
 
-(* The executable is mounted as one file, not the user's entire switch or
-   home. The build tree and temporary files are new per invocation. *)
+(* Validated checks see only the verified runtime image and source. Never
+   reuse linux_base's ambient /usr mounts for this stronger claim. *)
 let dune_environment =
   ["PATH=/tools:/usr/bin:/bin"; "LANG=C"; "CI=1"; "NO_COLOR=1"; "TERM=dumb";
-   "HOME=/tmp"; "TMPDIR=/tmp"; "PWD=/src"; "DUNE_CACHE=disabled"]
+   "HOME=/tmp"; "TMPDIR=/tmp"; "PWD=/src"; "DUNE_CACHE=disabled";
+   "OCAMLLIB=/usr/lib/ocaml"; "OCAMLPATH=/tools/packages";
+   "CAML_LD_LIBRARY_PATH=/usr/lib/ocaml/stublibs:/tools/packages/stublibs";
+   "LD_LIBRARY_PATH=/lib:/usr/lib"; "PYTHONNOUSERSITE=1"; "PYTHONDONTWRITEBYTECODE=1"]
 
-let dune_prefix ~bin ~source ~checker =
+let dune_prefix ~bin ~source ~image ~scratch =
   let setenv binding =
     let eq = String.index binding '=' in
     ["--setenv"; String.sub binding 0 eq;
      String.sub binding (eq+1) (String.length binding - eq - 1)] in
-  linux_base bin @
-  ["--unshare-net"; "--ro-bind"; source; "/src";
-   "--ro-bind"; checker; "/tools/dune"; "--tmpfs"; "/scratch";
-   "--chdir"; "/src"; "--clearenv"] @ List.concat_map setenv dune_environment @ ["--"]
+  [bin; "--unshare-pid"; "--unshare-ipc"; "--unshare-uts"; "--die-with-parent";
+   "--unshare-net"; "--ro-bind"; image; "/"; "--dev"; "/dev"; "--proc"; "/proc";
+   "--tmpfs"; "/tmp"; "--ro-bind"; source; "/src"; "--bind"; scratch; "/scratch";
+   "--chdir"; "/src"; "--clearenv"] @ List.concat_map setenv dune_environment @ ["--";"/tools/laccolith-exec"]
 
 let bwrap_path = "/usr/bin/bwrap"
 
@@ -57,26 +60,30 @@ let cleanup_failure phase (out : Laccolith_sys.Proc.outcome) =
   {reason=phase ^ ": process cleanup unconfirmed"; exit_code=out.exit_code;
    timed_out=out.timed_out; truncated=out.truncated}
 
+let scratch_failure () =
+  {reason="runtime scratch cleanup unconfirmed";exit_code=126;timed_out=false;truncated=false}
+
 let check_dune_probe (out : Laccolith_sys.Proc.outcome) ~cancelled =
   if not out.cleanup_observed then
     let phase = if cancelled then "immutable sandbox probe cancelled" else "immutable sandbox probe" in
     Error (`Cleanup_unconfirmed (cleanup_failure phase out))
   else if cancelled then Error `Cancelled
   else if out.timed_out then Error (`Unavailable "immutable sandbox probe timed out")
+  else if out.launch<>Executed then Error (`Unavailable "immutable sandbox launch failed")
   else if out.exit_code <> 0 then
     Error (`Unavailable (Printf.sprintf "immutable sandbox probe exited %d: %s"
       out.exit_code (Laccolith_core.Disclosure.redact out.stderr)))
   else Ok ()
 
-let run_dune ~should_cancel ~bin ~source ~checker ~argv ~timeout_ms ~max_output_bytes =
+let run_dune ~should_cancel ~bin ~source ~image ~scratch ~argv ~timeout_ms ~max_output_bytes =
   if bin <> bwrap_path then Error (`Unavailable "sandbox_not_qualified") else
-  let prefix = dune_prefix ~bin ~source ~checker in
+  let prefix = dune_prefix ~bin ~source ~image ~scratch in
   let run args ~timeout_ms ~max_output_bytes =
-    Laccolith_sys.Proc.run_cancellable ~should_cancel ~cwd:"/tmp"
+    Laccolith_sys.Proc.run_relay ~should_cancel ~cwd:"/tmp"
       ~argv:(Array.of_list (prefix @ args)) ~timeout_ms ~max_output_bytes
     |> Result.map_error (fun e -> `Sys e) in
   let probe = ["/bin/sh"; "-ec";
-    "test -x /tools/dune; test -r /src; test \"$PWD\" = /src; \
+    "test -x /tools/dune; test -x /tools/ocamlc; test -r /usr/lib/ocaml/stdlib.cmi; test -r /src; test \"$PWD\" = /src; \
      if (: > /src/.laccolith-write-probe) 2>/dev/null; then exit 1; fi; \
      : > /scratch/write-probe; : > /tmp/write-probe"] in
   let ( let* ) = Result.bind in
@@ -111,17 +118,20 @@ let seatbelt_runtime = {|
 (allow file-write-data (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))
 |}
 
-let observation_prefix ~backend ~policy =
+let prefix_for ~relay ~backend ~policy =
   match backend with
   | Unavailable reason -> Error ("sandbox_unavailable: " ^ reason)
   | Cleanup_unconfirmed failure -> Error failure.reason
   | Bwrap bin ->
       let bind_flag = if policy.writable then "--bind" else "--ro-bind" in
       let net_args = if policy.allow_network then [] else [ "--unshare-net" ] in
+      let command = match relay with
+        | None -> ["--"]
+        | Some source -> ["--ro-bind"; source; "/laccolith-exec"; "--"; "/laccolith-exec"] in
       Ok (linux_base bin @
         [bind_flag; policy.workspace_root; policy.workspace_root;
          "--chdir"; policy.workspace_root]
-        @ net_args @ [ "--" ])
+        @ net_args @ command)
   | Seatbelt bin ->
       let ws = escape_seatbelt policy.workspace_root in
       let net_rule =
@@ -139,10 +149,14 @@ let observation_prefix ~backend ~policy =
         ws ws net_rule write_rule in
       Ok [bin; "-p"; sbpl]
 
+(* Replay records the normalized prefix. Sandbox qualification probes run
+   directly and never rely on the checker or the launch report channel. *)
+let observation_prefix = prefix_for ~relay:(Some "{relay}")
+
 let wrap_argv ~backend ~policy ~argv =
   if Array.length argv = 0 then Error "empty_argv"
   else Result.map (fun prefix -> Array.append (Array.of_list prefix) argv)
-    (observation_prefix ~backend ~policy)
+    (prefix_for ~relay:None ~backend ~policy)
 
 (* Both modes run against the same disposable workspace, never the project.
    The shell uses only builtins, no startup files, PATH lookup or /dev/null
@@ -289,13 +303,34 @@ let qualified = function
 
 let run_sandboxed ?backend ?should_cancel ~policy ~argv ~timeout_ms ~max_output_bytes () =
   let ( let* ) = Result.bind in
-  let* argv = match qualified backend with
+  let* backend = match qualified backend with
     | Cleanup_unconfirmed failure -> Error (`Cleanup_unconfirmed failure)
-    | backend -> wrap_argv ~backend ~policy ~argv |> Result.map_error (fun e -> `Unavailable e) in
+    | Unavailable reason -> Error (`Unavailable ("sandbox_unavailable: " ^ reason))
+    | (Bwrap _ | Seatbelt _) as backend -> Ok backend in
   let cwd = policy.workspace_root in
-  let result = match should_cancel with
-    | None -> Laccolith_sys.Proc.run ~cwd ~argv ~timeout_ms ~max_output_bytes
-              |> Result.map (fun out -> out, false)
-    | Some should_cancel ->
-        Laccolith_sys.Proc.run_cancellable ~should_cancel ~cwd ~argv ~timeout_ms ~max_output_bytes in
-  Result.map_error (fun e -> `Sys e) result
+  if Array.length argv=0 then Error (`Unavailable "empty_argv") else
+  match Laccolith_sys.Proc.preflight ~cwd argv.(0) with
+  | Error out -> Ok (out,false)
+  | Ok program ->
+  let argv = Array.copy argv in
+  argv.(0) <- program;
+  let should_cancel = Option.value ~default:(fun () -> false) should_cancel in
+  let launch relay =
+    let* prefix = prefix_for ~relay ~backend ~policy |> Result.map_error (fun e -> `Unavailable e) in
+    let argv = Array.append (Array.of_list prefix) argv in
+    let run = if Option.is_some relay then Laccolith_sys.Proc.run_relay else Laccolith_sys.Proc.run_cancellable in
+    run ~should_cancel ~cwd ~argv ~timeout_ms ~max_output_bytes |> Result.map_error (fun e -> `Sys e) in
+  match backend,Laccolith_sys.Proc.relay_image with
+  | Bwrap _,None -> Error (`Unavailable "missing Linux exec relay")
+  | Bwrap _,Some bytes ->
+      let cleanup_failed _ = Error (`Cleanup_unconfirmed (scratch_failure ())) in
+      Scratch.with_directory "laccolith-exec-" ~cleanup_failed (fun dir ->
+        let path = Filename.concat dir.path "relay" in
+        let* () = try
+          Out_channel.with_open_gen [Open_wronly; Open_creat; Open_excl; Open_binary] 0o600 path
+            (fun oc -> output_string oc bytes);
+          Unix.chmod path 0o500;
+          Ok ()
+        with Sys_error _ | Unix.Unix_error _ -> Error (`Unavailable "cannot stage Linux exec relay") in
+        launch (Some path))
+  | _ -> launch None

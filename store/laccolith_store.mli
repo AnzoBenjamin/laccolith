@@ -2,6 +2,10 @@ open Laccolith_core.Types
 
 exception Initialization_error of string
 
+(** An accepted storage request failed or its write could not be confirmed.
+    SQLite diagnostics are deliberately excluded from this public error. *)
+exception Storage_error
+
 type t
 
 type journal_entry = {
@@ -25,7 +29,6 @@ type session_summary = {
   session_id : string;
   workspace_root : string;
   created_at : string;
-  status : string;
 }
 
 val redact_secrets : string -> string
@@ -41,6 +44,11 @@ val create_session : t -> session_id:string -> workspace_root:string -> unit
 val list_sessions : t -> session_summary list
 val latest_session_id : t -> workspace_root:string -> string option
 val append_event : t -> session_id:string -> kind:string -> payload:string -> unit
+
+(** Commit exactly one lossless event only if the session tail still equals
+    [seq] (zero when empty). Fail before dispatch if readback differs. *)
+val append_if_current : t -> session_id:string -> seq:int -> (string * string) -> unit
+
 val read_journal : t -> session_id:string -> journal_entry list
 
 (** Chronological suffix, either at most [limit] entries or strictly after
@@ -64,6 +72,10 @@ val list_edit_receipts : t -> session_id:string -> edit_receipt list
 val recent_edit_receipts : t -> session_id:string -> limit:int -> edit_receipt list
 
 val fresh_id : t -> prefix:string -> string
+
+(** Commit a settlement and its verified, redacted CAS references together. *)
+val append_with_artifacts : t -> session_id:string -> contents:string list ->
+  (Content_digest.t list -> (string * string) list) -> unit
 val put_cas : t -> content:string -> Content_digest.t
 val get_cas : t -> digest:Content_digest.t -> string option
 

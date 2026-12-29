@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define LACCOLITH_SYS_ABI_VERSION 5
+#define LACCOLITH_SYS_ABI_VERSION 6
 
 typedef enum {
     LACCOLITH_OK = 0,
@@ -64,7 +64,10 @@ int32_t laccolith_sys_read_file_nofollow(
     size_t *out_len
 );
 
-/* Additive ABI v2 operations. Permission values contain only rwx bits. */
+/* Additive ABI v2 operations. Permission values contain only rwx bits.
+   A POSIX mode observation with unrepresentable special bits is unavailable.
+   Successful read buffers belong to the caller, including empty snapshots.
+   Release each exactly once with laccolith_sys_free. */
 int32_t laccolith_sys_read_file_mode_nofollow_v2(
     int32_t dirfd, const char *rel_path, size_t max_bytes,
     uint8_t **out_buf, size_t *out_len, uint32_t *out_mode
@@ -83,6 +86,11 @@ int32_t laccolith_sys_write_atomic_nofollow(
 );
 
 int32_t laccolith_sys_unlink_nofollow(int32_t dirfd, const char *rel_path);
+
+/* ABI v6. On success out_mode is the mode on the descriptor we installed,
+   after applying the caller's umask. It is undefined on failure. */
+int32_t laccolith_sys_create_observed_v6(int32_t dirfd, const char *rel_path,
+    const uint8_t *data, size_t len, uint32_t *out_mode);
 
 int32_t laccolith_sys_create_atomic_nofollow(
     int32_t dirfd,
@@ -110,6 +118,33 @@ int32_t laccolith_sys_run_process_v4(
     size_t max_output_bytes, const char *const *envp, int32_t pty,
     int32_t retained_lock_fd, laccolith_sys_cancel_fn should_cancel,
     void *userdata, laccolith_sys_proc_result_t *out_res
+);
+
+/* ABI v6. Every non-null result buffer is caller-owned even on failure.
+   Pass it to laccolith_sys_free exactly once. No callback or user data is
+   retained after return. Launch status is independent of the program exit.
+   The optional descriptor is borrowed, duplicated onto fd 3 in the child
+   and used only for an installer lock or the Linux exec report writer. */
+typedef enum {
+    LACCOLITH_LAUNCH_UNKNOWN = 0,
+    LACCOLITH_LAUNCH_EXECUTED = 1,
+    LACCOLITH_LAUNCH_SETUP_FAILED = 2,
+    LACCOLITH_LAUNCH_EXEC_FAILED = 3,
+    LACCOLITH_LAUNCH_MISSING = 4
+} laccolith_sys_launch_t;
+/* Counts cover bytes drained but discarded by the capture limits. A read
+   error, timeout or cancellation can leave additional bytes unobserved. */
+typedef struct {
+    uint32_t launch;
+    uint32_t capture_error;
+    size_t stdout_omitted;
+    size_t stderr_omitted;
+} laccolith_sys_proc_metadata_t;
+int32_t laccolith_sys_run_process_v6(
+    const char *cwd, const char *const *argv, uint32_t timeout_ms,
+    size_t max_output_bytes, const char *const *envp, int32_t pty,
+    int32_t retained_lock_fd, laccolith_sys_cancel_fn should_cancel,
+    void *userdata, laccolith_sys_proc_result_t *out_res, laccolith_sys_proc_metadata_t *metadata
 );
 
 int32_t laccolith_sys_term_enter_raw(void);

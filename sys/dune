@@ -5,6 +5,27 @@
      (ZIG_GLOBAL_CACHE_DIR .zig-global-cache)
      (ZIG_LOCAL_CACHE_DIR .zig-cache))))
 
+(executable
+ (name embed_relay)
+ (modules embed_relay)
+ (modes native)
+ (enabled_if (= %{system} linux)))
+
+(rule
+ (target exec_relay.bin)
+ (enabled_if (= %{system} linux))
+ (action (run cc -std=c11 -Os -Wall -Wextra -Werror -o %{target} %{dep:exec_relay.c})))
+
+(rule
+ (target relay_image.ml)
+ (enabled_if (= %{system} linux))
+ (action (with-stdout-to %{target} (run %{exe:embed_relay.exe} %{dep:exec_relay.bin}))))
+
+(rule
+ (target relay_image.ml)
+ (enabled_if (<> %{system} linux))
+ (action (write-file %{target} "let contents : string option = None")))
+
 (rule
  (targets laccolith_abi.zig)
  (enabled_if (<> %{os_type} Win32))
@@ -58,6 +79,8 @@
 
 (library
  (name laccolith_sys)
+ (modules (:standard \ embed_relay))
+ (private_modules relay_image)
  (public_name laccolith.sys)
  (modes native)
  (libraries unix)

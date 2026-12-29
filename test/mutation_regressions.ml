@@ -129,6 +129,43 @@ let unproven_old_receipt root =
       (undo_last_edit ctx ~rel_path:"original" = Error External_modification_conflict
        && read root "original" = "hello" && count ctx "undo_admission.v1" = 0))
 
+let create_mode root =
+  let create name = session root (fun ctx ->
+    let previous = Unix.umask 0o077 in
+    Fun.protect ~finally:(fun () -> ignore (Unix.umask previous)) (fun () ->
+      Result.get_ok (create_file ctx ~rel_path:name ~content:"sample"))) in
+  let created = create "permissions" in
+  let original = mode root "permissions" in
+  check "creation honors umask" (original = 0o600);
+  Unix.chmod (path root "permissions") (original lxor 0o100);
+  session root (fun ctx ->
+    check "chmod after create survived restart"
+      (undo_last_edit ctx ~rel_path:"permissions" = Error External_modification_conflict &&
+       read root "permissions" = "sample" && count ctx "undo_admission.v1" = 0);
+    append ctx "undo_admission.v1" (scoped ctx (Printf.sprintf
+      {|{"id":"%s","path":"permissions"}|} created.receipt_id));
+    reconcile_interrupted_edits ctx;
+    check "mode drift during interrupted undo stays unresolved"
+      (count ctx "undo_conflict.v1" = 1 && count ctx "undo_not_applied.v1" = 0);
+    unchanged_on_retry ctx);
+  ignore (create "unchanged");
+  session root (fun ctx -> check "unchanged creation can be undone after restart"
+    (Result.is_ok (undo_last_edit ctx ~rel_path:"unchanged") && not (exists root "unchanged")));
+  ignore (create "special");
+  Unix.chmod (path root "special") 0o1600;
+  if mode root "special" = 0o1600 then session root (fun ctx ->
+    check "a new special permission bit cannot be silently masked during undo"
+      (undo_last_edit ctx ~rel_path:"special" = Error External_modification_conflict &&
+       mode root "special" = 0o1600 && read root "special" = "sample"));
+  ignore (create "bytes");
+  write root "bytes" "changed";
+  session root (fun ctx -> check "byte change survives create undo"
+    (undo_last_edit ctx ~rel_path:"bytes" = Error External_modification_conflict && read root "bytes" = "changed"));
+  ignore (create "legacy");
+  sql root "UPDATE journal_events SET payload=json_remove(payload,'$.installed_mode') WHERE kind='edit_settled.v1' AND json_extract(payload,'$.path')='legacy'";
+  session root (fun ctx -> check "legacy create receipt lacks mode proof"
+    (undo_last_edit ctx ~rel_path:"legacy" = Error External_modification_conflict && exists root "legacy"))
+
 let modes root =
   let name = "tool" and dst = "nested/program" in
   write root name "executable";
@@ -475,6 +512,7 @@ let exact_recovery root =
       if e.kind <> "edit_undone.v1" then None else
         Some Yojson.Basic.Util.(Yojson.Basic.from_string e.payload |> member "id" |> to_string)) in
     check "wrong undo ids" (List.rev undone = List.map (fun (r : Store.edit_receipt) -> r.id) (receipts ctx));
+    Store.create_session ctx.store ~session_id:"other" ~workspace_root:root;
     Store.append_event ctx.store ~session_id:"other" ~kind:"other" ~payload:"other";
     let last = entries ctx |> List.rev |> List.take 2 |> List.rev in
     check "journal window order/scope" (Store.recent_journal ctx.store ~session_id ~limit:2 = last);
@@ -519,6 +557,34 @@ let failed_admission root =
       && List.for_all (fun p -> read root p = "old") files));
   check "failed admission left orphan private data" (private_count root = 0)
 
+let ignored_journal root =
+  session root (fun ctx ->
+    let ignoring kind f =
+      sql root (Printf.sprintf "CREATE TRIGGER suppress BEFORE INSERT ON journal_events WHEN NEW.kind='%s' BEGIN SELECT RAISE(IGNORE); END" kind);
+      Fun.protect ~finally:(fun () -> sql root "DROP TRIGGER suppress") f in
+    let denied f = try Result.is_error (f ()) with Store.Storage_error -> true in
+    ignoring "edit_admission.v1" (fun () ->
+      check "ignored admission permitted a create"
+        (denied (fun () -> create_file ctx ~rel_path:"new" ~content:"only after admission") &&
+         not (exists root "new") && entries ctx=[] && private_count root=0));
+    ignoring "process_admitted.v1" (fun () ->
+      check "ignored admission permitted a process"
+        (denied (fun () -> run_approved_argv ctx ~argv:["sh";"-c";"echo executed > marker"]
+          ~timeout_ms:3000 ~inline_limit_bytes:1024 ~max_output_bytes:4096) &&
+         not (exists root "marker") && entries ctx=[]));
+    ignore (Result.get_ok (create_file ctx ~rel_path:"new" ~content:"installed"));
+    ignoring "undo_admission.v1" (fun () ->
+      check "ignored undo admission deleted a file"
+        (denied (fun () -> undo_last_edit ctx ~rel_path:"new") && read root "new"="installed"));
+    ignoring "edit_undone.v1" (fun () ->
+      check "ignored undo result released its proof"
+        (denied (fun () -> undo_last_edit ctx ~rel_path:"new") && not (exists root "new") &&
+         count ctx "edit_undone.v1"=0 && private_count root=1)));
+  session root (fun ctx ->
+    reconcile_interrupted_edits ctx;
+    check "missing undo result cannot be reconciled" (count ctx "edit_undone.v1"=1 && private_count root=0);
+    unchanged_on_retry ctx)
+
 let typed_settlement root =
   write root "a" binary;
   session root (fun ctx ->
@@ -534,7 +600,7 @@ let typed_settlement root =
     let refused session_id id =
       let before = Store.read_journal ctx.store ~session_id in
       check "invalid undo consumed receipt" (try Store.settle_undo ctx.store ~session_id ~id; false
-        with Failure _ -> before = Store.read_journal ctx.store ~session_id) in
+        with Store.Storage_error -> before = Store.read_journal ctx.store ~session_id) in
     refused "other" id;
     refused session_id (id ^ "0");
     check "generic journal write bypassed settlement"
@@ -544,14 +610,14 @@ let typed_settlement root =
     refused session_id id;
     check "settled preimage still available" (Option.is_none (image session_id "a")))
 
-let failed_settlement root =
+let failed_settlement fault root =
   write root "a" binary;
   session root (fun ctx -> ignore (Result.get_ok (delete_file ctx ~rel_path:"a")));
-  sql root {|CREATE TRIGGER full BEFORE DELETE ON recovery_preimages
-    BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END|};
+  sql root (Printf.sprintf {|CREATE TRIGGER full BEFORE DELETE ON recovery_preimages
+    BEGIN SELECT RAISE(%s); END|} fault);
   session root (fun ctx ->
     check "reported success despite failed undo settlement"
-      (try ignore (undo_last_edit ctx ~rel_path:"a"); false with Failure _ -> true);
+      (try ignore (undo_last_edit ctx ~rel_path:"a"); false with Store.Storage_error -> true);
     check "partial undo settlement" (read root "a" = binary && count ctx "edit_undone.v1" = 0
       && Option.is_some (Store.latest_undoable_receipt ctx.store ~session_id)));
   check "failed settlement released preimage" (private_count root = 1);
@@ -699,9 +765,96 @@ let sync_transaction ~rolling_back nth root =
     fault (fun () -> unchanged_on_retry ctx));
   recover root ~committed:(not rolling_back && nth = 3)
 
+external sync_gate : int -> int = "test_sync_gate"
+
+let wait_for_gate armed =
+  let rec poll = function
+    | 0 -> failwith "native operation was never reached"
+    | n -> match sync_gate 0 with
+      | state when state=armed -> Eio_unix.sleep 0.002; poll (n-1)
+      | 2 -> ()
+      | _ -> failwith "native operation stalled the owner" in
+  poll 1000
+
+let slow_read scenario root =
+  write root "a" "read-baseline";
+  session root (fun ctx ->
+    let observation = ref None in
+    let read_once () = observation := Some (read_file ctx ~rel_path:"a" ~max_bytes:64) in
+    let pause () =
+      wait_for_gate 6;
+      Gc.compact ();
+      check "read was journaled before native return" (count ctx "read_file"=0);
+      if scenario=`Drift then ctx.generation <- ctx.generation+1 in
+    ignore (sync_gate 6);
+    (match scenario with
+     | `Cancel ->
+         let release, signal = Eio.Promise.create () in
+         Eio.Switch.run (fun sw ->
+           Eio.Fiber.fork ~sw (fun () ->
+             Eio.Promise.await release; Eio_unix.sleep 0.01; ignore (sync_gate 2));
+           Eio.Fiber.first read_once (fun () -> pause (); Eio.Promise.resolve signal ()))
+     | `Read | `Drift -> Eio.Fiber.both read_once (fun () -> pause (); ignore (sync_gate 2)));
+    check "worker outlived owner" (sync_gate 0=4);
+    ignore (sync_gate 3);
+    check "cancelled or stale read issued a whole-file observation" (match scenario,!observation with
+      | `Cancel,None | `Drift,Some (Error Stale_basis) -> count ctx "read_file"=0
+      | `Read,Some (Ok r) -> r.content="read-baseline" && count ctx "read_file"=1
+      | _ -> false);
+    check "no read permit after cancellation" (Result.is_ok (read_file ctx ~rel_path:"a" ~max_bytes:64)))
+
+(* An interrupt during a non-interruptible file or directory sync must not allow
+   another writer in, strand the worker or lose its observed outcome. *)
+let slow_sync ~directory ~failure root =
+  let armed = if directory then 1 else 7 in
+  write root "a" "old";
+  session root (fun ctx ->
+    let e = member ctx "a" "new" and observed = ref None in
+    let release, signal = Eio.Promise.create () in
+    let install () =
+      observed := Some (edit_file ctx ~lease:e.lease ~patch:e.patch) in
+    let pause () =
+      wait_for_gate armed;
+      check "lock dropped during fsync" (Native.with_workspace_lock ctx.ws_handle
+        ~unavailable:true (fun () -> false));
+      check "premature settlement" (read root "a" = (if directory then "new" else "old") && ctx.generation = 0 &&
+        receipts ctx = [] && count ctx "edit_admission.v1" = 1 && private_count root = 1);
+      Gc.compact ();
+      Eio.Promise.resolve signal () in
+    let run () =
+      ignore (sync_gate armed);
+      Eio.Switch.run (fun sw ->
+        Eio.Fiber.fork ~sw (fun () ->
+          Eio.Promise.await release;
+          Eio_unix.sleep 0.01;
+          check "lock dropped after cancellation" (Native.with_workspace_lock ctx.ws_handle
+            ~unavailable:true (fun () -> false));
+          ignore (sync_gate 2));
+        Eio.Fiber.first install pause;
+        check "cancellation escaped the in-flight fsync" (sync_gate 0=4));
+      ignore (sync_gate 3) in
+    if failure then fault ~directory run else run ();
+    if failure && not directory then
+      check "file sync failure must leave the original intact"
+        (!observed=Some (Error (Sys_error Native.Io_error)) && count ctx "edit_not_applied.v1"=1)
+    else if failure then (
+      check "lost failed sync result" (!observed = Some (Error (Sys_error Native.Durability_uncertain)));
+      uncertain ctx)
+    else check "installed file was not settled" (Option.fold ~none:false ~some:Result.is_ok !observed &&
+        ctx.generation = 1 && List.length (receipts ctx) = 1));
+  session root (fun ctx ->
+    reconcile_interrupted_edits ctx;
+    check "delayed fsync recovery" (if failure && not directory then
+      receipts ctx=[] && read root "a"="old" && private_count root=0
+      else List.length (receipts ctx) = 1 && read root "a" = "new");
+    unchanged_on_retry ctx)
+
 let sync_faults () =
   if not (fail_sync true 0) then print_endline "Host fsync injection unavailable on this linker"
   else (
+    List.iter (fun scenario -> fixture (slow_read scenario)) [`Read;`Drift;`Cancel];
+    List.iter (fun directory -> List.iter (fun failure -> fixture (slow_sync ~directory ~failure))
+      [false;true]) [false;true];
     List.iter fixture [sync_edit; sync_create; sync_ancestors 1; sync_ancestors 2; sync_remove_or_move None 1;
       sync_remove_or_move (Some "dir/b") 1; sync_remove_or_move (Some "dir/b") 2];
     List.iter (fun nth -> fixture (sync_transaction ~rolling_back:false nth)) [1; 2; 3];
@@ -710,10 +863,11 @@ let sync_faults () =
 
 let run () =
   sync_faults ();
-  List.iter fixture [invalid_native_names; failed_create; ambiguous_create; unproven_old_receipt; modes; undo_retry;
+  List.iter fixture [invalid_native_names; failed_create; ambiguous_create; unproven_old_receipt; create_mode; modes; undo_retry;
                      transaction_review; transaction_stages; transaction_projection; oversized; unsupported; conflict; transaction_mode; rollback_conflict; inherited;
                      exact_recovery; private_rollback; damaged_undo; failed_admission; typed_settlement;
-                     failed_settlement; full_disk];
+                     ignored_journal; failed_settlement "ABORT, 'database or disk is full'";
+                     failed_settlement "IGNORE"; full_disk];
   List.iter (fun fault -> fixture (missing_preimage fault)) damage;
   List.iter (fun point -> fixture (fun root ->
     interrupt root (boundary_name point);
@@ -729,6 +883,7 @@ let run () =
   print_endline "Mutation safety and transaction restart regressions passed"
 
 let () = Eio_main.run @@ fun env ->
+  Laccolith_host.Native_worker.with_pool ~capacity:4 @@ fun () ->
   Store.with_runtime env#domain_mgr @@ fun () ->
   match Sys.argv with
   | [|_; "--child"; root; point|] -> child root point

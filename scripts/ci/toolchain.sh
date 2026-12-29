@@ -40,5 +40,5 @@ else
 fi
 # The local lockfile includes Linux-only packages. Let eio_main select its
 # backend for this platform, while pinning direct dependencies on all runners.
-opam install --switch=validation --yes dune.3.25.0 eio.1.7 eio_main.1.7 angstrom.0.16.1 yojson.3.0.0
+opam install --switch=validation --yes dune.3.25.0 eio.1.7 eio_main.1.7 angstrom.0.16.1 csexp.1.6.0 qcheck-core.0.91 yojson.3.0.0
 opam install --switch=validation --yes --deps-only --with-test ./laccolith.opam

@@ -32,6 +32,9 @@ type hooks = {
 let replay = Recovery.replay
 let pending = Recovery.pending
 
+let permitted plan risk = Plan.permits plan (match risk with
+  | Read_only -> Inspect | Write_workspace -> Mutate | Process_exec -> Execute)
+
 let item (tc : Providers.assembled_tool_call) =
   let risk = Tool_dispatch.classify_risk tc.name in
   { call_id = Id.call tc.call_id; name = tc.name; risk; summary = tc.name }
@@ -54,23 +57,31 @@ let with_interrupt f =
     (fun () -> f (fun () -> Atomic.get interrupted))
 
 (* Keep headless estimates and provider requests on the same scoped input. *)
-let compile ~allowed ~tool_calling ~generation ~planning ~scope ~token_budget ~prefix ~transcript =
+let user_message ~allowed ~tool_calling ~planning ~scope prompt =
+  if not allowed || tool_calling=Some false then prompt else
+  match Planning.context planning ~scope [Context_compiler.User_msg prompt] with
+  | [User_msg message] -> message | _ -> assert false
+
+let compile ~instructions ~attachments ~route ~metadata ~allowed ~generation ~planning ~scope ~token_budget ~prefix ~transcript =
   let open Context_compiler in
+  let tool_calling = Request_builder.effective_tools route metadata in
+  let paths = Instruction_context.paths ~attachments transcript in
+  let prefix = {prefix with trusted_instructions=Instruction_context.render instructions paths} in
   let prefix, transcript =
     if not allowed then {prefix with trusted_instructions=[]},transcript
     else if tool_calling=Some false then
       {prefix with system_prompt=prefix.system_prompt ^
         " The selected model does not support tool calling; do not claim workspace inspection or edits."}, transcript
     else {prefix with system_prompt=prefix.system_prompt ^ Planning.instruction planning ~scope},
-         Planning.context planning ~scope transcript in
+         transcript in
   let index_freshness = if allowed then Printf.sprintf "gen-%d" generation else "untrusted" in
-  compile_with_budget ~token_budget ~prefix ~transcript
-    ~suffix:{dirty_paths=[]; index_freshness; evidence_note=None}
+  Request_builder.compile_request route ~metadata ~include_tools:(allowed && tool_calling<>Some false)
+    ~token_budget ~prefix ~transcript ~suffix:{dirty_paths=[]; index_freshness; evidence_note=None}
 
-let run ?(command_wait=fun () -> false) ?(on_plan=ignore) ?(on_card=ignore) ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix ~rules ~prompt hooks =
+let run ?(command_wait=fun () -> false) ?(on_plan=ignore) ?(on_card=ignore) ~(timeouts : Agent_timeouts.t) ~metadata ~view ~(ctx : Workspace_tools.host_ctx) ~route ~scope ~prefix ~rules ~instructions ~attachments ~prompt hooks =
   ignore (Command_history.limits ());
   let token_budget = Request_builder.request_input_budget_tokens route metadata in
-  let tool_calling = Option.bind metadata (fun m -> m.tool_calling) in
+  let tool_calling = Request_builder.effective_tools route metadata in
   let session_id = ctx.session_id in
   let append = Store.append_events ctx.store ~session_id in
   match Session_view.load ~recover:true view ctx with
@@ -82,6 +93,7 @@ let run ?(command_wait=fun () -> false) ?(on_plan=ignore) ?(on_card=ignore) ~(ti
         Command_history.current_task !planning.plan else None in
     let reused = ref false in
     let transcript = ref (Session_history.items ~scope history) in
+    let selected_paths = ref (Session_history.latest_attachments history) in
     let current = ref state in
     let approved : (_, Tool_dispatch.proposal * (Approval_rules.scope * Approval_rules.grant) option) Hashtbl.t =
       Hashtbl.create 4 in
@@ -115,10 +127,10 @@ let run ?(command_wait=fun () -> false) ?(on_plan=ignore) ?(on_card=ignore) ~(ti
     let rec dispatch = function
       | [Dispatch_model _] ->
           let allowed = trusted () in
-          let tools_available = allowed && tool_calling <> Some false in
-          let compiled = compile ~allowed ~tool_calling ~generation:ctx.generation ~planning:!planning
-              ~scope ~token_budget ~prefix ~transcript:!transcript in
-          let body = Request_builder.build_request_body ~include_tools:tools_available ?metadata route ~compiled in
+          (match compile ~instructions ~attachments:!selected_paths ~route ~metadata ~allowed ~generation:ctx.generation ~planning:!planning
+              ~scope ~token_budget ~prefix ~transcript:!transcript with
+          | Error reason -> stop (Failed reason)
+          | Ok (compiled,body) ->
           if Disclosure_policy.scope ~workspace_root:ctx.workspace_root route <> scope ||
              (authority <> None && not allowed) then stop Blocked
           else if Option.fold ~none:false ~some:(fun budget -> compiled.estimated_tokens > budget)
@@ -137,7 +149,11 @@ let run ?(command_wait=fun () -> false) ?(on_plan=ignore) ?(on_card=ignore) ~(ti
               if not !cancelled then cancelled := interrupted () || hooks.should_cancel ();
               !cancelled in
             append [Recovery_record.encode (Attempt (Admitted, attempt));
-                    "request_digest",Content_digest.to_hex (Content_digest.of_string body)];
+                    "request_digest",Content_digest.to_hex (Content_digest.of_string body);
+                    "request_budget.v1",Yojson.Basic.to_string (`Assoc ["attempt",`String attempt;
+                      "prefix",`String (Content_digest.to_hex compiled.prefix_digest);
+                      "bytes",`Int (String.length body); "estimated_tokens",`Int compiled.estimated_tokens;
+                      "input_budget",counter token_budget; "compacted_items",`Int compiled.compacted_count])];
             Runtime_io.provider_stream stream ~should_cancel ~timeout_ms:timeouts.model_ms ~on_event:(fun ev ->
                 events := ev :: !events;
                 (match ev with
@@ -155,7 +171,13 @@ let run ?(command_wait=fun () -> false) ?(on_plan=ignore) ?(on_card=ignore) ~(ti
           else
           let uncertain = res.cancelled || !failure = Some Uncertain || res.curl_code <> 0 in
           let status = if uncertain then Recovery_record.Uncertain else Settled in
-          let rows = Recovery_record.encode (Attempt (status, attempt)) :: !usage in
+          let observed = "transport.v1",Yojson.Basic.to_string (`Assoc [
+            "attempt",`String attempt; "transport",`String (if route.dialect=Supervised_cli then "bridge" else "http");
+            "http_status",(if route.dialect=Supervised_cli || res.http_status=0 then `Null else `Int res.http_status);
+            "http_version",Option.fold ~none:`Null ~some:(fun s -> `String s) res.http_version;
+            "content_type",Option.fold ~none:`Null ~some:(fun s -> `String s) res.content_type;
+            "curl_code",(if route.dialect=Supervised_cli then `Null else `Int res.curl_code)]) in
+          let rows = Recovery_record.encode (Attempt (status, attempt)) :: observed :: !usage in
           if uncertain then stop ~rows Uncertain
           else (match !failure with
           | Some error -> stop ~rows error
@@ -181,7 +203,7 @@ let run ?(command_wait=fun () -> false) ?(on_plan=ignore) ?(on_card=ignore) ~(ti
                   else (
                     let commands = transition ~rows batch in
                     hooks.reply reply;
-                    execute calls [] commands))
+                    execute calls [] commands)))
       | [Emit_final_response _] -> Complete
       | _ -> stop (Failed "invalid model command")
     and execute (calls : Providers.assembled_tool_call list) results = function
@@ -244,7 +266,7 @@ let run ?(command_wait=fun () -> false) ?(on_plan=ignore) ?(on_card=ignore) ~(ti
                       | None -> true
                       | Some (scope, grant) ->
                           Approval_rules.valid grant && Approval_rules.scope ctx proposal = Some scope in
-                    let out = if valid && trusted () then (
+                    let out = if valid && trusted () && permitted !planning.plan req.risk then (
                         if req.risk <> Process_exec then proposal.apply ~operation_id:operation ()
                         else with_interrupt (fun interrupted ->
                           proposal.apply ~operation_id:operation
@@ -285,7 +307,11 @@ let run ?(command_wait=fun () -> false) ?(on_plan=ignore) ?(on_card=ignore) ~(ti
                     (Tool_completed {call_id=req.call_id;outcome}))
           | Prompt_approval (req :: more) ->
               let tc = find req in
-              let prepared = if !planning.plan.review then Error "Plan review active. No execution until user review."
+              let prepared = if not (permitted !planning.plan req.risk) then Error "Plan review active. No execution until user review."
+                else if Instruction_context.unseen instructions
+                    ~seen:(Instruction_context.paths ~attachments:!selected_paths !transcript)
+                    ~targets:(Instruction_context.targets tc.name tc.arguments_json) then
+                  Error "New path-specific instructions apply. Read them in the following request before proposing this operation again."
                 else if trusted () then
                   Tool_dispatch.dispatch (Prepare timeouts) ctx ~name:req.name ~arguments_json:tc.arguments_json
                 else Error "Workspace trust changed" in
@@ -337,8 +363,13 @@ let run ?(command_wait=fun () -> false) ?(on_plan=ignore) ?(on_card=ignore) ~(ti
           | _ -> stop (Failed "invalid tool command")
     in
     let start_prompt () =
-      push (Context_compiler.User_msg prompt);
-      dispatch (transition ~rows:["disclosure_scope.v1",scope; "user_prompt",prompt] (User_prompt prompt))
+      selected_paths := attachments;
+      let message = user_message ~allowed:(trusted ()) ~tool_calling ~planning:!planning ~scope prompt in
+      let context = String.sub message (String.length prompt) (String.length message - String.length prompt) in
+      let extra = if context="" then [] else ["prompt_context.v1",context] in
+      push (Context_compiler.User_msg message);
+      dispatch (transition ~rows:(["disclosure_scope.v1",scope;"instruction_set.v1",instructions.digest] @
+        extra @ ["user_prompt",prompt]) (User_prompt prompt))
     in
     match state.phase with
     | Streaming_model when !transcript = [] -> stop Blocked

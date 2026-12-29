@@ -3,22 +3,27 @@
 The current implementation and the remaining design options serve different
 purposes. For the implemented boundaries and test cases, see
 [the language review](../roadmap/implementation-audit.md#language-review-follow-up)
-and ADR-027 through ADR-030. The table also includes options for future work.
+and [ADRs 038–045](../architecture/decisions.md#adr-038--qualify-the-ocaml-552-baseline).
+The table also includes options for future work.
+The [orchestration contract](../architecture/orchestration.md) and ADR-037
+separate current workers from target scheduling, accounting and child semantics.
 
 | Feature | Laccolith use | Boundary or caution |
 |---|---|---|
 | Algebraic data types | Events, claims, tool results, failure states, policies | Keep serialized forms versioned |
-| GADTs | Read observations versus prepared proposals in `Tool_dispatch` | Pack heterogeneous values at the host boundary |
-| Extensible variants | Cross-library effect declarations and plugin event extension | Register constructors in one versioned namespace |
+| GADTs | Read observations and prepared proposals in `Tool_dispatch`, single and paired results in `Verification_job` | Pack heterogeneous values at the host boundary |
+| Extensible variants | Internal diagnostics where extension is useful | Durable/plugin boundaries use closed, versioned events; no alternate effect protocol |
 | Private and abstract types | Capabilities, digests, workspace IDs, prepared transactions | Runtime revalidation still protects stale state |
-| Phantom types | Whole versus scoped reads and reviewed versus approved transactions | OCaml does not enforce affine use |
+| Phantom types | Read scope, transaction approval and requested, admitted, executing and settled verification attempts | Check single use and generation at runtime |
 | Polymorphic variants | Adapter diagnostics and extensible internal error classification | Avoid open variants in persisted schemas |
 | First-class modules | Route-selected provider protocol adapters | Do not hide ordinary records behind modules |
-| Functors | Compile-time test and production implementations for pure subsystems | Use sparingly to avoid module indirection |
+| Functors | `Worktree.Make` shares review and installation logic across inline and joined workers | Inject only the worker boundary |
 | First-class functions | Reducers, selectors, policies, and injected clocks | Keep closures out of durable event data |
 | OCaml 5 effect handlers | Eio scheduling at the host I/O boundary | Continuations are process-local and not checkpoints |
 | Eio switches and cancellation | Child-process ownership, request scopes, cleanup | Cancellation after an external side effect remains uncertain |
-| Domains | Dedicated SQLite writers and supervised verification | Mutable state needs explicit synchronization |
+| Domains | Dedicated SQLite writer per store and a lazy single-domain TUI verification executor | Parallel tool dispatch remains unqualified |
+| Standard library strings | `String.find_all` for non-overlapping edits, `String.includes` for membership and UTF-8 decoding for previews | OCaml 5.5.2 is the qualified minimum |
+| Csexp and QCheck2 | Read Dune action traces and exercise generated run and recovery histories | Action counts do not measure assertions |
 | Typed formatters and printers | Stable user and JSON projections | Human text must not become the protocol |
 | PPX deriving | Schema codecs and test generators where it reduces drift | Generated code still needs versioned fixtures |
 | Inline and expect tests | Reducer tables, parser fixtures, TUI snapshots | Keep integration tests outside pure library tests |
@@ -45,18 +50,29 @@ immutable fragments and joins them once at a line boundary.
 
 ### Resource scopes with Eio
 
-A session switch owns verification domains and catalog jobs. Request
+A session switch owns the verification executor and catalog jobs. Request
 switches wait for blocking transports and wake stalled producers on
 cancellation. Command supervision records the process result and cleanup
 separately from local intent to stop. UI, approval and journal actions stay
 with the owner fiber.
+The CLI shares four blocking-worker permits. It joins submitted filesystem
+operations before releasing their resources, discards cancelled reads and
+preserves observed mutations for settlement. See the [Linux controls](../roadmap/phase-6-remediation.md#measurements).
+Shared admission across sessions, fairness and durable accounting remain
+[open](../roadmap/production-workplan.md#orchestration-follow-up-gates).
 
 ### Pure state machines and model tests
 
 Live dispatch and replay share the checked run transition. Deterministic
 generators exercise valid and contradictory recovery histories at every
-split point. Native fault tests and process kill tests independently check
+split point. QCheck2 also generates and shrinks recovery and run traces in
+[runtime regressions](../../test/runtime_regressions.ml).
+Native fault tests and process kill tests independently check
 the filesystem and SQLite behavior.
+The target composes task/supervisor reducers in the core, using closed child
+admission, report, cleanup, settlement and join events. Parent-budget
+suballocations, cancellation races and stale-generation reports need their own
+[acceptance scenarios](../architecture/orchestration.md#acceptance-scenarios-and-delivery-gates).
 
 ## Other language features and tradeoffs
 

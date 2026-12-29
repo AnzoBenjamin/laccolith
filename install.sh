@@ -188,7 +188,7 @@ main() {
     if [ ! -s "$cli" ] || [ "$(wc -c < "$cli")" -gt 134217728 ]; then die 'Invalid executable size.'; fi
     chmod 755 "$cli"
     reported=$("$cli" --version) || die 'Cannot run Laccolith. Check OS and runtime library requirements.'
-    [ "$reported" = "laccolith $version (sys-abi 5)" ] || die "Unexpected CLI version. Expected $version."
+    [ "$reported" = "laccolith $version (sys-abi 6)" ] || die "Unexpected CLI version. Expected $version."
 
     # Never execute an unrelated existing command to identify it.
     sha256 "$cli" > "$work/receipt"

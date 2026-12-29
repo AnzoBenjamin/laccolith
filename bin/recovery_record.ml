@@ -49,6 +49,7 @@ type undo = {id : string; path : Rel_path.t; scope : scope}
 type edit_status = Intent | Applied | Not_applied
 type record =
   | Dispatch of event
+  | Verification of Verification_record.event
   | Edit of edit_status * edit
   | Undo_admitted of undo
   | Undo_not_applied of undo
@@ -123,6 +124,11 @@ let edit status ~move payload =
   if proof <> (if status = Applied && kind = "create" then Some (`Bool true) else None) then malformed ();
   let operation_id = match List.assoc_opt "operation_id" fields with
     | Some `Null -> None | Some (`String s) -> Some (identifier s) | _ -> malformed () in
+  let fields = match List.assoc_opt "installed_mode" fields with
+    | None -> fields (* read legacy settlements, never infer their mode *)
+    | Some (`Int mode) when status=Applied && kind="create" && mode>=0 && mode<=0o777 ->
+        List.remove_assoc "installed_mode" fields
+    | _ -> malformed () in
   let basis = List.remove_assoc "installed_no_replace" fields |> List.sort compare in
   let expected = match kind with "create" -> 8 | "move" -> 10 | _ -> 9 in
   if List.length basis <> expected then malformed ();
@@ -139,6 +145,7 @@ let undo payload =
 (* Match only records that can change the admission ledger. Conflict reports,
    uncertain-durability observations and ordinary metadata cannot settle it. *)
 let families = [
+  "verification_admitted"; "verification_settled"; "verification_acknowledged";
   "attempt_admitted"; "attempt_uncertain"; "attempt_settled";
   "attempt_acknowledged"; "attempt_cancelled_local"; "effect_admitted"; "effect_settled";
   "proc_admission"; "proc_settled"; "edit_admission"; "edit_settled"; "move_settled";
@@ -148,6 +155,9 @@ let families = [
 let decode (kind,payload) =
   let attempt state = Dispatch (Attempt (state,identifier payload)) in
   try Ok (match kind with
+    | "verification_admitted.v1" | "verification_settled.v1" | "verification_acknowledged.v1" ->
+        (try Verification (Verification_record.decode (kind,payload))
+         with Exit | Json.Util.Type_error _ -> malformed ())
     | "attempt_admitted" -> attempt Admitted
     | "attempt_uncertain" -> attempt Uncertain
     | "attempt_settled" -> attempt Settled

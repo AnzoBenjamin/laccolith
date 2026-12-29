@@ -31,16 +31,16 @@ let sandbox_checks root =
   check "an injected executable cannot impersonate a qualified sandbox"
     (match Sandbox.qualified (Some injected) with
      | Sandbox.Unavailable _ -> true
-     | Bwrap _ | Seatbelt _ | Cleanup_unconfirmed _ -> false);
+     | backend -> Printf.eprintf "Injected backend result: %s\n%!" (Sandbox.backend_to_string backend); false);
   check "run_sandboxed independently rejects an unqualified injected backend"
-    (match Sandbox.run_sandboxed ~backend:injected ~policy ~argv:[| "/bin/true" |]
+    (match Sandbox.run_sandboxed ~backend:injected ~policy ~argv:[| "/usr/bin/true" |]
              ~timeout_ms:1000 ~max_output_bytes:1024 () with
      | Error (`Unavailable _) -> true
      | Ok _ | Error (`Sys _) | Error `Cancelled | Error (`Cleanup_unconfirmed _) -> false);
   check "immutable execution rejects a substitute wrapper"
     (match Sandbox.run_dune ~should_cancel:(fun () -> false)
-             ~bin:"/usr/bin/true" ~source:workspace_root ~checker:"/usr/bin/true"
-             ~argv:["/bin/true"] ~timeout_ms:1000 ~max_output_bytes:1024 with
+             ~bin:"/usr/bin/true" ~source:workspace_root ~image:workspace_root ~scratch:workspace_root
+             ~argv:["/usr/bin/true"] ~timeout_ms:1000 ~max_output_bytes:1024 with
      | Error (`Unavailable _) -> true
      | Ok _ | Error (`Sys _) | Error `Cancelled | Error (`Cleanup_unconfirmed _) -> false);
   let backend = Sandbox.detect () in
@@ -56,6 +56,40 @@ let sandbox_checks root =
       check "unavailable backend cannot run the observation unsandboxed"
         (observed.decision.status = Unavailable && observed.stdout = "")
   | Bwrap bin | Seatbelt bin ->
+      let sandboxed args = sys (run_profile ~require_sandbox:true ~cwd:workspace_root
+        ~postimage_digest:(workspace_tree_digest ~root:workspace_root)
+        ~profile:(ok (profile_of_args args)) ()) in
+      let absent = sandboxed ["no-such-laccolith-observation"] in
+      check "a missing checker is not a failing sandbox wrapper"
+        (absent.launch=Some Missing && absent.decision.status=Unavailable &&
+         replay_matches absent.receipt absent.replay);
+      let ordinary = sandboxed ["sh";"-c";"exit 127"] in
+      check "sandbox preserves an actual exit of 127"
+        (ordinary.launch=Some Executed && ordinary.decision.status=Blocked && ordinary.exit_code=127);
+      (match backend with
+       | Bwrap _ ->
+           let script = workspace_root / "script" in
+           let check_script text =
+             write script text;
+             Unix.chmod script 0o700;
+             sandboxed ["./script"] in
+           let missing = check_script "#!/no-such-laccolith-interpreter\n" in
+           check "the sandbox wrapper cannot stand in for a checker with an absent interpreter"
+             (missing.launch=Some Exec_failed && missing.decision.status=Unavailable &&
+              missing.receipt.cleanup_observed && replay_matches missing.receipt missing.replay);
+           let invalid = check_script "printf 'unexpected fallback'\n" in
+           check "a non-executable format never falls back to a shell inside the sandbox"
+             (invalid.launch=Some Exec_failed && invalid.decision.status=Unavailable && invalid.stdout="");
+           let denied = check_script "#!/bin/sh\n[ ! -e /proc/self/fd/3 ] || exit 10\nprintf 'exec failed' >&2\nexit 126\n" in
+           check "the checker cannot inherit the launch channel or change status with stderr"
+             (denied.launch=Some Executed && denied.decision.status=Blocked && denied.exit_code=126 &&
+              denied.stderr="exec failed" && replay_matches denied.receipt denied.replay);
+           let outside = root / "host-only" in
+           write outside "#!/bin/sh\nexit 0\n"; Unix.chmod outside 0o700;
+           let hidden = sandboxed [outside] in
+           check "an executable missing inside the sandbox is unavailable even when visible to the host"
+             (hidden.launch=Some Missing && hidden.decision.status=Unavailable)
+       | _ -> ());
       let open Yojson.Basic.Util in
       let prefix = Yojson.Basic.from_string observed.replay |> member "scope_inputs"
         |> member "sandbox_prefix" |> to_list |> List.map to_string in
@@ -74,8 +108,7 @@ let verification root =
   in
   let restored_status (receipt : Evidence.receipt) =
     let r = Journal_codec.encode_receipt receipt |> Journal_codec.decode_receipt |> ok in
-    (Evidence.reduce_claim ~claim:{claim_id=Id.claim "claim"; required_level=r.level;
-       required_engine=r.engine; required_scope=r.scope}
+    (Evidence.reduce_claim ~claim:(Option.get (Evidence.claim_of_receipt r))
        ~current_postimage_digest:(workspace_tree_digest ~root) ~receipts:[r]).status
   in
   write (root / "input") "original\n";
@@ -85,7 +118,8 @@ let verification root =
   check "manifest binds non-executable mode changes"
     (not (Content_digest.equal basis (workspace_tree_digest ~root)));
   let probe : Laccolith_sys.Proc.outcome =
-    { exit_code=0; timed_out=false; truncated=false; cleanup_observed=true;
+    { launch=Executed; stdout_omitted=0; stderr_omitted=0; capture_error=false;
+      exit_code=0; timed_out=false; truncated=false; cleanup_observed=true;
       stdout=""; stderr="" } in
   check "successful probe admits a check" (Sandbox.check_dune_probe probe ~cancelled:false = Ok ());
   check "clean cancellation stops before the check"
@@ -167,6 +201,7 @@ let verification root =
   check "a caller-supplied validation label cannot upgrade a transient rewrite"
     (restored.exit_code = 0 && receipt.level = Observed &&
      (Evidence.reduce_claim ~claim:{claim_id=Id.claim "validation"; required_level=Validated;
+       required_purpose=Test;required_obligations=["@runtest"];
        required_engine=receipt.engine; required_scope=receipt.scope}
        ~current_postimage_digest:(workspace_tree_digest ~root) ~receipts:[receipt]).status <> Satisfied);
   let environment = run ["/usr/bin/env"] in
@@ -178,6 +213,46 @@ let verification root =
     Unix.putenv "PATH" ("/no-such-path:" ^ previous_path);
     check "a changed environment changes scope even with the same executable"
       ((run ["true"]).receipt.scope <> pass.receipt.scope))
+
+(* Selection is frozen before dispatch. Supply an unavailable backend to
+   exercise the selector on every platform without trusting shell output. *)
+let selection_checks root =
+  let cwd = root / "selection" in
+  mkdir cwd;
+  write (cwd / "dune-project") "(lang dune 3.16)\n";
+  let profile = ok (profile_of_args []) in
+  let select ?(implementation_paths=[]) text =
+    write (cwd / "dune") text;
+    let result = sys (run_profile ~cwd ~implementation_paths ~profile
+      ~postimage_digest:(workspace_tree_digest ~root:cwd) ~sandbox_backend:(Unavailable "fixture") ()) in
+    check "selection cannot upgrade missing execution"
+      (result.decision.status=Unavailable && result.launch=None && replay_matches result.receipt result.replay);
+    let open Yojson.Basic.Util in
+    Yojson.Basic.from_string result.replay |> member "scope_inputs" |> member "case_selection" |> member "actions" in
+  let direct = "(rule (alias runtest) (action (run true)))\n" in
+  let selected count stanzas = match select stanzas with
+    | `List actions -> List.length actions=count
+    | _ -> false in
+  check "test and tests expand to independent actions"
+    (selected 4 (direct ^ "(test (name foo)) (tests (names bar baz))"));
+  check "disabled actions are not selected"
+    (selected 0 "(test (name foo) (enabled_if false)) (rule (alias runtest) (enabled_if false) (action (run true)))");
+  check "implementation declarations cannot mask test modules"
+    (select ~implementation_paths:["case_one.ml"] "(test (name case_one))" = `Null);
+  List.iter (fun other -> check ("unsupported selection must not disappear: " ^ other)
+    (select (direct ^ other)=`Null))
+    ["(library (name demo) (inline_tests))"; "(rule (aliases runtest more) (action (run false)))";
+     "(rule (alias runtest) (deps (alias second)) (action (run true)))";
+     "(test (name extra) (deps (alias_rec nested)))";
+     "(rule (alias runtest) (deps (:tests (alias extra))) (action (run true)))";
+     "(alias (name runtest) (deps (alias more)))"; "(dynamic_include generated.inc)";
+     "(include other.inc)"; "(subdir nested (test (name nested)))"; "(cram)";
+     "(rule (alias runtest) (action (progn (run true) (run false))))";
+     "(rule (alias runtest) (enabled_if (= %{profile} dev)) (action (run true)))";
+     "(test (name custom) (action (run %{test} arg)))"; "(test (name unfinished)";
+     "(dirs :standard \\ hidden)"; "(future_test_selector (name runtest))"];
+  mkdir (cwd / "nested.t"); write (cwd / "nested.t" / "run.t") "  $ echo one\n";
+  check "directory cram selection is unknown" (select direct=`Null)
 
 let immutable_checks root =
   let cwd = root / "immutable" in
@@ -201,6 +276,8 @@ let immutable_checks root =
   check "a successful unrelated executable cannot impersonate a sandbox"
     (refused (Bwrap "/usr/bin/true"));
   let observed = run (ok (profile_of_args ["dune"; "runtest"])) in
+  if observed.exit_code <> 0 then
+    Printf.eprintf "Dune observation exited %d: %s\n%!" observed.exit_code observed.stderr;
   check "an arbitrary Dune command remains an unsandboxed observation, not built-in validation"
     (observed.exit_code = 0 && observed.receipt.level = Observed
      && observed.sandbox_backend = None);
@@ -212,11 +289,45 @@ let immutable_checks root =
       check "no qualified immutable adapter, no successful validation"
         ((run profile).decision.status = Unavailable)
   | Bwrap _ ->
+      let previous = Sys.getenv "PATH" in
+      let tools = root / "only-dune" in
+      mkdir tools;
+      Unix.symlink (Laccolith_sys.Proc.executable "dune") (tools / "dune");
+      let missing = Fun.protect ~finally:(fun () -> Unix.putenv "PATH" previous) (fun () ->
+        Unix.putenv "PATH" tools;run profile) in
+      check "unidentified runtime never validates, even on zero exit"
+        (missing.decision.status=Unavailable && missing.decision.achieved_level<>Validated &&
+         replay_matches missing.receipt missing.replay &&
+         not (replay_matches {missing.receipt with verdict=Passed} missing.replay));
       let passed = run profile in
       if passed.decision.status <> Satisfied then failwith ("Dune sandbox: " ^ passed.stderr);
       check "real Dune writes outputs outside the read-only source"
         (passed.receipt.level = Validated && passed.receipt.cleanup_observed
           && not (Sys.file_exists (cwd / "_build")));
+      check "coverage is a completed action, independent of stdout"
+        (match passed.receipt.coverage with Complete {executed=1;passed=1;_} -> true | _ -> false);
+      let original_rule = read (cwd / "dune") in
+      write (cwd / "dune") ("(rule (alias second) (action (run sh -c \"echo second\")))\n" ^
+        "(rule (alias runtest) (deps (alias second)) (action (run true)))\n");
+      let indirect = run profile in
+      check "a successful target with indirect alias actions cannot claim only its last action"
+        (indirect.exit_code=0 && indirect.receipt.coverage=Unknown && indirect.decision.status=Incomplete &&
+         replay_matches indirect.receipt indirect.replay);
+      write (cwd / "dune") original_rule;
+      let replace_actions actions = match Yojson.Basic.from_string passed.replay with
+        | `Assoc fields -> Yojson.Basic.to_string (`Assoc (List.map (function
+            | "actions",_ -> "actions",actions | field -> field) fields))
+        | _ -> assert false in
+      let partial = replace_actions (`List []) and absent = replace_actions `Null in
+      let weakened coverage replay =
+        let r = {passed.receipt with coverage} in
+        not (replay_matches passed.receipt replay) && replay_matches r replay &&
+        (Evidence.reduce_claim ~claim:(Option.get (Evidence.claim_of_receipt r))
+          ~current_postimage_digest:r.postimage_digest ~receipts:[r]).status=Incomplete in
+      check "missing action cannot replay complete selection"
+        (weakened (Partial ["incomplete or different Dune actions"]) partial);
+      check "missing trace cannot replay complete selection"
+        (weakened (Coverage_unavailable "Dune action trace unavailable") absent);
       let receipt = Journal_codec.encode_receipt passed.receipt |> Journal_codec.decode_receipt |> ok in
       let runtime_identity = Yojson.Basic.from_string passed.replay
         |> Yojson.Basic.Util.member "scope_inputs"
@@ -225,6 +336,34 @@ let immutable_checks root =
         (Yojson.Basic.Util.member "status" runtime_identity = `String "captured"
          && Yojson.Basic.Util.member "files" runtime_identity
             |> Yojson.Basic.Util.to_list |> List.length > 0);
+      (* Recompute the scope over a structurally inconsistent record. This
+         exercises the replay policy independently of a digest mismatch. *)
+      let module J = Yojson.Basic in
+      let set key value obj = `Assoc (List.map (fun (k,v) -> k,if k=key then value else v) (J.Util.to_assoc obj)) in
+      let original = J.from_string passed.replay in
+      let metadata = J.Util.member "scope_inputs" original in
+      let changed key value =
+        let fields = set "scope_inputs" (set key value metadata) original in
+        let encoded = J.to_string (`Assoc (List.remove_assoc "actions" (J.Util.to_assoc fields))) in
+        let scope = Content_digest.(to_hex (of_string encoded)) in
+        replay_matches {receipt with scope} (J.to_string fields) in
+      check "scope control must reproduce the original positive case" (changed "runtime_identity" runtime_identity);
+      let files = J.Util.member "files" runtime_identity |> J.Util.to_list in
+      let image files = changed "runtime_identity" (set "files" (`List files) runtime_identity) in
+      let target f = J.Util.member "target" f in
+      let alter_tool f = if target f = `String "/tools/dune" then
+          set "dependencies" (`List [`String "/not/in/this/runtime"]) f else f in
+      check "missing runtime dependency cannot replay as complete" (not (image (List.map alter_tool files)));
+      check "a missing inner launch relay cannot support a validated receipt"
+        (not (image (List.filter (fun f -> target f <> `String "/tools/laccolith-exec") files)));
+      check "duplicate runtime targets invalidate the image" (not (image (List.hd files :: files)));
+      check "an unidentified launcher cannot validate" (not (changed "runtime_dependencies" (`List [])));
+      check "a different invocation cannot validate the same built-in purpose"
+        (not (changed "argv" (`List [`String "/tools/dune"; `String "--version"])));
+      check "a different request cannot validate the same built-in purpose"
+        (not (changed "requested_argv" (`List [`String "true"])));
+      check "missing test target cannot discharge the runtest obligation"
+        (not (changed "case_selection" (set "target" `Null (J.Util.member "case_selection" metadata))));
       let fields = String.split_on_char '"' passed.replay in
       check "replay carries manifest, locks, checker, selection, environment and boundary"
         (List.for_all (fun field -> List.mem field fields)
@@ -254,12 +393,26 @@ let comparison root =
       write (dir / "fixture.txt") "case\n");
   write (baseline_cwd / "main.ml") "fail\n";
   write (candidate_cwd / "main.ml") "pass\n";
+  let cancellation trigger =
+    let cancelled = ref false in
+    let on_progress text = if text=trigger then cancelled := true in
+    sys (compare_baseline_candidate ~on_progress ~should_cancel:(fun () -> !cancelled)
+      ~baseline_cwd ~candidate_cwd ~profile:(ok (profile_of_args ["true"])) ()) in
+  let early = cancellation "Verifying baseline" in
+  check "a cancelled baseline cannot synthesize a candidate receipt"
+    (early.verdict=Cancelled && early.baseline.receipt.verdict=Cancelled && early.candidate=None);
+  let late = cancellation "Verifying candidate" in
+  check "candidate cancellation has its own receipt"
+    (late.verdict=Cancelled && late.baseline.decision.status=Satisfied &&
+     match late.candidate with
+     | Some r -> r.receipt.verdict=Cancelled && not (Id.equal r.receipt.id late.baseline.receipt.id)
+     | None -> false);
   let compare ?(implementation_paths=["main.ml"]) args =
     sys (compare_baseline_candidate ~implementation_paths ~baseline_cwd ~candidate_cwd
            ~profile:(ok (profile_of_args args)) ())
   in
   let mismatch label cmp =
-    check label (not cmp.same_scope && cmp.baseline.receipt.scope <> cmp.candidate.receipt.scope
+    check label (not cmp.same_scope && cmp.baseline.receipt.scope <> (Option.get cmp.candidate).receipt.scope
       && match cmp.verdict with Inconclusive _ -> true | _ -> false)
   in
   let shell = ["sh"; "./check.sh"] in
@@ -280,20 +433,37 @@ let comparison root =
       write (dir / "dune") "(rule (alias runtest) (deps check.sh main.ml) (action (run sh check.sh)))\n";
       write (dir / "fixture.txt") "case\n");
   let dune = ["--profile"; "test"] in
+  both (fun dir -> Unix.unlink (dir / "dune"));
+  let empty = compare dune in
+  check "empty suites cannot preserve a pass"
+    ((match empty.verdict with Inconclusive _ -> true | _ -> false) && empty.baseline.decision.status<>Satisfied);
+  both (fun dir -> write (dir / "dune") "(rule (alias runtest) (enabled_if false) (action (run true)))\n");
+  let disabled = compare dune in
+  check "disabled aliases cannot preserve a pass" (match disabled.verdict with Inconclusive _ -> true | _ -> false);
+  both (fun dir ->
+      write (dir / "dune") "(rule (alias runtest) (deps check.sh main.ml) (action (run sh check.sh)))\n";
+      write (dir / "check.sh") "ocamlmklib -version && grep -qx pass main.ml\n");
   let cmp = compare dune in
   (match Sandbox.detect () with
   | Cleanup_unconfirmed _ ->
       check "unfinished sandbox qualification cannot prove an improvement"
         (match cmp.verdict with Inconclusive _ -> true | _ -> false)
   | Bwrap _ ->
+      if cmp.verdict <> Improved then (
+        let report side result =
+          Printf.eprintf "%s: %s (exit %d) %s\n%!" side
+            (Evidence.status_to_string result.decision.status) result.exit_code result.stderr in
+        Printf.eprintf "Dune comparison: %s\n%!" (comparison_verdict_to_string cmp.verdict);
+        report "baseline" cmp.baseline;
+        Option.iter (report "candidate") cmp.candidate);
       check "actual dune test run on declared implementation change"
         (cmp.same_scope && cmp.verdict = Improved
          && replay_matches cmp.baseline.receipt cmp.baseline.replay
-         && replay_matches cmp.candidate.receipt cmp.candidate.replay
-         && not (replay_matches cmp.candidate.receipt cmp.baseline.replay))
+         && replay_matches (Option.get cmp.candidate).receipt (Option.get cmp.candidate).replay
+         && not (replay_matches (Option.get cmp.candidate).receipt cmp.baseline.replay))
   | Seatbelt _ | Unavailable _ ->
       check "an unavailable Dune check never implies improvement"
-        (cmp.baseline.decision.status = Unavailable && cmp.candidate.decision.status = Unavailable
+        (cmp.baseline.decision.status = Unavailable && (Option.get cmp.candidate).decision.status = Unavailable
          && match cmp.verdict with Inconclusive _ -> true | _ -> false));
   write (candidate_cwd / "dune") "(rule (alias runtest) (action (run true)))\n";
   mismatch "changed Dune action" (compare dune);
@@ -460,6 +630,7 @@ let () =
   Fun.protect ~finally:(fun () -> ignore (Unix.umask mask); cleanup root) (fun () ->
     sandbox_checks root;
     verification root;
+    selection_checks root;
     immutable_checks root;
     comparison root;
     worktrees root);

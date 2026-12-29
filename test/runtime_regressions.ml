@@ -104,6 +104,16 @@ let ledger_properties () =
   verify "attempt" (start::unknown::terminals)
     ([[],[]; [start],[op]; [start;unknown],[op]; [start;unknown;ack],[]] @
      List.map (fun terminal -> [start;terminal],[]) terminals);
+  let module V = Verification_record in
+  let admission : V.admission = {id=op; workspace=digest "ws";session=digest sid;side=Single;
+    comparison=None;source=digest "root";postimage=digest "before";argv=digest "true";
+    timeout_ms=50;paths=[];sandbox=false} in
+  let admit = V.encode (Admitted admission) in
+  let settle cleanup = V.encode (Settled (op,V.fingerprint admission,cleanup)) in
+  let acknowledged = V.encode (Acknowledged op) in
+  verify "verification" [admit;settle true;settle false;acknowledged;V.encode (Settled (op,digest "other",true))]
+    [[],[]; [admit],[op]; [admit;settle true],[]; [admit;settle false],[op];
+     [admit;acknowledged],[]; [admit;settle false;acknowledged],[]];
   let call : Laccolith_provider.Providers.assembled_tool_call =
     {call_id="call";name="read_file";arguments_json="{}"} in
   let dispatch = Recovery.effect_admitted op call and finish = Recovery.effect_settled op in
@@ -117,6 +127,78 @@ let ledger_properties () =
      [undo;failed;undo;failed],[]; [undo;failed;undo;done_undo],[]];
   let interleaved = rows [start;dispatch;undo;unknown;finish;failed;undo;ack;done_undo] in
   check "equal IDs in independent protocols settle in any order" (Recovery.pending interleaved=[])
+
+(* Four independent attempts, two protocols. Compare the owner with a small
+   reference model, including a crash at a generated checkpoint. QCheck2
+   shrinks the event list and the checkpoint on failure. *)
+let generated_histories () =
+  let module V = Verification_record in
+  let open Recovery_record in
+  let open QCheck2 in
+  let seed = 618032 and count = 1000 in
+  let rand = Random.State.make [|seed|] in
+  let operation index = Printf.sprintf "op-%d" index in
+  let journal seq (index,action) : Store.journal_entry =
+    let id = operation index in
+    let kind,payload = if index mod 2=0 then
+      let a : V.admission = {id;workspace=digest "ws";session=digest sid;source=digest "root";
+        side=Single;comparison=None;argv=digest "test";postimage=digest "tree";paths=[];sandbox=false;timeout_ms=70} in
+      V.encode (match action with
+        | 0 -> Admitted a | 1 -> Settled (id,V.fingerprint a,true)
+        | 2 -> Settled (id,V.fingerprint a,false) | 3 -> Acknowledged id
+        | _ -> Settled (id,digest "other",true))
+    else encode (Attempt ((match action with 0 -> Admitted | 1 -> Settled_v1 | 2 -> Uncertain
+      | 3 -> Acknowledged | _ -> Cancelled_local),id)) in
+    {seq;session_id=sid;kind;payload;created_at=""} in
+  let property (cut,history) =
+    let stages = Array.make 4 `New and errors = ref 0 in
+    List.iter (fun (index,action) ->
+      let previous = stages.(index) in
+      stages.(index) <- (match previous,action with
+        | `New,0 -> `Started | `Started,2 -> `Unknown
+        | `Started,1 | (`Started|`Unknown),3 -> `Closed
+        | `Started,4 when index mod 2=1 -> `Closed
+        | _ -> incr errors; previous)) history;
+    let expected state = Array.to_list stages |> List.mapi (fun i s -> i,s)
+      |> List.filter_map (fun (i,s) -> if s=state then Some (operation i) else None) in
+    let rows = List.mapi journal history in
+    let ledger,pending = Recovery.extend Recovery.empty rows in
+    let prefix = Recovery.project (List.take cut rows) in
+    let active = pending |> List.filter (String.starts_with ~prefix:"op-") in
+    List.length ledger.problems = !errors &&
+    active=List.sort String.compare (expected `Started @ expected `Unknown) &&
+    Recovery.Closed.cardinal ledger.closed=List.length (expected `Closed) &&
+    Recovery.extend prefix (List.drop cut rows)=(ledger,pending) in
+  let gen = Gen.(pair (int_range 0 40) (list_size (int_range 0 40) (pair (int_range 0 3) (int_range 0 4)))) in
+  Test.check_exn ~rand (Test.make ~count ~name:(Printf.sprintf "recovery seed=%d" seed)
+    ~print:Print.(pair int (list (pair int int))) gen property);
+  let run_id=Id.run "generated" in
+  let call_id = Id.call "read" in
+  let read={request with call_id;name="read_file";risk=Read_only} in
+  let events = [|User_prompt "next";Model_tool_batch [read;request];Model_text_completed "done";
+    Approval_granted {call_id=request.call_id};Approval_denied {call_id=request.call_id;feedback=None};
+    Tool_completed {call_id;outcome=Tool_ok "contents"};
+    Tool_completed {call_id=request.call_id;outcome=Tool_error "failed"};
+    Cancel_requested;Turn_stopped Cancelled;Model_tool_batch [read;read];
+    Tool_completed {call_id;outcome=Tool_uncertain "interrupted"}|] in
+  let histories = Gen.(list_size (int_range 0 80) (int_range 0 (Array.length events-1))) in
+  let property indices =
+    let rec run state accepted = function
+      | [] -> replay ~run_id (List.rev accepted)=Ok state
+      | i::rest ->
+          let event = events.(i) in
+          let old = Id.attempt "generated/0/1" in
+          step_for_attempt ~attempt_id:old state event=(state,[]) &&
+          match checked_step state event with
+          | Error _ -> step state event=(state,[]) && run state accepted rest
+          | Ok (next,commands) ->
+              (event<>Cancel_requested || (next.in_flight=[] && next.pending_approvals=[] &&
+                List.for_all (function Record_uncertain _ -> true | _ -> false) commands)) &&
+              run next (event::accepted) rest in
+    run (init ~run_id) [] indices in
+  Test.check_exn ~rand (Test.make ~count ~name:(Printf.sprintf "event replay seed=%d" seed)
+    ~print:Print.(list int) histories property);
+  Printf.printf "Generated histories: %d recovery and %d run traces passed (seed %d)\n%!" count count seed
 
 let interrupted_arguments (arguments_json,valid) root = session root @@ fun ctx ->
   let tc : Laccolith_provider.Providers.assembled_tool_call =
@@ -207,6 +289,73 @@ let plan_context () =
     check "reset retires old task IDs" (fresh.plan.next_id=2 && Planning.visible fresh scope))
     [cancel; "rewind",""; "context_reset.v1",""]
 
+let check_attempts root =
+  let open Verification_job in
+  let module Plan = Laccolith_core.Plan in
+  let profile = ok (Check.profile_of_args ["/usr/bin/true"]) in
+  let request ctx id = ok (Attempt.request ctx ~side:Single ~comparison:None
+    ~paths:[] ~receipt_id:(Id.receipt id) ~cwd:root ~profile ~require_sandbox:false
+    ~postimage_digest:(Check.workspace_tree_digest ~root)) in
+  let execute token = Attempt.execute ~worker:local ~should_cancel:(fun () -> false) ~on_progress:ignore token in
+  let once label f = check label (match f () with exception Invalid_argument _ -> true | _ -> false) in
+  let apply (ctx:Workspace_tools.host_ctx) change =
+    let rows = Store.read_journal ctx.store ~session_id:sid in
+    let state = ok (Planning.extend Planning.empty rows) in
+    let _,row = ok (Planning.change state ~scope:"fixture" ~revision:state.plan.revision change) in
+    Store.append_events ctx.store ~session_id:sid [row] in
+  session root (fun ctx -> apply ctx Plan.Review);
+  session root (fun ctx ->
+    check "verification admitted in restored plan review" (Result.is_error (Attempt.admit (request ctx "review")));
+    check "unadmitted check changed journal" (List.length (Store.read_journal ctx.store ~session_id:sid)=1);
+    apply ctx Plan.Accept;
+    check "admission ignored changed session tail" (try
+      Store.append_if_current ctx.store ~session_id:sid ~seq:0 ("unexpected","unexpected"); false
+      with Store.Storage_error -> true);
+    let old = request ctx "old" in
+    ctx.generation <- ctx.generation+1;
+    check "old verification generation admitted" (Result.is_error (Attempt.admit old));
+    let token = request ctx "first" in
+    let grant = ok (Attempt.admit token) in
+    once "admission alias accepted" (fun () -> Attempt.admit token);
+    check "new check dispatched with a pending effect" (Result.is_error (Attempt.admit (request ctx "next")));
+    profile.argv.(0) <- "/usr/bin/false";
+    let execution,r = ok (execute grant) in
+    check "execution arguments changed after admission" (r.exit_code=0);
+    once "admitted check executed twice" (fun () -> execute grant);
+    ignore (Attempt.settle execution r);
+    once "check settled twice" (fun () -> Attempt.settle execution r));
+  session root (fun ctx ->
+    check "closed attempt admitted after restart" (Result.is_error (Attempt.admit (request ctx "first")));
+    let next = ok (Attempt.admit (request ctx "next")) in
+    ctx.generation <- ctx.generation+1;
+    check "stale admission executed" (Result.is_error (execute next)));
+  session root (fun ctx ->
+    let _,rows = ok (Recovery.recover ctx) in
+    check "abandoned intent revived on restart" (Recovery.pending rows=["next"] &&
+      (Verification_log.report ctx.store rows).replayable ["first"]))
+
+let cancelled_comparison side root =
+  let open Verification_job in
+  let profile = ok (Check.profile_of_args ["/usr/bin/true"]) in
+  let stopped = Atomic.make false in
+  let id = Check.new_receipt_id () in
+  let result = session root (fun ctx ->
+    let on_progress step = if step=side then Atomic.set stopped true in
+    ok (run ~worker:local ~ctx ~id ~require_sandbox:false ~profile
+       ~should_cancel:(fun () -> Atomic.get stopped) ~on_progress
+       (Compare {baseline=root; candidate=root; paths=[]}))) in
+  let ids = (result.baseline::Option.to_list result.candidate) |>
+    List.map (fun (r:Check.run_result) -> Id.to_string r.receipt.id) in
+  check "cancelled comparison had an invented candidate" (result.verdict=Cancelled &&
+    (Option.is_some result.candidate = (side="Verifying candidate")));
+  session root (fun ctx ->
+    let _,rows = ok (Recovery.recover ctx) in
+    let report = Verification_log.report ctx.store rows in
+    check "comparison cancellation lost its linkage" (report.replayable ids && Recovery.pending rows=[] &&
+      List.length report.evidence=List.length ids && List.length report.comparisons=1 &&
+      Yojson.Basic.Util.member "verdict" (List.hd report.comparisons)=`String "cancelled");
+    check "comparison replay used the wrong order" (List.length ids=1 || not (report.replayable (List.rev ids))))
+
 let inspections root = session root @@ fun ctx ->
   let store = ctx.store in
   let append id content =
@@ -219,7 +368,7 @@ let inspections root = session root @@ fun ctx ->
   check "digest substitution refused" (lookup "a" "two"=None);
   let rows () = Store.read_journal store ~session_id:sid in
   let before = rows () in
-  check "duplicate pin rejected" (try append "a" "dup"; false with Failure _ -> true);
+  check "duplicate pin rejected" (try append "a" "dup"; false with Store.Storage_error -> true);
   check "settlement and observation rolled back together" (rows ()=before);
   append "d" "two";
   check "count eviction does not resurrect shared pins" (lookup "a" "one"=None && lookup "b" "one"<>None);
@@ -427,6 +576,7 @@ let process boundary root =
     | _ -> false))
 
 let () = Eio_main.run @@ fun env ->
+  Laccolith_host.Native_worker.with_pool ~capacity:4 @@ fun () ->
   Store.with_runtime env#domain_mgr @@ fun () ->
   match Sys.argv with
   | [|_;"--interrupt";root;boundary|] -> interrupt_process root boundary
@@ -439,6 +589,7 @@ let () = Eio_main.run @@ fun env ->
      Some "UPDATE edit_receipts SET postimage_digest=preimage_digest WHERE rel_path='a'"];
   recovery_codec ();
   ledger_properties ();
+  generated_histories ();
   List.iter (fun case -> fixture (interrupted_arguments case))
     ["{",false; "null",false; "[]",false; {|{"a":{"x":1,"x":2}}|},false;
      "{unquoted:1}",false; "{}",true; {|{"path":false}|},true];
@@ -447,6 +598,8 @@ let () = Eio_main.run @@ fun env ->
   plan_context ();
   fixture inspections;
   fixture approvals;
+  fixture check_attempts;
+  List.iter (fun side -> fixture (cancelled_comparison side)) ["Verifying baseline";"Verifying candidate"];
   List.iter (fun b -> fixture (interrupted b))
     [Granted; Dispatched; Admitted; Installed; Receipted; Settled; Conflict];
   print_endline "Runtime regressions: grant lifetime, scope changes and effect boundaries passed"

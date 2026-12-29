@@ -9,7 +9,7 @@ let check label ok =
 exception Marker
 
 let complete : Http.stream_result =
-  {http_status=200;curl_code=0;cancelled=false;error_message=""}
+  {http_status=200;http_version=None;content_type=None;curl_code=0;cancelled=false;error_message=""}
 
 let eventually f =
   let rec loop n =
@@ -65,6 +65,69 @@ let job_scope mgr =
   check "worker escaped parent cancellation" (Atomic.get exited)
 
 let thread_id () = Thread.id (Thread.self ())
+let cpu_pool mgr =
+  let owner = Domain.self () in
+  Io.with_jobs mgr (fun jobs ->
+    let worker = Io.compute jobs Domain.self in
+    check "CPU job ran on owner" (worker <> owner);
+    check "compute failed to propagate exception"
+      (try Io.compute jobs (fun () -> raise Marker) with Marker -> true);
+    check "CPU executor was recreated" (Io.compute jobs Domain.self = worker);
+    let started = Atomic.make false and returned = Atomic.make false in
+    let running = Io.start jobs (fun ~should_cancel ->
+      Atomic.set started true;
+      ignore (poll_worker should_cancel);
+      Unix.sleepf 0.01;
+      Atomic.set returned true;
+      Domain.self ()) in
+    eventually (fun () -> Atomic.get started);
+    let entered = Atomic.make false in
+    let queued = Io.start jobs (fun ~should_cancel:_ -> Atomic.set entered true) in
+    let last = Io.start jobs (fun ~should_cancel:_ -> Domain.self ()) in
+    Eio_unix.sleep 0.01;
+    check "CPU capacity exceeded or owner stalled" (not (Atomic.get entered || Atomic.get returned));
+    Io.cancel queued;
+    Io.cancel running;
+    check "late result escaped its worker" (Io.await running=worker && Atomic.get returned);
+    check "queued cancellation ran work" (try Io.await queued; false with Eio.Cancel.Cancelled _ -> not (Atomic.get entered));
+    check "queue did not resume on the original worker" (Io.await last=worker));
+  let ready = Atomic.make false and exited = Atomic.make false and late = Atomic.make false in
+  Eio.Fiber.first
+    (fun () -> Io.with_jobs mgr (fun jobs ->
+       ignore (Io.start jobs (fun ~should_cancel ->
+         Atomic.set ready true;
+         Atomic.set exited (poll_worker should_cancel)));
+       ignore (Io.start jobs (fun ~should_cancel:_ -> Atomic.set late true));
+       Eio.Fiber.await_cancel ()))
+    (fun () -> eventually (fun () -> Atomic.get ready));
+  check "scope cancellation lost a running or queued job" (Atomic.get exited && not (Atomic.get late))
+
+let native_pool () =
+  let module Worker = Laccolith_host.Native_worker in
+  let owner = thread_id () in
+  check "unscoped call changed threads" (Worker.run thread_id = owner);
+  check "invalid native capacity accepted"
+    (try Worker.with_pool ~capacity:0 (fun () -> false) with Invalid_argument _ -> true);
+  Worker.with_pool ~capacity:2 @@ fun () ->
+  let active = Atomic.make 0 and done_ = Atomic.make 0 and release = Atomic.make false in
+  let run () = Worker.run (fun () ->
+    if thread_id () = owner then failwith "native operation ran on owner";
+    if Atomic.fetch_and_add active 1 >= 2 then failwith "native permit exceeded";
+    ignore (poll_worker (fun () -> Atomic.get release));
+    Atomic.decr active; Atomic.incr done_) in
+  Eio.Switch.run (fun sw ->
+    for _ = 1 to 5 do Eio.Fiber.fork ~sw run done;
+    eventually (fun () -> Atomic.get active=2);
+    let entered = Atomic.make false in
+    Eio.Fiber.first
+      (fun () -> Worker.run (fun () -> Atomic.set entered true))
+      (fun () -> Eio_unix.sleep 0.01);
+    check "cancelled waiter submitted native work" (not (Atomic.get entered) && Atomic.get done_=0);
+    Atomic.set release true);
+  check "native workers escaped scope" (Atomic.get active=0 && Atomic.get done_=5);
+  check "native exception swallowed" (try Worker.run (fun () -> raise Marker) with Marker -> true);
+  check "worker failed to release permit" (Worker.run thread_id <> owner)
+
 let stream_order () =
   let owner = thread_id () in
   let seen = ref [] and produced = Atomic.make 0 and worker = Atomic.make owner in
@@ -177,9 +240,90 @@ let provider_stop () =
       (List.rev !seen = if uncertain then [usage;interrupted] else [usage]))
     [false,false;false,true;true,false;true,true]
 
+(* Exercise the actual C callback while libcurl owns its handles. A raising
+   callback must survive a compacting GC, then reach OCaml after cleanup. *)
+let curl_callbacks () =
+  Unix.putenv "no_proxy" "127.0.0.1";
+  let listener = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Fun.protect ~finally:(fun () -> Unix.close listener) @@ fun () ->
+  Unix.bind listener (Unix.ADDR_INET (Unix.inet_addr_loopback,0));
+  Unix.listen listener 3;
+  let port = match Unix.getsockname listener with ADDR_INET (_,port) -> port | _ -> assert false in
+  let url = Printf.sprintf "http://127.0.0.1:%d/fixture" port in
+  let serve () =
+    let ready,_,_ = Unix.select [listener] [] [] 3. in
+    if ready=[] then failwith "missing loopback request";
+    let client,_ = Unix.accept ~cloexec:true listener in
+    let input = Unix.in_channel_of_descr client in
+    Fun.protect ~finally:(fun () -> close_in_noerr input) @@ fun () ->
+    while input_line input <> "\r" do () done;
+    if really_input_string input 2 <> "{}" then failwith "unexpected fixture body";
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream; charset=utf-8\r\nContent-Length: 8\r\nConnection: close\r\n\r\ndata:1\n\n" in
+    let rec send pos = if pos<String.length response then (
+      let n = Unix.write_substring client response pos (String.length response-pos) in
+      if n=0 then failwith "short loopback write";
+      send (pos+n)) in
+    send 0 in
+  let transfer on_chunk =
+    let answer = ref None in
+    Eio.Fiber.both
+      (fun () -> Io.blocking serve)
+      (fun () -> answer := Some (try Ok (Io.blocking (fun () ->
+        Http.post_observed ~url ~headers:[||] ~body:"{}" ~timeout_ms:2000
+          ~should_cancel:(fun () -> false) ~on_chunk)) with Marker -> Error Marker));
+    Option.get !answer in
+  let metadata ~status ~content_type =
+    Gc.compact ();
+    if status<>200 || content_type<>Some "text/event-stream" then failwith "metadata missing before body" in
+  for _ = 1 to 3 do
+    check "C callback swallowed an exception" (match transfer (fun ~status ~content_type _ ->
+        metadata ~status ~content_type; raise Marker) with Error Marker -> true | _ -> false)
+  done;
+  let refused = transfer (fun ~status:_ ~content_type:_ _ -> false) |> Result.get_ok in
+  check "C callback stop not reported" (refused.cancelled && refused.curl_code<>0);
+  let body = Buffer.create 8 in
+  let done_ = transfer (fun ~status ~content_type s ->
+    metadata ~status ~content_type; Buffer.add_string body s; true) |> Result.get_ok in
+  check "subsequent curl transfer or owned metadata damaged" (not done_.cancelled && done_.curl_code=0 &&
+      done_.content_type=Some "text/event-stream" && done_.http_version=Some "HTTP/1.1" &&
+      Buffer.contents body="data:1\n\n");
+  let fail () = Gc.compact (); raise Marker in
+  check "GET polling exception lost" (try
+    ignore (Io.blocking (fun () -> Http.get_cancellable ~should_cancel:fail ~url ~headers:[||] ~timeout_ms:1000));
+    false with Marker -> true);
+  check "POST polling exception lost" (try
+    ignore (Io.blocking (fun () -> Http.post_stream_cancellable ~should_cancel:fail ~url ~headers:[||]
+      ~body:"{}" ~timeout_ms:1000 ~on_chunk:(fun _ -> true))); false with Marker -> true);
+  check "poll raised after request was sent" (Unix.select [listener] [] [] 0.=([],[],[]))
+
+(* A synchronized frame can exceed the pipe capacity. Run a compacting GC
+   while the terminal worker is blocked and then check the entire frame. *)
+let terminal_backpressure () =
+  if not Sys.win32 then (
+    let saved = Unix.dup ~cloexec:true Unix.stdout in
+    let read_fd,write_fd = Unix.pipe ~cloexec:true () in
+    let input = Unix.in_channel_of_descr read_fd in
+    let frame = String.init (2 * 1024 * 1024) (fun n -> Char.chr (32 + n mod 94)) in
+    Fun.protect ~finally:(fun () ->
+      Unix.dup2 saved Unix.stdout; Unix.close saved; close_in_noerr input) (fun () ->
+      Unix.dup2 write_fd Unix.stdout; Unix.close write_fd;
+      Eio.Switch.run @@ fun sw ->
+      let writer = Eio.Fiber.fork_promise ~sw (fun () ->
+        Io.blocking (fun () -> Laccolith_sys.Term.write_sync frame)) in
+      let ready,_,_ = Unix.select [read_fd] [] [] 3. in
+      check "no terminal output started" (ready<>[]);
+      Gc.compact ();
+      let output = really_input_string input (String.length frame + 16) in
+      check "synchronized frame changed under backpressure"
+        (Eio.Promise.await_exn writer=Ok () && output="\027[?2026h" ^ frame ^ "\027[?2026l")))
+
 let () = Eio_main.run @@ fun env ->
   Eio.Time.with_timeout_exn env#clock 15. (fun () ->
     job_scope env#domain_mgr;
+    cpu_pool env#domain_mgr;
+    native_pool ();
+    terminal_backpressure ();
+    curl_callbacks ();
     stream_order ();
     silence ();
     provider_stop ();

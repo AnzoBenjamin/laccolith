@@ -58,6 +58,7 @@ val symbol_range : symbol -> string
 
 val default_ignored_dirs : string list
 val protected_path : string -> bool
+val validate_glob : string -> (unit, string) result
 val discover : Laccolith_sys.workspace_handle -> ?pattern:string -> ?strict:bool ->
   max_files:int -> unit -> (string * bool) list * bool
 val grep_handle : Laccolith_sys.workspace_handle -> query:string -> max_matches:int -> grep_result

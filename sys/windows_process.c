@@ -126,9 +126,9 @@ done:
    ClosePseudoConsole can block until its last screen update has been read. */
 typedef struct {
     HANDLE reader, writer, thread;
-    size_t limit, len, capacity;
+    size_t limit, len, capacity, total;
     uint8_t *bytes;
-    int truncated;
+    int truncated, capture_error;
     volatile LONG stopping;
 } winproc_stream;
 
@@ -138,9 +138,10 @@ static unsigned __stdcall winproc_drain(void *arg) {
     while (!InterlockedCompareExchange(&s->stopping, 0, 0)) {
         DWORD got;
         if (!ReadFile(s->reader, chunk, sizeof(chunk), &got, NULL)) {
-            if (GetLastError() != ERROR_BROKEN_PIPE) s->truncated = 1;
+            if (GetLastError() != ERROR_BROKEN_PIPE) s->capture_error = s->truncated = 1;
             break;
         }
+        s->total += got;
         size_t n = got;
         if (n > s->limit - s->len) {
             s->truncated = 1;
@@ -151,7 +152,7 @@ static unsigned __stdcall winproc_drain(void *arg) {
             size_t cap = s->capacity ? s->capacity * 2 : sizeof(chunk);
             if (cap > s->limit) cap = s->limit;
             uint8_t *p = realloc(s->bytes, cap);
-            if (!p) { s->truncated = 1; s->limit = s->len; continue; }
+            if (!p) { s->capture_error = s->truncated = 1; s->limit = s->len; continue; }
             s->bytes = p;
             s->capacity = cap;
         }
@@ -178,7 +179,7 @@ static void winproc_finish(winproc_stream *s) {
         InterlockedExchange(&s->stopping, 1);
         do { CancelSynchronousIo(s->thread); }
         while (WaitForSingleObject(s->thread, 10) == WAIT_TIMEOUT);
-        s->truncated = 1;
+        s->capture_error = s->truncated = 1;
     }
     winproc_close(&s->thread);
     winproc_close(&s->reader);
@@ -264,10 +265,9 @@ static int winproc_startup(winproc_stdio *io, STARTUPINFOEXW *si,
     return LACCOLITH_OK;
 }
 
-static int winproc_wait(HANDLE process, uint32_t timeout_ms,
+static int winproc_wait(HANDLE process, ULONGLONG start, uint32_t timeout_ms,
                         laccolith_sys_cancel_fn cancel, void *userdata,
                         laccolith_sys_proc_result_t *out) {
-    ULONGLONG start = GetTickCount64();
     for (;;) {
         ULONGLONG elapsed = GetTickCount64() - start;
         if (timeout_ms && elapsed >= timeout_ms) {
@@ -345,11 +345,16 @@ static int winproc_cleanup(HANDLE job, HANDLE leader) {
     return 0;
 }
 
-int32_t laccolith_sys_run_process_v4(
+int32_t laccolith_sys_run_process_v6(
     const char *cwd, const char *const *argv, uint32_t timeout_ms, size_t limit,
     const char *const *envp, int32_t pty, int32_t retained_lock_fd,
-    laccolith_sys_cancel_fn cancel, void *userdata, laccolith_sys_proc_result_t *out
+    laccolith_sys_cancel_fn cancel, void *userdata, laccolith_sys_proc_result_t *out,
+    laccolith_sys_proc_metadata_t *metadata
 ) {
+    if (metadata) memset(metadata, 0, sizeof(*metadata));
+    uint32_t *launch = metadata ? &metadata->launch : NULL;
+    ULONGLONG start = GetTickCount64();
+    if (launch) *launch = LACCOLITH_LAUNCH_SETUP_FAILED;
     if (!out) return LACCOLITH_ERR_INVALID_PATH;
     memset(out, 0, sizeof(*out));
     out->exit_code = -1;
@@ -391,11 +396,20 @@ int32_t laccolith_sys_run_process_v4(
                   CREATE_SUSPENDED | (pty ? 0 : CREATE_NO_WINDOW);
     if (!CreateProcessW(program, line, NULL, NULL, !pty, flags, env, dir,
                         &si.StartupInfo, &pi)) {
-        switch (GetLastError()) {
-        case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_DIRECTORY:
+        DWORD cause = GetLastError();
+        if (launch) *launch = cause == ERROR_DIRECTORY ? LACCOLITH_LAUNCH_SETUP_FAILED : LACCOLITH_LAUNCH_EXEC_FAILED;
+        switch (cause) {
+        case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND:
+            if (launch) *launch = LACCOLITH_LAUNCH_MISSING;
             rc = LACCOLITH_ERR_NOT_FOUND; break;
+        case ERROR_DIRECTORY: rc = LACCOLITH_ERR_NOT_FOUND; break;
         case ERROR_ACCESS_DENIED: rc = LACCOLITH_ERR_PERMISSION; break;
         default: rc = LACCOLITH_ERR_IO; break;
+        }
+        if (launch) {
+            out->cleanup_observed = 1; /* CreateProcessW created no child. */
+            out->exit_code = *launch == LACCOLITH_LAUNCH_MISSING ? 127 : 126;
+            rc = LACCOLITH_OK;
         }
         goto done;
     }
@@ -410,7 +424,10 @@ int32_t laccolith_sys_run_process_v4(
         goto done;
     }
     if (ResumeThread(pi.hThread) == (DWORD)-1) rc = LACCOLITH_ERR_IO;
-    else rc = winproc_wait(pi.hProcess, timeout_ms, cancel, userdata, out);
+    else {
+        if (launch) *launch = LACCOLITH_LAUNCH_EXECUTED;
+        rc = winproc_wait(pi.hProcess, start, timeout_ms, cancel, userdata, out);
+    }
     out->cleanup_observed = winproc_cleanup(job, pi.hProcess);
 done:
     winproc_close(&pi.hThread);
@@ -426,11 +443,25 @@ done:
     out->stderr_buf = io.err.bytes;
     out->stderr_len = io.err.len;
     out->truncated = io.out.truncated || io.err.truncated;
+    if (metadata) {
+        metadata->stdout_omitted = io.out.total - io.out.len;
+        metadata->stderr_omitted = io.err.total - io.err.len;
+        metadata->capture_error = io.out.capture_error || io.err.capture_error;
+    }
     free(program);
     free(line);
     free(dir);
     free(env);
     return rc;
+}
+
+int32_t laccolith_sys_run_process_v4(
+    const char *cwd, const char *const *argv, uint32_t timeout_ms, size_t limit,
+    const char *const *envp, int32_t pty, int32_t retained_lock_fd,
+    laccolith_sys_cancel_fn cancel, void *userdata, laccolith_sys_proc_result_t *out
+) {
+    return laccolith_sys_run_process_v6(cwd, argv, timeout_ms, limit, envp, pty,
+                                        retained_lock_fd, cancel, userdata, out, NULL);
 }
 
 int32_t laccolith_sys_run_process_v3(

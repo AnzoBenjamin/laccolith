@@ -134,6 +134,7 @@ let test_evidence () =
       ?(digest = cur) ?(skipped = 0) ?(revoked = false) ?(cleanup = true) () =
     {
       Evidence.id = Types.Id.receipt id;
+      binding=Some {claim=Types.Id.claim "build";purpose=Build;covered=["all"]}; coverage=Not_applicable;
       engine = "dune";
       level;
       verdict;
@@ -249,7 +250,32 @@ let test_laccolith_sys () =
              ~timeout_ms:75 ~max_output_bytes:1024 with
      | Ok out -> out.timed_out && out.cleanup_observed
      | Error _ -> false);
-  check "zig sys abi version = 5" (Laccolith_sys.abi_version () = 5);
+  check "zig sys abi version = 6" (Laccolith_sys.abi_version () = 6);
+  let launch cwd program args expected =
+    match Laccolith_sys.Proc.run ~cwd ~argv:(Array.of_list (program::args))
+            ~timeout_ms:1000 ~max_output_bytes:64 with
+    | Ok out -> out.launch=expected && out.cleanup_observed
+    | Error _ -> false in
+  check "missing command on PATH" (launch "/tmp" "laccolith-missing-command" [] Missing);
+  check "failed exec" (launch "/tmp" "/tmp" [] Exec_failed);
+  check "missing absolute executable" (launch "/tmp" "/laccolith/missing" [] Missing);
+  check "failed child chdir" (launch "/laccolith/absent" "/usr/bin/true" [] Setup_failed);
+  let previous = Sys.getenv "PATH" in
+  let dir = Filename.temp_dir "lac-launch-" "" in
+  let tool = Filename.concat dir "true" in
+  Fun.protect ~finally:(fun () -> Unix.putenv "PATH" previous; Unix.unlink tool; Unix.rmdir dir) (fun () ->
+    Out_channel.with_open_bin tool (fun out -> output_string out "#!/no/such/interpreter\n");
+    Unix.chmod tool 0o600;
+    Unix.putenv "PATH" dir;
+    check "a nonexecutable PATH candidate is distinct from a missing program"
+      (launch dir "true" [] Exec_failed && match Laccolith_sys.Proc.preflight ~cwd:dir "true" with
+         | Error result -> result.launch=Exec_failed | Ok _ -> false);
+    Unix.putenv "PATH" (dir ^ ":/usr/bin");
+    check "search continues past an unusable PATH entry" (launch dir "true" [] Executed);
+    Unix.chmod tool 0o700;
+    check "existing program with absent interpreter failed to exec" (launch dir tool [] Exec_failed));
+  List.iter (fun code -> check "real reserved program exit"
+    (launch "/tmp" "/bin/sh" ["-c";"exit " ^ code] Executed)) ["126";"127"];
   let poll_child should_cancel =
     Laccolith_sys.Proc.run_cancellable ~cwd:"/tmp" ~should_cancel
       ~argv:[|"/bin/sh"; "-c"; "exec 1>&- 2>&-; exec sleep 2"|]
@@ -383,7 +409,7 @@ let test_store () =
     Laccolith_store.settle_edits store2 ~session_id ~event:("fixture", "invalid batch")
       ["not-installed",path "newer",cas_digest,cas_digest;
        "edit-1",path "different",cas_digest,cas_digest]; false
-    with Failure _ -> true in
+    with Laccolith_store.Storage_error -> true in
   check "a conflicting receipt id rolls back its whole settlement"
     (rejected && Laccolith_store.read_journal store2 ~session_id = before &&
      List.length (Laccolith_store.list_edit_receipts store2 ~session_id) = 1);
@@ -1377,6 +1403,19 @@ let test_index_tools_and_tui_polish () =
   check "local observation retains the read beyond the provider budget"
     (long.display=Read_contents big_read && has_sub long.output_for_model "[truncated" &&
       not (has_sub long.output_for_model "end-of-read"));
+  write "long.txt" (String.make 15992 'A' ^ "€tail");
+  let utf = Tool_dispatch.execute_read ctx ~name:"read_file" ~arguments_json:{|{"path":"long.txt"}|} in
+  check "UTF-8 read preview ends at a complete code point and discloses omission"
+    (utf.ok && String.is_valid_utf_8 utf.output_for_model && has_sub utf.output_for_model "7 preview bytes omitted");
+  write "long.txt" (String.make 179 'A' ^ "€needle-tail\n");
+  let grep = Tool_dispatch.execute_read ctx ~name:"grep" ~arguments_json:{|{"query":"needle-tail"}|} in
+  check "matching UTF-8 grep lines disclose clipping" (grep.ok && String.is_valid_utf_8 grep.output_for_model &&
+    has_sub grep.output_for_model "14 bytes omitted");
+  write "long.txt" (String.make 18000 'a' ^ "\000binary");
+  let binary = Tool_dispatch.execute_read ctx ~name:"read_file" ~arguments_json:{|{"path":"long.txt"}|} in
+  check "binary tail cannot be hidden by preview clipping" (binary.output_for_model="[binary content withheld]");
+  let malformed = Tool_dispatch.execute_read ctx ~name:"glob" ~arguments_json:{|{"pattern":"[unclosed"}|} in
+  check "unsupported glob fails explicitly" (not malformed.ok && has_sub malformed.output_for_model "glob");
   write "src/.gitignore" "private.txt";
   write "src/private.txt" "hidden_example";
   check "nested ignore rules apply to search"
@@ -1411,6 +1450,25 @@ let test_index_tools_and_tui_polish () =
   in
   check "tool_dispatch run_command succeeds when explicitly approved"
     (c_ok.ok && has_sub c_ok.output_for_model "hi");
+  let command text = apply_proposal ctx ~name:"run_command"
+    ~arguments_json:(Yojson.Basic.to_string (`Assoc ["command",`String text])) in
+  let clipped = command "printf '%04095d€%06000d' 0 0; printf 'stderr-value' >&2" in
+  check "inline clipping is UTF-8 safe with separate stderr and a retained digest"
+    (clipped.ok && String.is_valid_utf_8 clipped.output_for_model &&
+     has_sub clipped.output_for_model "stderr-value" && has_sub clipped.output_for_model "inline preview" &&
+     has_sub clipped.output_for_model "6003 stdout bytes omitted" && not (has_sub clipped.output_for_model "capture truncated") &&
+     match clipped.display with
+     | Captured {capture={spilled_cas=Some digest;_};_} ->
+         has_sub clipped.output_for_model (Types.Content_digest.to_hex digest) &&
+         Option.is_some (Laccolith_store.get_cas ctx.store ~digest)
+     | _ -> false);
+  let native = command "printf '%065535d€1234' 0" in
+  check "native truncation is independent of inline clipping and incomplete trailing code points"
+    (native.ok && String.is_valid_utf_8 native.output_for_model && has_sub native.output_for_model "capture truncated" &&
+     has_sub native.output_for_model "6 stdout bytes omitted" && has_sub native.output_for_model "inline preview" &&
+     not (has_sub native.output_for_model "binary output"));
+  let absent = command "no-such-laccolith-command" in
+  check "missing executable is preserved in command details" (not absent.ok && has_sub absent.detail "launch=missing");
 
   Laccolith_store.close_store store;
 
@@ -1855,7 +1913,7 @@ let test_phase5_verify_sandbox_worktree () =
     | Ok cmp ->
         cmp.same_scope && cmp.verdict = Improved
         && cmp.baseline.decision.status = Blocked
-        && cmp.candidate.decision.status = Satisfied
+        && (Option.get cmp.candidate).decision.status = Satisfied
     | Error _ -> false);
 
   check "compare_baseline_candidate detects Regressed (base pass -> cand fail)"

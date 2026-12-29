@@ -24,8 +24,9 @@ val backend_to_string : backend -> string
 val detect : unit -> backend
 val qualified : backend option -> backend
 
+val scratch_failure : unit -> cleanup_failure
 val dune_environment : string list
-val dune_prefix : bin:string -> source:string -> checker:string -> string list
+val dune_prefix : bin:string -> source:string -> image:string -> scratch:string -> string list
 
 (** A Dune check can start only after an uncancelled, successful probe
     with observed cleanup. No failure grants a sandbox capability. *)
@@ -33,7 +34,7 @@ val check_dune_probe : Laccolith_sys.Proc.outcome -> cancelled:bool -> (unit, pr
 
 val run_dune :
   should_cancel:(unit -> bool) ->
-  bin:string -> source:string -> checker:string -> argv:string list ->
+  bin:string -> source:string -> image:string -> scratch:string -> argv:string list ->
   timeout_ms:int -> max_output_bytes:int ->
   (Laccolith_sys.Proc.outcome * bool, run_error) result
 

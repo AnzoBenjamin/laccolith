@@ -160,7 +160,7 @@ let entries = [
     (let+ path = path "path" in Read_file path);
   read "list_dir" "List entries in a workspace directory when directory contents are needed to discover an unknown path"
     (let+ dir = directory in List_dir dir);
-  read "glob" "List workspace files respecting .gitignore"
+  read "glob" "List workspace files with nested .gitignore rules. Use * or ? within a segment, ** across directories, or a basename pattern at any depth."
     (let+ pattern = pattern in Glob pattern);
   read "grep" "Search workspace files for a substring"
     (let+ query = text "query" in Grep query);
@@ -174,7 +174,7 @@ let entries = [
     (let+ path = path "path" in Delete_file path);
   write "move_file" "Move a workspace file to a new path without replacing a destination"
     (let+ src = path "src" and+ dst = path "dst" in Move_file {src; dst});
-  write "edit_files_transaction" "Apply up to 16 exact edits atomically after reviewing every path and preimage."
+  write "edit_files_transaction" "Preflight up to 16 exact edits, then perform ordered per-file installs. Intermediate changes are visible. On failure, attempt conditional rollback only where installed content and mode still match."
     (let+ edits = edits in Edit_files_transaction edits);
   process "run_command" "Run a bounded command in the workspace"
     (let+ command = text "command" and+ mode = mode in {command; mode});

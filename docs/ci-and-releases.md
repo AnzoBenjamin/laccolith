@@ -134,6 +134,19 @@ With the [pinned tools](roadmap/implementation-audit.md#reproduce) active,
 directory outside the checkout keeps validation output out of the source
 manifest. The optional `both` profile runs both local gates explicitly.
 
+The compiler minimum and CI pin are OCaml 5.5.2. The runner checks Dune
+3.25.0, Zig 0.17.1, Eio and Eio Main 1.7, Angstrom 0.16.1, Csexp 1.6.0,
+Yojson 3.0.0 and QCheck Core 0.91. Include test dependencies when preparing
+the switch. Keep the system libcurl and SQLite headers and libraries available.
+
+On Linux with working Bubblewrap namespaces, repeat the [isolated checks](roadmap/phase-6-remediation.md#qualification-procedure)
+after both profiles pass. Each invocation needs its own fresh output directory.
+The script exports the working source, exercises the built-in profiles and
+then replays the retained receipts offline. It runs outside `@runtest` so
+the test target cannot invoke itself recursively. Keep the journals private.
+
+For a separate packaging rehearsal, set a version before building the CLI.
+
 ```sh
 scripts/validate.sh
 export LACCOLITH_BUILD_VERSION=1.2.3-rc.1
@@ -143,6 +156,7 @@ python3 scripts/release.py package --root "$root" --profile release \
   --target linux-x86_64 --version "$LACCOLITH_BUILD_VERSION" \
   --revision "$(git rev-parse HEAD)" --output "$root/package"
 bash test/package_smoke.sh "$root/package" linux-x86_64
+LACCOLITH_TEST_PACKAGE_DIR="$root/package" python3 -B test/install_fixture.py install.sh
 unset LACCOLITH_BUILD_VERSION
 ```
 

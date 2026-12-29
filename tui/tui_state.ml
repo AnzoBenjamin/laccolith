@@ -10,12 +10,27 @@ module Tasks = Laccolith_core.Plan
 
 type panel = Commands | Plan | Journal
 
+type spill = Inline | Retained of Laccolith_core.Types.Content_digest.t
+                    | Lost of Laccolith_core.Types.Content_digest.t
+
+type process_metadata = {
+  launch : string;
+  cancelled : bool;
+  capture_error : bool;
+  stdout_omitted : int;
+  stderr_omitted : int;
+  preview_stdout_omitted : int;
+  preview_stderr_omitted : int;
+  spill : spill;
+}
+
 type observation =
   | File of string
   | Text of string
   | Checks of string list * string
   | Patch of string list
   | Process of { stdout : string; stderr : string; pty : bool; truncated : bool;
+                 metadata : process_metadata option;
                  exit_code:int; timed_out:bool; cleanup:bool; duration_ms:int }
   | Unavailable
 
@@ -109,7 +124,7 @@ type pending_action =
   | Action_untrust
   | Action_revoke
   | Action_undo
-  | Action_verify
+  | Action_verify of string list
   | Action_rewind
   | Action_fork
   | Action_worktree
@@ -199,7 +214,7 @@ let commands = [
   "/journal", (Action_show Journal, "Activity, changes and checks   Ctrl+B");
   "/trust", (Action_trust, "Review and grant trust for this workspace");
   "/untrust", (Action_untrust, "Revoke workspace trust and disable workspace tools");
-  "/verify", (Action_verify, "Run the project verification profile");
+  "/verify", (Action_verify [], "Run checks, optionally --implementation PATH in a worktree");
   "/undo", (Action_undo, "Undo the last guarded file change");
   "/rewind", (Action_rewind, "Remove the last conversation turn, not file changes");
   "/fork", (Action_fork, "Branch the current conversation");
@@ -264,16 +279,7 @@ let create ~cols ~rows ~workspace_label ~model_label =
 let contains_ci ~needle ~hay =
   let q = String.lowercase_ascii needle in
   let h = String.lowercase_ascii hay in
-  let qlen = String.length q in
-  let hlen = String.length h in
-  if qlen = 0 then true
-  else
-    let rec loop i =
-      if i + qlen > hlen then false
-      else if String.sub h i qlen = q then true
-      else loop (i + 1)
-    in
-    loop 0
+  Laccolith_core.Substring.includes ~needle:q h
 
 let provider_argument query =
   String.starts_with ~prefix:"/provider " query || String.starts_with ~prefix:"provider " query

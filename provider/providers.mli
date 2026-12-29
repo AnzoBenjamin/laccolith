@@ -36,6 +36,7 @@ type assembled_tool_call = {
 
 type decoder
 
+val bridge_path : string -> string
 val create_decoder : dialect -> decoder
 val feed_chunk : decoder -> string -> decoder * normalized_event list
 val finish_stream : decoder -> normalized_event list

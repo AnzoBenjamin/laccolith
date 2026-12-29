@@ -55,6 +55,8 @@ let not_applied ctx id payload =
 
 (* A stopped process, failed directory sync or unobserved settlement leaves
    the admission pending. Never discard its only recovery image. *)
+type installation = Installed | Created of int
+
 let commit ?operation_id ctx a ~original install =
   let fields = encode ctx ?operation_id a in
   let payload = Json.encode fields in
@@ -65,11 +67,12 @@ let commit ?operation_id ctx a ~original install =
       durability_pending ctx ~id:a.id ~action:(kind a.action) a.path;
       result
   | Error error -> not_applied ctx a.id payload; Error error
-  | Ok () ->
+  | Ok installation ->
       changed ctx;
-      let proof = match a.action with
-        | Create -> Json.encode (("installed_no_replace", `Bool true) :: fields)
-        | _ -> payload in
+      let proof = match installation with
+        | Created mode -> Json.encode (("installed_no_replace", `Bool true) ::
+                                       ("installed_mode", `Int mode) :: fields)
+        | Installed -> payload in
       settle ctx a proof;
       Ok ()
 
@@ -82,7 +85,9 @@ let create ?operation_id ?(after_admission=Fun.id) ctx ~rel_path ~content =
   let* () = commit ?operation_id ctx {id; action=Create; path; pre; post; mode=None} ~original:"" (fun () ->
     after_admission ();
     let* () = ensure_parent_dirs ctx path in
-    native (Native.create_atomic_nofollow ctx.ws_handle ~rel_path ~data:content)) in
+    let* mode = native (workspace_io ctx "create file" (fun ws ->
+      Native.create_observed_nofollow ws ~rel_path ~data:content)) in
+    Ok (Created mode)) in
   let lines_added = if content = "" then 0 else List.length (String.split_on_char '\n' content) in
   Ok { receipt_id=id; preimage_digest=pre; postimage_digest=post; lines_added; lines_removed=0 }
 
@@ -92,9 +97,7 @@ let remove_or_move ?expected ?operation_id ctx ~rel_path ~destination =
   if Option.fold ~none:false ~some:((<>) bytes) expected then Error Stale_basis
   else
     let* action, install = match destination with
-      | None -> Ok (Delete, fun () ->
-          let* () = check_current ctx path (bytes, mode) in
-          native (Native.unlink_nofollow ctx.ws_handle ~rel_path))
+      | None -> Ok (Delete, fun () -> unlink ctx path ~expected:(bytes, mode))
       | Some dst ->
           let* dst = mutation_path dst in
           let* () = require_absent ctx dst in
@@ -104,7 +107,7 @@ let remove_or_move ?expected ?operation_id ctx ~rel_path ~destination =
     let pre = Content_digest.of_string bytes in
     let id = Store.fresh_id ctx.store ~prefix:(kind action) in
     let* () = commit ?operation_id ctx {id; action; path; pre; post=absent; mode=Some mode}
-        ~original:bytes install in
+        ~original:bytes (fun () -> let* () = install () in Ok Installed) in
     Ok pre
 
 let edit ?operation_id ctx ~lease ~patch =
@@ -112,7 +115,7 @@ let edit ?operation_id ctx ~lease ~patch =
   let id = Store.fresh_id ctx.store ~prefix:"edit" in
   let a = { id; action=Edit; path=item.path; pre=item.resolved.preimage_digest;
             post=item.resolved.postimage_digest; mode=Some item.mode } in
-  let* () = commit ?operation_id ctx a ~original:item.original (fun () -> write_prepared ctx item) in
+  let* () = commit ?operation_id ctx a ~original:item.original (fun () -> let* () = write_prepared ctx item in Ok Installed) in
   Ok (edit_result id item.resolved)
 
 (* The journal is an ordered stream, not two sets. An undo retry legitimately
@@ -142,8 +145,13 @@ let receipt_admission ctx entries (r : Store.edit_receipt) =
   match settlement with
   | Some fields ->
       (match decode ctx fields with
-       | Some a when same a && (a.action <> Create ||
-           List.assoc_opt "installed_no_replace" fields = Some (`Bool true)) -> Some a
+       | Some ({action=Create;_} as a) when same a &&
+           List.assoc_opt "installed_no_replace" fields = Some (`Bool true) ->
+           (* Legacy settlements prove creation, but lack the basis for undo. *)
+           (match Json.int fields "installed_mode" with
+            | Some mode when mode >= 0 && mode <= 0o777 -> Some {a with mode=Some mode}
+            | _ -> None)
+       | Some a when same a && a.action <> Create -> Some a
        | _ -> None)
   | None ->
       let ( let* ) = Option.bind in
@@ -164,11 +172,11 @@ let undo ctx ~rel_path =
       let* image = Option.to_result ~none:Missing_recovery_image (preimage ctx a.id path a.pre) in
       let source = read ctx path in
       let* install = match a.action, source, a.mode with
-        | Create, Ok current, None when matches source a.post -> Ok (fun () ->
-            let* () = check_current ctx path current in
-            native (Native.unlink_nofollow ctx.ws_handle ~rel_path))
+        | Create, Ok current, Some mode when matches ~mode source a.post ->
+            Ok (fun () -> unlink ctx path ~expected:current)
         | Delete, Error Native.Not_found, Some mode -> Ok (fun () ->
-            native (Store.install_preimage image (`Create mode)))
+            native (Native_worker.run ~label:"restore deleted file" (fun () ->
+              Store.install_preimage image (`Create mode))))
         | Move dst, Error Native.Not_found, Some mode ->
             let target = read ctx dst in
             (match target with
@@ -200,8 +208,8 @@ let observe ctx a =
       if same source a.post then After else if same source a.pre then Before
       else Conflict "basis_matches_neither_preimage_nor_postimage"
   | Create ->
-      if source = absent then Before else if matches source a.post then After
-      else Conflict "created_path_has_unexpected_contents"
+      if source = absent then Before else if same source a.post then After
+      else Conflict "created_path_has_unexpected_contents_or_mode"
   | Delete ->
       if source = absent then After else if same source a.pre then Before
       else Conflict "deleted_path_has_unexpected_contents"
